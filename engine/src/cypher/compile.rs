@@ -275,7 +275,17 @@ impl Compiler {
         self.from
             .push(format!("{joiner}LATERAL jsonb_array_elements(({src})::jsonb) AS {a}(v)"));
         self.binds.insert(alias.to_string(), Bind::Scalar { sql: format!("{a}.v") });
-        if matches!(expr, Expr::Param(_)) {
+        // A database installed before og__param_list existed (the extension
+        // keeps its version, so only a migration adds it) compiles as before.
+        let have = || {
+            pgrx::spi::Spi::get_one::<bool>(
+                "SELECT to_regprocedure('og__param_list(jsonb,text)') IS NOT NULL",
+            )
+            .ok()
+            .flatten()
+            .unwrap_or(false)
+        };
+        if matches!(expr, Expr::Param(_)) && have() {
             self.unwind_params.insert(alias.to_string(), (format!("{a}.v"), src));
         } else {
             self.unwind_params.remove(alias);

@@ -56,4 +56,15 @@ SELECT pg_temp.expect('rebound alias is not restated',
        (SELECT (og_cypher_sql('eq', 'UNWIND $rows AS r WITH r.k AS k, {k: 1} AS r MATCH (b:B {k: r.k}) RETURN b') LIKE '%og__param_list%')::text), 'false');
 SELECT pg_temp.expect('OPTIONAL MATCH keeps unmatched rows',
        pg_temp.names($$UNWIND $rows AS r OPTIONAL MATCH (b:B {k: r.k}) RETURN coalesce(b.name, 'none') AS x$$, '{"rows":[{"k":1},{"k":9}]}'), 'b1,none');
+
+\echo '=== a database without og__param_list compiles as before ==='
+ALTER EXTENSION ontological DROP FUNCTION og__param_list(jsonb, text);
+ALTER FUNCTION og__param_list(jsonb, text) RENAME TO og__param_list_away;
+SELECT og_cypher('eq', 'CREATE (:C {k: 5}) RETURN 1');  -- new schema version: nothing cached
+SELECT pg_temp.expect('no helper, no restatement',
+       (SELECT (og_cypher_sql('eq', 'UNWIND $rows AS r MATCH (b:B {k: r.k}) RETURN b') LIKE '%og__param_list%')::text), 'false');
+SELECT pg_temp.expect('no helper, same answer',
+       pg_temp.names($$UNWIND $rows AS r MATCH (b:C {k: r.k}) RETURN b.k AS x$$, '{"rows":[{"k":5}]}'), '5');
+ALTER FUNCTION og__param_list_away(jsonb, text) RENAME TO og__param_list;
+ALTER EXTENSION ontological ADD FUNCTION og__param_list(jsonb, text);
 \echo OG_TEST_END
