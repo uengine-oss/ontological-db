@@ -163,21 +163,24 @@ PostgreSQL 역할로 귀결된다 — **AZ-1과 일관된 확인된 설계**. �
 spec 008 FR-024..FR-029의 리소스 한도는 `og_apply_role`로 구현되어 있다.
 
 ```rust
-// engine/src/agent/mod.rs:415-441
+// engine/src/agent/mod.rs:415-449 (2026-12-08 기준. 이전에는 각 SET이 `.ok()`로 실패를 버렸다)
 #[pg_extern]
 fn og_apply_role(name: &str) -> JsonB {
     let limits = /* SELECT limits FROM og_catalog.agent_role WHERE name = $1 */;
+    let set = |stmt: String| {
+        Spi::run(&stmt).unwrap_or_else(|e| error!("agent role '{name}': {stmt} failed: {e}"));
+    };
     if let Some(ms) = limits.get("statement_timeout_ms").and_then(|v| v.as_i64()) {
-        Spi::run(&format!("SET statement_timeout = {ms}")).ok();
+        set(format!("SET statement_timeout = {ms}"));
     }
     if let Some(mem) = limits.get("work_mem_kb").and_then(|v| v.as_i64()) {
-        Spi::run(&format!("SET work_mem = {mem}")).ok();
+        set(format!("SET work_mem = {mem}"));
     }
     if let Some(ro) = limits.get("read_only").and_then(|v| v.as_bool()) {
-        if ro { Spi::run("SET default_transaction_read_only = on").ok(); }
+        if ro { set("SET default_transaction_read_only = on".into()); }
     }
     if let Some(rows) = limits.get("max_rows").and_then(|v| v.as_i64()) {
-        Spi::run(&format!("SET og.max_rows = {rows}")).ok();
+        set(format!("SET og.max_rows = {rows}"));
     }
 ```
 
@@ -187,7 +190,7 @@ fn og_apply_role(name: &str) -> JsonB {
 |---|---|
 | 값은 `as_i64()`/`as_bool()`로 추출되어 숫자·불리언만 보간된다 | `agent/mod.rs:426, 429, 432, 437` — **확인된 방어: GUC 주입 불가** |
 | 전부 세션 GUC이므로 호출자가 `RESET statement_timeout` 등으로 즉시 해제할 수 있다 | `SET` (not `SET LOCAL`), 트리거·훅 없음 |
-| `og.max_rows`는 **설정만 되고 코드 어디에서도 읽히지 않는다** | 저장소 전체 검색 결과 `max_rows` 참조는 `agent/mod.rs:437-438`, `docs/agents.md:133`, `bench/*` 뿐 — **읽는 코드 없음** |
+| `og.max_rows`는 `og_cypher`·`og_cypher_json`·`og_typeql`이 읽어 결과를 자른다(잘리면 NOTICE). **해결됨 (2026-12-08)** — 이전에는 읽는 코드가 없었다 | `engine/src/cypher/mod.rs` `max_rows()`·`cap_rows()`, 시험 `engine/tests/sql/21_max_rows.sql`. 세션 `SET`이므로 `RESET og.max_rows`로 해제된다 |
 | `og_create_role(name, limits)`에 권한 검사가 없다 | `agent/mod.rs:404-412` |
 | `og_apply_role`을 **호출하지 않으면** 아무 한도도 적용되지 않는다 | 강제 호출 지점 없음 |
 
@@ -224,7 +227,7 @@ flowchart LR
 - **애플리케이션을 PostgreSQL 슈퍼유저나 테이블 소유자 역할로 접속시키지 말 것.**
   둘 다 RLS를 우회한다(`FORCE ROW LEVEL SECURITY` 미사용 — [`03`](03_rls_and_isolation.md)).
 - **`og_apply_role`을 보안 경계로 취급하지 말 것.** 호출자가 해제할 수 있고,
-  `og.max_rows`는 아무 효과가 없다.
+  `og.max_rows`도 `RESET`으로 풀린다.
 - **Bolt 게이트웨이를 인증 계층으로 취급하지 말 것.** 그것은 위임 프록시이며,
   실패 메시지가 계정 존재 여부를 노출한다(`bolt/src/session.rs:604-606`).
 - **Studio에 리버스 프록시 인증만 붙이고 노출하지 말 것.**

@@ -175,7 +175,7 @@ Views: `og_node_view`, `og_edge_view`, `og_type_view`, `og_property_view`,
 | `og_explain_error(graph, query) → jsonb` | stable error code, message, spelling suggestions |
 | `og_diagnose_empty(graph, query) → jsonb` | walks the pattern element by element and reports where it became empty |
 | `og_estimate(graph, query) → jsonb` | dry-run: estimated rows, cost, and concrete advice |
-| `og_create_role(name, limits jsonb)` / `og_apply_role(name)` | per-role `statement_timeout`, `work_mem`, read-only, row caps |
+| `og_create_role(name, limits jsonb)` / `og_apply_role(name)` | per-role `statement_timeout`, `work_mem`, read-only, row caps (`og.max_rows`: `og_cypher`/`og_typeql` results are cut with a NOTICE; a session `SET`, so `RESET` lifts it) |
 | `og_enable_history(graph, type)` | start capturing change history (off by default — it costs writes) |
 | `og_history(id) → TABLE(recorded_at, op, payload)` | change log for one entity |
 | `og_as_of(id, timestamptz) → jsonb` | state at a past instant; **errors** rather than returning the current value when no history is retained |

@@ -259,10 +259,10 @@ return Err(format!("unknown function '{other}'. supported: count, sum, …"));
 
 | 없는 상한 | 결과 |
 |---|---|
-| 결과 행 수 상한 | `og_cypher()` 가 전체 결과를 `Vec<Value>` 로 모은다 → **ARCH-11** |
+| 결과 행 수 상한 | 기본값은 없다(`og.max_rows`를 설정한 세션만 잘린다). `og_cypher()` 가 결과를 `Vec<Value>` 로 모은다 → **ARCH-11** |
 | `og_reach` 방문집합 크기 | `HashSet<i64>` 가 도달 가능 노드 수만큼 커진다 |
 | `og_csr_build` 메모리 상한 | 백엔드 Rust 힙. 측정 8.4~9.2 MiB (50k/975k) |
-| 에이전트 `max_rows` | GUC로 쓰지만 **읽는 코드가 없다** → **ARCH-09** |
+| 에이전트 `max_rows` | ~~GUC로 쓰지만 **읽는 코드가 없다**~~ → **해결됨 (2026-12-08)**: `og_cypher`·`og_typeql`이 `og.max_rows`를 읽어 결과를 자르고 NOTICE를 낸다(읽기 질의는 SQL에서 `LIMIT`). 세션 `SET`이라 `RESET`으로 풀 수 있다 → **ARCH-09** |
 | genai 동시 호출 수 / 서킷 브레이커 | 없음 |
 | 컴파일 캐시 메모리 바이트 | 항목 수만 제한. 긴 질의는 무제한 |
 

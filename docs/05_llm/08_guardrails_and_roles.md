@@ -32,13 +32,15 @@ CREATE TABLE og_catalog.agent_role (
 
 ## 2. 사실 — `og_apply_role(name)` 이 실제로 하는 일
 
-정의: [engine/src/agent/mod.rs:415-441](../../engine/src/agent/mod.rs).
+정의: [engine/src/agent/mod.rs:415-449](../../engine/src/agent/mod.rs).
 
 ```rust
-if let Some(ms)   = limits["statement_timeout_ms"].as_i64() { Spi::run(&format!("SET statement_timeout = {ms}")).ok(); }
-if let Some(mem)  = limits["work_mem_kb"].as_i64()          { Spi::run(&format!("SET work_mem = {mem}")).ok(); }
-if let Some(ro)   = limits["read_only"].as_bool() { if ro { Spi::run("SET default_transaction_read_only = on").ok(); } }
-if let Some(rows) = limits["max_rows"].as_i64()             { Spi::run(&format!("SET og.max_rows = {rows}")).ok(); }
+// 2026-12-08부터 각 SET 의 실패는 역할 이름을 담은 오류가 된다 (이전에는 .ok() 로 버렸다)
+let set = |stmt: String| Spi::run(&stmt).unwrap_or_else(|e| error!("agent role '{name}': {stmt} failed: {e}"));
+if let Some(ms)   = limits["statement_timeout_ms"].as_i64() { set(format!("SET statement_timeout = {ms}")); }
+if let Some(mem)  = limits["work_mem_kb"].as_i64()          { set(format!("SET work_mem = {mem}")); }
+if let Some(ro)   = limits["read_only"].as_bool() { if ro { set("SET default_transaction_read_only = on".into()); } }
+if let Some(rows) = limits["max_rows"].as_i64()             { set(format!("SET og.max_rows = {rows}")); }
 ```
 
 | 키 | 타입 | 매핑 | **실제로 강제되는가** |
@@ -46,11 +48,12 @@ if let Some(rows) = limits["max_rows"].as_i64()             { Spi::run(&format!(
 | `statement_timeout_ms` | 정수 | `SET statement_timeout` | ✅ PostgreSQL이 강제 |
 | `work_mem_kb` | 정수 | `SET work_mem` | ✅ PostgreSQL이 강제 (단, 단위 없이 숫자만 → PostgreSQL은 이를 **kB**로 해석) |
 | `read_only` | 불리언 | `SET default_transaction_read_only = on` | ⚠️ 부분 — 3.2절 |
-| `max_rows` | 정수 | `SET og.max_rows` | ❌ **강제되지 않음** — 3.1절 |
+| `max_rows` | 정수 | `SET og.max_rows` | ✅ 엔진이 강제 (2026-12-08부터) — 결과를 잘라 NOTICE, 3.1절 |
 
 반환값은 `{"role": name, "applied": limits}` 다
-([agent/mod.rs:440](../../engine/src/agent/mod.rs)). 이는 "적용을 시도했다"는 뜻이지
-"강제된다"는 뜻이 아니다 — 네 `Spi::run` 이 모두 `.ok()` 로 결과를 버린다.
+([agent/mod.rs:448](../../engine/src/agent/mod.rs)). `applied` 는 저장된 `limits` 원본
+그대로다 — 인식하지 못한 키(오타)도 그대로 실려 온다. 다만 인식된 키의 `SET` 이 실패하면
+이제 오류가 나므로, 정상 반환은 인식된 네 키가 모두 설정됐다는 뜻이다.
 
 복사-붙여넣기 가능한 예:
 
@@ -72,20 +75,27 @@ Bolt 게이트웨이([bolt/src/session.rs](../../bolt/src/session.rs))도, Studi
 
 ---
 
-## 3. 사실 — 강제되지 않는 상한들
+## 3. 사실 — 상한별 강제 범위
 
-### 3.1 `og.max_rows` 는 어디에서도 읽히지 않는다
+### 3.1 `og.max_rows` — 결과 행 수 상한 (2026-12-08부터 강제)
 
-`SET og.max_rows = {rows}` 는 사용자 정의 GUC를 설정한다
-([agent/mod.rs:437-439](../../engine/src/agent/mod.rs)). 저장소 전체에서 이 GUC를
-**읽는 코드는 없다**(전수 grep 결과: `agent/mod.rs:437-438` 과 `docs/agents.md:133`
-두 곳이 전부. `docs/deep-traversal.md` 의 `max_rows` 는 pgGraph 벤치마크 파라미터로
-무관하다 — [bench/harness.py:603, 679](../../bench/harness.py)).
+`SET og.max_rows = {rows}` 는 사용자 정의 GUC를 설정한다. 이전에는 이 GUC를 **읽는 코드가
+없었다**. 이제 `og_cypher`·`og_cypher_json`·`og_typeql` 이
+`current_setting('og.max_rows', true)` 를 읽어 결과를 그 행 수에서 자른다
+([engine/src/cypher/mod.rs](../../engine/src/cypher/mod.rs) `max_rows()`·`cap_rows()`·`run_read()`,
+시험 [engine/tests/sql/21_max_rows.sql](../../engine/tests/sql/21_max_rows.sql)).
 
-즉 **결과 행 수 상한은 존재하지 않는다.** spec 008 FR-024가 요구하는 "방문 노드/엣지
-수, 결과 행 수" 상한
+- 오류가 아니라 **절단**이다. 잘리면 `NOTICE: og.max_rows = N: the result was cut at N rows`.
+- Cypher 읽기 질의는 SQL에서 `SELECT row FROM (<컴파일된 SQL>) _og_cap LIMIT N+1` 로 잘리므로
+  큰 결과를 만들지 않는다. 질의 자체의 `ORDER BY`·집계는 그대로다.
+- 쓰기 질의는 끝까지 실행되고 반환 행만 잘린다.
+- 미설정·빈 문자열·0·음수는 상한 없음. 정수가 아닌 값은 오류다.
+- 엔진 내부 호출(액션 등)은 잘리지 않는다. SQL 진입 함수만 해당한다.
+- 세션 `SET` 이므로 호출자가 `RESET og.max_rows` 로 풀 수 있다. GUC로 등록되지도 않았다.
+
+spec 008 FR-024가 요구하는 "방문 노드/엣지 수, 결과 행 수" 상한
 ([specs/008-agent-native-interface/spec.md:260-261](../../specs/008-agent-native-interface/spec.md))
-중 실제로 걸리는 것은 시간(`statement_timeout`)과 메모리(`work_mem`)뿐이다.
+중 실제로 걸리는 것은 시간(`statement_timeout`)·메모리(`work_mem`)·결과 행 수(`og.max_rows`)다.
 
 방문 노드 수 상한을 컴파일된 SQL에 주입하는 T011은 미착수다
 ([specs/008-agent-native-interface/tasks.md:22](../../specs/008-agent-native-interface/tasks.md)).
@@ -321,9 +331,9 @@ SELECT og_apply_role('agent');
 
 **금지**
 
-- `og_apply_role` 의 반환값 `{"applied": …}` 를 강제 성공으로 해석 금지. 네 `SET` 이
-  모두 `.ok()` 로 결과를 버린다 (2절).
-- `max_rows` 로 결과 크기가 제한된다고 가정 금지 (3.1절).
+- `og_apply_role` 의 반환값 `{"applied": …}` 를 강제 성공으로 해석 금지. 저장된 `limits`
+  원본 그대로이며, 오타 난 키도 실려 온다 (2절).
+- `max_rows` 를 보안 경계로 쓰지 말 것 — 호출자가 `RESET` 으로 풀 수 있다 (3.1절).
 - `read_only: true` 를 평문 SQL 실행 권한이 있는 주체에 대한 보증으로 쓰지 말 것 (3.2절).
 - `og_add_rule` 로 선언한 특성이 질의 결과를 바꾼다고 가정 금지 (5절).
 - 에이전트가 `og_data.og_audit` / `og_catalog.setting` / `og_catalog.agent_role` 에

@@ -144,13 +144,21 @@ SELECT og_apply_role('analyst');
 | `statement_timeout_ms` | `SET statement_timeout = {ms}` | **실효** — PostgreSQL 표준 GUC |
 | `work_mem_kb` | `SET work_mem = {mem}` | **실효** — PostgreSQL 표준 GUC |
 | `read_only` (true) | `SET default_transaction_read_only = on` | **실효** — 표준 GUC |
-| `max_rows` | `SET og.max_rows = {rows}` | **무효** — `og.max_rows`를 읽는 코드가 저장소에 없다 |
+| `max_rows` | `SET og.max_rows = {rows}` | **실효** (2026-12-08부터) — `og_cypher`·`og_cypher_json`·`og_typeql`이 읽어 결과를 자른다 |
 
-`og.max_rows` 확인: `engine/src/agent/mod.rs:438`이 유일한 참조이며,
-`current_setting('og.max_rows')`를 호출하는 곳은 없다. → `OPS-11`
+`og.max_rows` 동작 (`engine/src/cypher/mod.rs`의 `max_rows()`·`cap_rows()`,
+시험 `engine/tests/sql/21_max_rows.sql`. 이전에는 읽는 코드가 없었다 → `OPS-11` 해결):
 
-또한 네 개의 `Spi::run(...)`이 모두 `.ok()`로 끝나므로 **`SET` 실패는 조용히 무시된다**
-(`engine/src/agent/mod.rs:427,430,434,438`).
+- `og_cypher`·`og_cypher_json`·`og_typeql`이 `current_setting('og.max_rows', true)`를 읽어
+  결과를 그 행 수에서 자른다. 오류가 아니라 **절단**이며, 잘리면
+  `NOTICE: og.max_rows = N: the result was cut at N rows`를 낸다.
+- Cypher 읽기 질의는 SQL에서 `LIMIT`으로 잘리므로 큰 결과를 만들지 않는다. 쓰기 질의와
+  `og_typeql`은 끝까지 실행되고 반환 행만 잘린다.
+- 미설정·빈 문자열·0·음수는 상한 없음. 정수가 아닌 값은 오류다.
+- 엔진 내부 호출(액션 등)은 잘리지 않는다. SQL 진입 함수만 해당한다.
+
+각 `SET`이 실패하면 역할 이름을 담은 오류가 난다(이전에는 `.ok()`로 조용히 무시됐다).
+제한은 여전히 세션 `SET`(`SET LOCAL` 아님)이므로 호출자가 `RESET`으로 풀 수 있다.
 
 존재하지 않는 역할을 적용하면: `no agent role named '{name}'`
 (`engine/src/agent/mod.rs:424`).
@@ -290,7 +298,7 @@ ontological-bolt: cannot bind {listen}: {e}
 
 - 씨앗 설정 키 4종(`chunk_size`, `supernode_threshold`, `inference_max_depth`,
   `schema_version`)을 튜닝 노브로 취급하지 말 것 — 읽히지 않는다.
-- `og_apply_role`의 `max_rows`를 행 수 제한으로 신뢰하지 말 것 — 읽히지 않는다.
+- `og_apply_role`의 `max_rows`를 보안 경계로 신뢰하지 말 것 — 호출자가 `RESET og.max_rows`로 풀 수 있다.
 - `genai.endpoint`를 신뢰할 수 없는 URL로 설정하지 말 것 — 백엔드가 그 URL로 직접 요청한다.
 - Bolt 게이트웨이를 `OG_BOLT_PGPORT` 없이 기동하지 말 것.
 - Studio를 공개망에 노출하지 말 것 — `POST /api/sql`이 임의 SQL 통로다.

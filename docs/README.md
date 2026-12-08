@@ -148,7 +148,7 @@
 
 | 항목 | 근거 |
 |---|---|
-| `og.max_rows` 행 상한 | [agent/mod.rs:438](../engine/src/agent/mod.rs#L438)이 `SET`만 하고 **읽는 코드 0건** |
+| `og.max_rows` 행 상한 | ~~[agent/mod.rs:438](../engine/src/agent/mod.rs#L438)이 `SET`만 하고 **읽는 코드 0건**~~ → **해결됨 (2026-12-08)**: `og_cypher`·`og_typeql`이 읽어 결과를 자르고 NOTICE를 낸다. 시험: [21_max_rows.sql](../engine/tests/sql/21_max_rows.sql) |
 | `og_catalog.rule` 추론 | INSERT만 있고 **SELECT 0건** — transitive/symmetric 선언이 저장만 되고 추론 없음 |
 | `og_explain_error`의 라벨 오타 교정 | [agent/mod.rs:295](../engine/src/agent/mod.rs#L295)가 `"unknown label"`을 찾지만 **그 문자열을 만드는 코드가 없음** ([types.rs:168](../engine/src/catalog/types.rs#L168)은 `notice!`) |
 | `insert_between` 증분 라벨링 | [labeling.rs:115](../engine/src/catalog/labeling.rs#L115) 주석만 존재, **함수 없음** |
@@ -164,7 +164,7 @@
 | [cypher.md:295](cypher.md#L295) | `ERROR: unknown label 'Persn' …` | 그런 `ERROR`가 없다. [types.rs:168](../engine/src/catalog/types.rs#L168)의 `NOTICE`이고 문구도 다르다 |
 | [cypher.md:249](cypher.md#L249) | `UNSUPPORTED_SYNTAX` | `classify()`가 `"unknown function"`을 먼저 검사 → 실제 `UNKNOWN_FUNCTION` |
 | [api.md:139](api.md#L139) | "Scores are normalised so higher is always better" | `l2`는 원 거리 그대로. `og_hybrid_search`는 l2에 `1/(1+d)`라는 세 번째 변환 |
-| [api.md:178](api.md#L178) | `og_apply_role`의 row caps | `max_rows`를 읽는 코드가 없다 |
+| [api.md:178](api.md#L178) | `og_apply_role`의 row caps | ~~`max_rows`를 읽는 코드가 없다~~ → **해결됨 (2026-12-08)**: 이제 서술대로 동작한다 |
 | [api.md:132](api.md#L132) | `og_similar(graph, …)` | [vector/mod.rs:173](../engine/src/vector/mod.rs#L173) `let _ = graph;` |
 | [api.md:113](api.md#L113) | `og_typeql(…, params)` | [typeql/mod.rs:52](../engine/src/typeql/mod.rs#L52) `_params`, 미사용 |
 | [architecture.md:264](architecture.md#L264) | "RLS가 순회 중간에 적용된다" | 감사 시점에는 생성 뷰에 `security_invoker` 가 없어 성립하지 않았다. **수정 후 pg15 이상에서는 성립하고, pg13/pg14 에서는 여전히 성립하지 않는다** |

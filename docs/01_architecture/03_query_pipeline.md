@@ -50,8 +50,9 @@ og_cypher('kb', $$ MATCH (p:Person)-[:ACTED_IN]->(w:Work)
 - 파서는 **의미 검증을 하지 않는다.** 존재하지 않는 라벨도 파싱은 통과한다.
 - 미지원 구문은 명시적 오류를 낸다: `"unexpected clause '{}'"`
   ([`parser.rs:148-150`](../../engine/src/cypher/parser.rs)).
-- **예외**: `UNION` 은 파싱되어 `Query.union` 에 저장되지만 이후 아무도 읽지 않는다
-  ([`08_improvements_architecture.md`](08_improvements_architecture.md) **ARCH-01**).
+- `UNION` 은 파싱되어 `Query.union` 에 저장되고, `compile_read` 가 분기마다 서브쿼리로 감싸
+  `UNION [ALL]` 로 잇는다. 이전에는 아무도 읽지 않아 조용히 첫 분기만 반환했다
+  ([`08_improvements_architecture.md`](08_improvements_architecture.md) **ARCH-01**, fixed).
 
 ### [3] 읽기/쓰기 분기
 

@@ -310,7 +310,6 @@ CJK 분절도 하지 않으므로 **한국어 재현율이 Neo4j와 다르다**.
 | Bolt **5.x 미지원**, Path 타입 미지원, TLS 미지원 | README 스펙 상태표 (011 항목) |
 | 서버 문자열은 `Neo4j/4.4.0 (ontological-bolt)` 고정 | [bolt/src/session.rs:189](../../bolt/src/session.rs) |
 | MCP 연결에 역할·리소스 상한이 자동 적용되지 않음 (FR-033) | `og_apply_role` 을 호출하는 코드가 게이트웨이에 없다 ([08_guardrails_and_roles.md](08_guardrails_and_roles.md) 2절) |
-| Cypher `UNION` 미구현 | README 스펙 상태표 (003 항목) |
 | 오타 레이블의 교정 후보가 MCP 응답에 오는지 미확인 | PostgreSQL NOTICE로만 나가며, Bolt notification 매핑을 확인하는 테스트가 없다 ([03_correctable_errors.md](03_correctable_errors.md) 1.2절) |
 
 ---

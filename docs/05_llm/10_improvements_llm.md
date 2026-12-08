@@ -32,7 +32,7 @@
 | LLM-14 | `og_vector_search` 의 `filter` 가 원시 SQL 보간 | **High** | `engine/src/vector/mod.rs:115-118,126-132` | LLM 생성 문자열을 넘기면 임의 SQL 실행 | 구조화 필터(jsonb) 또는 파서 검증, 원시 경로는 `REVOKE` | 인젝션 경로 제거 | API 변경, 기존 호출부 수정 |
 | LLM-15 | 감사 로그 불완전 (실패 롤백·파라미터 누락·함수 미포함) | **High** | `engine/src/cypher/mod.rs:93-99,122-135`; `engine/src/vector/mod.rs`·`agent/mod.rs` 에 감사 부재 | 실패 질의는 롤백돼 사라지고, 파라미터는 기록 안 되며, 벡터/스키마 호출은 미기록 | 서브트랜잭션/`pgaudit`/로그 채널 병행, 감사 대상 확대, 마스킹 정책 | SC-008(100% 기록) 접근 | 감사 쓰기 비용, PII 정책 필요 |
 | LLM-16 | groundedness 검증 훅 및 결과 단위 provenance 부재 | **Med** | `specs/008-agent-native-interface/tasks.md:27-28`; `og_cypher_provenance` 미존재 | 답변 근거를 결과 행 단위로 되짚을 수 없음 | 결과 행 → 기여 id 집합 반환 모드 추가 | 환각 검출 루프의 입력 확보 | 질의 지연 증가(FR-004는 50% 이내 요구) |
-| LLM-17 | `og.max_rows` 가 강제되지 않음 | **Med** | `engine/src/agent/mod.rs:437-438` (설정만), 읽는 코드 0건 | 결과 행 수 상한이 사실상 없음 | 컴파일된 SQL에 `LIMIT` 주입(T011) 또는 GUC 등록 후 강제 | 폭주 질의 차단(SC-007) | 기존 질의 결과가 잘릴 수 있음 |
+| LLM-17 | `og.max_rows` 가 강제되지 않음 — **해결됨 (2026-12-08)** | **Med** | `engine/src/agent/mod.rs:437-438` (설정만), 읽는 코드 0건 | 결과 행 수 상한이 사실상 없음 | 컴파일된 SQL에 `LIMIT` 주입(T011) 또는 GUC 등록 후 강제 | 폭주 질의 차단(SC-007) | 기존 질의 결과가 잘릴 수 있음 |
 | LLM-18 | `og_hybrid_search` 가 관계 타입과 필터를 지원하지 않음 | **Low** | `engine/src/vector/mod.rs:222-231,247,276` | `is_edge=false` 고정, `og_node_json` 고정, `filter` 인자 없음 | `is_edge` 분기 + `filter` 인자 추가 | 관계 임베딩(FR-002)이 하이브리드에서도 1급 | 시그니처 확장 |
 
 ---
@@ -825,6 +825,11 @@ DB가 제공할 것은 판정 재료이며, 이 항목은 그 재료의 완성�
 ---
 
 ### LLM-17 · `og.max_rows` 가 강제되지 않음 — **Med**
+
+> **해결됨 (2026-12-08)**: og_cypher·og_typeql이 og.max_rows를 읽어 결과를 자르고 NOTICE를 낸다(읽기 질의는 SQL에서 LIMIT). og_apply_role의 SET 실패는 오류로 드러난다. 시험: engine/tests/sql/21_max_rows.sql.
+> 제안 (b)에 가까운 형태다(바깥에서 `LIMIT N+1` 로 감싸 잘렸는지 판별). 잘린 사실은
+> `og_cypher_stats()` 가 아니라 NOTICE로 알린다. (a) GUC 등록은 하지 않았다.
+> 아래는 해결 전 분석이다.
 
 **근거**: [engine/src/agent/mod.rs:437-438](../../engine/src/agent/mod.rs) (설정만),
 읽는 코드 전수 grep **0건**;

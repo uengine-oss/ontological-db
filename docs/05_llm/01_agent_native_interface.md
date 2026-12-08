@@ -43,7 +43,7 @@ spec 008 plan의 아키텍처 표
 | `og_explain_error(graph, query)` | 007-011 | [engine/src/agent/mod.rs:261-292](../../engine/src/agent/mod.rs) | 동작 (분류 로직에 결함 — 03 문서 참조) |
 | `og_diagnose_empty(graph, query)` | 010 | [engine/src/agent/mod.rs:339-347](../../engine/src/agent/mod.rs) → [engine/src/cypher/mod.rs:747-803](../../engine/src/cypher/mod.rs) | 동작 (파라미터 미전달 결함) |
 | `og_estimate(graph, query)` | 030, 031 | [engine/src/agent/mod.rs:350-397](../../engine/src/agent/mod.rs) | 동작 |
-| `og_create_role` / `og_apply_role` | 024-029 | [engine/src/agent/mod.rs:404-441](../../engine/src/agent/mod.rs) | 부분 (`max_rows` 미강제) |
+| `og_create_role` / `og_apply_role` | 024-029 | [engine/src/agent/mod.rs:404-441](../../engine/src/agent/mod.rs) | 동작 (`max_rows` 는 2026-12-08부터 강제. 세션 `SET` 이라 `RESET` 으로 해제 가능) |
 | `og_enable_history` / `og_history` / `og_as_of` | 018-023 | [engine/src/agent/mod.rs:448-526](../../engine/src/agent/mod.rs) | 동작 (valid/transaction time 분리는 미구현) |
 | `og_set_source` | 015 | [engine/src/agent/mod.rs:529-545](../../engine/src/agent/mod.rs) | 동작 |
 | `og_cypher_provenance` (질의 결과별 기여 노드) | 012-014 | — | **미구현** ([specs/008-agent-native-interface/tasks.md:27-28](../../specs/008-agent-native-interface/tasks.md)) |
@@ -157,8 +157,9 @@ spec 003 FR-026.
 - `og_estimate` 의 `would_run: true` 를 안전 보증으로 쓰지 말 것. `advice` 배열이
   비었다는 뜻일 뿐이고, 판정 기준은 세 개의 하드코딩된 임계값이다
   ([engine/src/agent/mod.rs:374-388](../../engine/src/agent/mod.rs)).
-- `og_apply_role` 이 적용한 `og.max_rows` 가 행 수를 제한한다고 가정하지 말 것.
-  저장소 어디에서도 이 GUC를 읽지 않는다 (근거: [08_guardrails_and_roles.md](08_guardrails_and_roles.md) 3절).
+- `og_apply_role` 이 적용한 `og.max_rows` 를 보안 경계로 쓰지 말 것. `og_cypher`·`og_typeql`
+  결과를 자르기는 하지만(잘리면 NOTICE), 호출자가 `RESET og.max_rows` 로 풀 수 있다
+  (근거: [08_guardrails_and_roles.md](08_guardrails_and_roles.md) 3절).
 - 에이전트에게 `og_set_setting` 실행 권한을 주지 말 것. 임베딩 엔드포인트 URL을
   바꿀 수 있게 되고, 이는 SSRF 경로다
   ([engine/src/compat/genai.rs:55-63](../../engine/src/compat/genai.rs), 상세는

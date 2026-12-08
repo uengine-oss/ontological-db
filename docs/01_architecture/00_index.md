@@ -52,8 +52,8 @@
 
 영문 아키텍처 문서 [`docs/architecture.md`](../architecture.md) 가 다이어그램과 함께
 같은 내용을 다룬다. **한 곳에서 서로 다르게 말하면 코드가 옳다.**
-현재 알려진 불일치는 `docs/architecture.md` 의 "`WITH` and `UNION` are not implemented" —
-`WITH` 은 구현되어 있다
+알려졌던 불일치는 `docs/architecture.md` 의 "`WITH` and `UNION` are not implemented" 였다 —
+`WITH` 과 `UNION` 모두 구현되어 있으며, 해당 문장은 2026-12-08에 고쳐졌다
 ([`../00_overview/05_spec_status.md`](../00_overview/05_spec_status.md) 참조).
 
 ---

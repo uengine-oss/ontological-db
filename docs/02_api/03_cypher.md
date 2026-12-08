@@ -227,7 +227,6 @@ SELECT og_cypher_check('MATCH (a) RETRUN a');
 **실패 조건**: 없음 — 오류를 던지지 않고 `ok: false`로 보고한다.
 
 > ⚠️ `ok: true`는 **컴파일 가능**을 뜻하지 않는다. 파싱만 확인한다.
-> `UNION`이 붙은 질의도 `ok: true`가 되지만 실행 결과는 첫 절반뿐이다(§4.1).
 
 **용도**: Bolt 게이트웨이가 읽기/쓰기 판정에 이 함수를 쓴다
 ([bolt/src/session.rs:444](../../bolt/src/session.rs#L444)). 키워드 스캔을 하지 않는
@@ -455,35 +454,22 @@ ERROR:  unknown function 'shortestpath'. supported: count, sum, avg, min, max,
 이 절이 이 문서에서 가장 중요하다. "지원 안 됨"은 세 가지 방식으로 나타나고,
 그중 하나는 **조용하다**.
 
-### 4.1 ⚠️ `UNION` — 파싱되지만 **조용히 버려진다**
+### 4.1 ✅ `UNION` — **수정됨** (이전에는 파싱되지만 조용히 버려졌다)
 
-- 파서는 `UNION` / `UNION ALL`을 읽어 `Query.union` 필드에 넣는다
-  ([parser.rs:161](../../engine/src/cypher/parser.rs#L161), [ast.rs:213](../../engine/src/cypher/ast.rs#L213)).
-- 컴파일러(`compile.rs`)에는 `union`을 참조하는 코드가 **한 줄도 없다** —
-  `compile_read`는 `q.clauses`만 순회한다([compile.rs:351](../../engine/src/cypher/compile.rs#L351)).
-- 결과: **오류 없이 첫 번째 절반의 결과만 반환된다.**
-- `og_cypher_check()`도 `{"ok": true}`를 준다.
+- `UNION` / `UNION ALL`은 이제 컴파일된다. 각 분기를 서브쿼리로 감싸 SQL `UNION [ALL]`로 잇는다.
+  분기 간 컬럼 이름·순서가 다르면 `all branches of a UNION must return the same columns in the same order` 오류다.
+- 이전에는 컴파일러가 `Query.union`을 읽지 않아 **오류 없이 첫 번째 절반의 결과만** 반환했다
+  → [12_improvements_api.md](12_improvements_api.md) **API-01**,
+  [03_backend/12_fixed_correctness.md](../03_backend/12_fixed_correctness.md).
 
 ```sql
--- Returns ONLY the Person rows. The Company half is silently dropped.
+-- Person 행과 Company 행이 모두 나온다.
 SELECT og_cypher('default', $$
   MATCH (p:Person)  RETURN p.name AS name
   UNION
   MATCH (c:Company) RETURN c.name AS name
 $$);
 ```
-
-**우회 방법**: SQL 수준에서 합칠 것.
-
-```sql
-SELECT * FROM og_cypher('default', 'MATCH (p:Person) RETURN p.name AS name')
-UNION
-SELECT * FROM og_cypher('default', 'MATCH (c:Company) RETURN c.name AS name');
-```
-
-`docs/cypher.md`는 이를 "parsed, not compiled"로 표기하고 있으나
-([docs/cypher.md:237](../../docs/cypher.md)), **조용히 결과를 잘라 먹는다**는 사실은
-적혀 있지 않다 → [12_improvements_api.md](12_improvements_api.md) **API-01**.
 
 ### 4.2 파싱 단계에서 거부되는 것
 
@@ -497,7 +483,6 @@ SELECT * FROM og_cypher('default', 'MATCH (c:Company) RETURN c.name AS name');
 | 잘못된 `REMOVE` | `REMOVE expects a property or a label` | [parser.rs:563](../../engine/src/cypher/parser.rs#L563) |
 | 관계 패턴 미완성 | `expected '->' or '-' to close the relationship pattern` | [parser.rs:720](../../engine/src/cypher/parser.rs#L720) |
 | 제약 종류 오류 | `expected UNIQUE, NOT NULL or NODE KEY` | [parser.rs:423](../../engine/src/cypher/parser.rs#L423) |
-| 패턴 컴프리헨션 | 파싱되지 않음 → `expected an expression` | [parser.rs:1052](../../engine/src/cypher/parser.rs#L1052) |
 
 ### 4.3 컴파일 단계에서 거부되는 것
 
@@ -537,12 +522,13 @@ Cypher에서 존재하지 않는 라벨은 "아무것도 매치하지 않음"이
 
 | 구문 | 실제 동작 | 대안 |
 |---|---|---|
-| `UNION` | 파싱되나 컴파일 안 됨 → **조용히 절반만** (§4.1) | SQL `UNION` |
 | `FOREACH` | 파싱 거부 | `UNWIND` + 쓰기 절 |
 | `SET a:Label` 로 **새 라벨 추가** | 이유와 함께 거부 | 타입은 식별자의 일부. 클래스 이름 변경은 `REMOVE n:Old SET n:New` |
-| 패턴 컴프리헨션 | 파싱 안 됨 | `collect()` + 서브쿼리 |
 | `shortestPath` | `unknown function` | `og_vlp()` 를 depth 순 정렬, 또는 `og_csr_hops()` |
 | 사용자 정의 프로시저 | 기구 자체가 없음 | `og_*` SQL 함수 표면 |
+
+`UNION` / `UNION ALL`(§4.1)과 패턴 컴프리헨션 `[(a)-[:R]->(m) WHERE p | e]`(가변 길이 패턴 포함)은
+이전에 이 표에 있었으나 이제 지원된다.
 | SPARQL | 미구현 (spec 006 partial) | [08_interop_and_rdf.md](08_interop_and_rdf.md) |
 
 ---
@@ -603,7 +589,6 @@ Bolt 경로도 동일하다 — 드라이버 파라미터는 jsonb로 넘어간�
 
 ## 7. 금지 / 필수
 
-- **금지**: Cypher 질의에 `UNION`을 쓰지 말 것. 오류 없이 결과가 잘린다(§4.1).
 - **금지**: 결과 jsonb 객체의 키 순서를 컬럼 순서로 믿지 말 것.
   `og_cypher_columns()`를 쓸 것.
 - **금지**: 사용자 입력을 질의 텍스트에 문자열 연결하지 말 것. `params`를 쓸 것.

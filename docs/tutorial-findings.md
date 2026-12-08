@@ -54,7 +54,7 @@
 ### 에이전트 인터페이스
 - 없는 라벨은 오류가 아니다. `og_explain_error` 가 `{"ok": true}` 를 돌려주고 후보는 NOTICE로만 나가며, Studio는 그 NOTICE를 버린다.
 - 카티션 곱 검사는 관계가 하나도 없는 패턴만 잡는다.
-- 역할의 `read_only: true` 는 감사 기록 때문에 읽기까지 막고, `max_rows` 는 적용되지 않는다.
+- 역할의 `read_only: true` 는 감사 기록 때문에 읽기까지 막는다. (`max_rows` 가 적용되지 않던 문제는 2026-12-08에 해결됐다 — 이제 결과를 자르고 NOTICE를 낸다.)
 - 스키마 예산은 토큰이 아니라 타입 개수(`max(예산/30, 8)`)로 줄인다.
 - 옳은 쓰기 질의를 `og_explain_error` 가 `COMPILE_ERROR` 로 보고한다.
 - Studio의 "did you mean" 칩이 `:sql` 접두어 없이 다시 실행되어 실패한다.

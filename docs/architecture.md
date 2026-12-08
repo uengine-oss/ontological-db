@@ -288,8 +288,9 @@ Stated plainly, with the reasoning in each `plan.md`:
   to replace the top-level parser, and Constitution principle I (never fork)
   outranks principle II. The optimiser integration — the part that actually
   matters — is real.
-- **`WITH` and `UNION` are not implemented.** They fail loudly with a suggested
-  alternative rather than silently doing something else.
+- **`WITH` and `UNION` are implemented** (`UNION` / `UNION ALL` compile each
+  branch as a subquery). Syntax that is not supported fails loudly with a
+  suggested alternative rather than silently doing something else.
 - **Deep traversal was the weak axis, and most of the weakness was the
   question, not the storage.** `og_vlp()` returns one row per *path*, which is
   what Cypher's variable-length match means — and `degreeᵏ` rows to answer

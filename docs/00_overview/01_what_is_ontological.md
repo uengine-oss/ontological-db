@@ -200,9 +200,8 @@ Cypher의 가변 길이 매치는 **경로 1개당 1행**을 낸다.
 - **Cypher가 최상위 문법이 아니다.** `og_cypher('g', $$…$$)` 함수 호출로 진입한다.
   PostgreSQL 16에 최상위 파서 대체 훅이 없고, 헌법 원칙 I이 원칙 II를 이긴다
   ([`specs/003-cypher-query-engine/plan.md`](../../specs/003-cypher-query-engine/plan.md) Complexity Tracking).
-- **`UNION` 이 동작하지 않는다.** 파서는 받아들이지만
-  ([`engine/src/cypher/parser.rs:161-168`](../../engine/src/cypher/parser.rs)),
-  컴파일러가 `Query.union` 필드를 읽지 않는다. 자세한 내용은
+- ~~**`UNION` 이 동작하지 않는다.**~~ 이제 동작한다(`UNION` / `UNION ALL` 모두 컴파일된다).
+  이전에는 컴파일러가 `Query.union` 필드를 읽지 않았다. 경위는
   [`../01_architecture/08_improvements_architecture.md`](../01_architecture/08_improvements_architecture.md) ARCH-01.
 - **샤딩이 없다.** 읽기 복제만 동작한다.
   식별자에 9비트 shard 필드는 예약되어 있으나 항상 0이 쓰인다

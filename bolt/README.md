@@ -72,7 +72,8 @@ Stated precisely, because "supported" without a matrix is not a claim
 | `CALL` procedures, APOC | whatever spec 003 supports; `docs/cypher.md` has the registry |
 
 Cypher coverage is spec 003's, unchanged: `docs/cypher.md` is the authority, and
-`UNION` and `shortestPath` fail here exactly as they fail over psql.
+what it does not support (`shortestPath`, `FOREACH`, `CALL {}`) fails here exactly
+as it fails over psql.
 
 `EXPLAIN` is the one place the gateway looks at a query at all, and it still
 does not parse one: it asks `og_cypher_check()` whether the statement writes, so

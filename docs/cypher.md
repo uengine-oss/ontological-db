@@ -27,6 +27,7 @@ SELECT og_cypher_check(query);                 -- parse only
 | `ORDER BY` | ascending/descending; may reference a `RETURN` alias |
 | `SKIP` / `LIMIT` | expressions allowed |
 | `UNWIND … AS x` | over a list expression |
+| `UNION` / `UNION ALL` | both sides must return the same column names; `UNION` removes duplicates |
 
 ### Patterns
 
@@ -39,6 +40,11 @@ SELECT og_cypher_check(query);                 -- parse only
 (a)-[:KNOWS]-(b)             -- either direction
 (a)-[:KNOWS|FOLLOWS]->(b)    -- type alternatives
 (a)-[:KNOWS*1..3]->(b)       -- variable length, trail semantics
+(a)-[:KNOWS*]->(b)           -- 1 to 8 hops
+(a)-[:KNOWS*2]->(b)          -- exactly 2 hops
+(a)-[:KNOWS*2..]->(b)        -- 2 to 8 hops
+(a)-[:KNOWS*..3]->(b)        -- 1 to 3 hops
+(a)-[:KNOWS*0..1]->(b)       -- 0 hops binds b to a itself
 p = (a)-[:KNOWS]->(b)        -- path variable
 ```
 
@@ -46,8 +52,10 @@ A label matches the type **and all of its subtypes**. That is resolved once at
 compile time through the interval index, so it costs nothing per row.
 
 Variable-length paths never repeat a relationship within one path, which is what
-keeps a cycle from expanding forever. `*..` without an upper bound is capped at 8
-hops.
+keeps a cycle from expanding forever. A bound left out follows Cypher: a missing
+lower bound is 1, a missing upper bound is unbounded — capped here at 8 hops
+(`MAX_VAR_LENGTH`), silently for now. `*n` alone means exactly `n`. (Before
+2026-12-08 a bare `*` was read as exactly one hop.)
 
 Relationships match isomorphically, as in Cypher: one `MATCH` clause never
 traverses the same relationship twice. That is what stops
@@ -109,6 +117,17 @@ A parameter is cast to the declared type of the column it is compared against,
 so the index stays usable. A parameter can never change the structure of a
 query, which makes injection structurally impossible rather than filtered.
 
+The same holds for a key of a map parameter — the usual batch shape:
+
+```sql
+SELECT og_cypher('kb',
+  $$ UNWIND $rows AS r MATCH (p:Person {id: r.id}) SET p.score = r.score $$,
+  '{"rows": [{"id": 1, "score": 0.9}, {"id": 2, "score": 0.4}]}');
+```
+
+`r.id` is read at the type of `p.id`. (Before 2026-12-08 it was read as text,
+and a bigint property failed with `operator does not exist: bigint = text`.)
+
 ---
 
 ## The Neo4j surface
@@ -125,6 +144,7 @@ original names**, so an application moves by changing its URI.
 | `WITH` | the query horizon: aggregation, then `WHERE` on the grouped rows, then the next segment. `DISTINCT`, `ORDER BY`, `SKIP`, `LIMIT` all apply |
 | `CALL … YIELD …` | the procedures below; yielded columns bind like anything else |
 | `[x IN xs WHERE p \| e]` | list comprehension, both halves optional |
+| `[(a)-[:R]->(m) WHERE p \| e]` | pattern comprehension; variable-length patterns included |
 | `any` / `all` / `none` / `single` `(x IN xs WHERE p)` | list predicates |
 | multi-label patterns `(a:A:B)` | the most specific label decides; see "Differences" |
 | `CREATE`/`DROP INDEX`, `CREATE`/`DROP CONSTRAINT` | see below |
@@ -230,15 +250,46 @@ new column, because "write first, index later" is the ordinary order.
 
 ---
 
+## Row-level security and row caps
+
+A query reads ordinary tables as the calling role, so PostgreSQL row-level
+security applies to it. `og_enable_rls(graph, type, expr)` puts a policy on a
+type (and its subtypes); `og_disable_rls(graph, type)` takes it off.
+
+A node the role cannot see is gone from every place a query could meet it:
+
+- a labelled pattern (`(n:Person)`) reads the type's table, so it is not there;
+- an unlabelled pattern and every node a variable-length hop passes through are
+  checked against their type's table, so a path through a hidden node is
+  dropped, not returned with that node's properties null;
+- a virtual relationship joins two labelled ends, so the same holds;
+- the shared registries (`og_node`, `og_edge`, `og_adj`, `og_role_player`)
+  hide that node's rows, and the edges and adjacency segments that touch it,
+  from a direct `SELECT` too.
+
+Graphs with no RLS compile and read exactly as before. With RLS on, a reader's
+deep traversal costs more: on 20,000 nodes / 60,000 edges with 10% hidden, `*`
+over 1..8 hops took 740 ms against 499 ms without the registry check. RLS
+switched on or off with plain `ALTER TABLE … ROW LEVEL SECURITY` is noticed too
+(an event trigger), so a plan compiled before the change is not reused.
+
+`og.max_rows` caps what `og_cypher`, `og_cypher_json` and `og_typeql` return.
+An agent role sets it (`og_create_role(name, '{"max_rows": 1000}')`, then
+`og_apply_role(name)`), or set it directly. A read query is cut in SQL, so a
+large result is never built; a write runs in full and only what it returns is
+cut. A NOTICE says when anything was cut. Unset, `0` or empty means no cap.
+
+---
+
 ## Not supported in this release
 
 | Construct | What happens | Alternative |
 |---|---|---|
-| `UNION` | parsed, not compiled | `UNION` the two `og_cypher()` calls in SQL |
 | `FOREACH` | rejected at parse time | `UNWIND` + write clause |
+| `CALL { … }` subqueries | rejected at parse time | `WITH` chains, or SQL around `og_cypher()` |
 | `SET a:Label` adding a *new* label | rejected with the reason | a node's type is part of its identifier here. To rename a class write `REMOVE n:Old SET n:New`; to move a node between types, create it under the target type |
-| pattern comprehensions | not parsed | `collect()` with a sub-query |
-| `shortestPath` | not implemented | `og_vlp()` ordered by depth |
+| `shortestPath`, `SHORTEST k` | not implemented | `og_vlp()` ordered by depth |
+| `range()` | unknown function | pass the list as a parameter, or `UNWIND` a literal list |
 | user-defined procedures | no mechanism | the `og_*` SQL function surface |
 
 Check the current state programmatically:

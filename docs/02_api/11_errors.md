@@ -263,14 +263,14 @@ ERROR:  unknown label 'Persn' in graph 'social'. did you mean: Person
 
 | 상황 | 실제 동작 | 근거 |
 |---|---|---|
-| Cypher `UNION` | **조용히 첫 절반만 반환** | `compile.rs`에 `union` 참조 0건 ([03_cypher.md §4.1](03_cypher.md)) |
+| ~~Cypher `UNION`~~ | **해결됨** — 이제 두 분기 모두 반환한다(이전에는 조용히 첫 절반만) | [03_cypher.md §4.1](03_cypher.md) |
 | 존재하지 않는 라벨 | `NOTICE` + 0행 | [catalog/types.rs:168](../../engine/src/catalog/types.rs#L168) |
 | 한 상속 체인에 없는 다중 라벨 | 조용히 `LabelMatch::Nothing` → 0행 | [catalog/types.rs:187](../../engine/src/catalog/types.rs#L187) |
 | 존재하지 않는 id에 `og_set_node_props` | 0행 UPDATE, 성공 반환 | [storage/mod.rs:320](../../engine/src/storage/mod.rs#L320) |
 | 존재하지 않는 id에 `og_delete_node` | **`1` 반환** (`og_delete_edge`는 `0`) | [storage/mod.rs:355](../../engine/src/storage/mod.rs#L355) |
 | `source_prop` 없는 임베딩에 `og_mark_embedded` | 조용히 `return` | [vector/mod.rs:368](../../engine/src/vector/mod.rs#L368) |
-| `og_apply_role`의 `max_rows` | `SET og.max_rows`만 하고 **읽는 코드 없음** | [agent/mod.rs:437](../../engine/src/agent/mod.rs#L437) |
-| `og_apply_role`의 `SET` 실패 | `.ok()`로 무시, JSON은 "적용됨" | [agent/mod.rs:427](../../engine/src/agent/mod.rs#L427) |
+| `og.max_rows` 초과 (`og_apply_role`의 `max_rows`) | 오류 없이 n행에서 **잘리고** `NOTICE: og.max_rows = n: the result was cut at n rows` (2026-12-08부터. 이전에는 읽는 코드가 없었다) | `engine/src/cypher/mod.rs` `cap_rows()` |
+| ~~`og_apply_role`의 `SET` 실패~~ | **해결됨 (2026-12-08)** — 이제 역할 이름을 담은 오류가 난다(이전에는 `.ok()`로 무시) | `engine/src/agent/mod.rs` `og_apply_role` |
 | `og_typeql`의 `_params` | **완전히 무시** | [typeql/mod.rs:52](../../engine/src/typeql/mod.rs#L52) |
 | `og_similar`의 `graph` | **완전히 무시** (`let _ = graph;`) | [vector/mod.rs:173](../../engine/src/vector/mod.rs#L173) |
 | `og_dump_rdf`의 잘못된 `format` | 조용히 Turtle | [adapters/rdf.rs:697](../../engine/src/adapters/rdf.rs#L697) |
@@ -282,8 +282,8 @@ ERROR:  unknown label 'Persn' in graph 'social'. did you mean: Person
 | `og_typeql_script`의 감사 | **아예 기록하지 않음** | [typeql/mod.rs:99](../../engine/src/typeql/mod.rs#L99) |
 
 **필수 규칙**: 위 표의 동작을 성공으로 해석하지 말 것.
-특히 `UNION`, `og_typeql(_params)`, `og_apply_role(max_rows)`는
-**있는 줄 알고 쓰면 조용히 잘못 동작한다.**
+특히 `og_typeql(_params)`는 **있는 줄 알고 쓰면 조용히 잘못 동작한다.**
+`og.max_rows`로 잘린 결과는 NOTICE로만 알 수 있다.
 
 ---
 

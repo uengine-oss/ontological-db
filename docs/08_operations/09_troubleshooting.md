@@ -117,8 +117,9 @@ Studio는 이 셋을 `POST /api/diagnose` 하나로 묶어 노출한다
 
 ### 알려진 미지원
 
-`bolt/README.md:74-75`가 명시한다: `UNION`과 `shortestPath`는
-**psql 경로와 Bolt 경로에서 동일하게 실패한다.** 지원 범위의 권위는
+`bolt/README.md:74-75`가 명시한다: `shortestPath`는
+**psql 경로와 Bolt 경로에서 동일하게 실패한다.** (같은 줄이 `UNION`도 실패한다고 적고 있으나,
+`UNION` / `UNION ALL`은 이제 컴파일되어 동작한다.) 지원 범위의 권위는
 [`docs/cypher.md`](../cypher.md)이며, 스펙 상태표는 `README.md`에 있다.
 
 ---
@@ -313,8 +314,8 @@ raw 핸드셰이크로 어느 포트가 Bolt를 말하는지 검사한다
 | 1 | `start.sh`의 확장 생성 + 데모 적재 | `start.sh:51` — 블록 전체가 `>/dev/null 2>&1` | `SELECT ontological_version()` 및 노드 수 확인 |
 | 2 | `start.sh`의 PostgreSQL 기동 | `start.sh:37` — `|| true` | `pg_isready` |
 | 3 | `start.sh`의 Bolt 빌드 | `start.sh:60` — `|| true` | `pgrep -af ontological-bolt` |
-| 4 | `og_apply_role`의 모든 `SET` | `engine/src/agent/mod.rs:427,430,434,438` — 전부 `.ok()` | `SHOW statement_timeout` 등으로 직접 확인 |
-| 5 | `og.max_rows` 제한 | 설정만 되고 읽는 코드가 없다 | 행 수가 제한되지 않는다 — `OPS-11` |
+| 4 | ~~`og_apply_role`의 모든 `SET`~~ | **해결됨 (2026-12-08)**: 이전에는 전부 `.ok()`. 이제 `SET` 실패가 역할 이름을 담은 오류로 드러난다 | — |
+| 5 | ~~`og.max_rows` 제한~~ | **해결됨 (2026-12-08)**: `og_cypher`·`og_typeql`이 읽어 결과를 자른다 | 잘리면 `NOTICE: og.max_rows = N: the result was cut at N rows` — `OPS-11` |
 | 6 | 씨앗 설정 키 4종의 변경 | 읽는 코드가 없다 | 동작이 바뀌지 않는다 — `OPS-10` |
 | 7 | 감사 로그 기록 | `engine/src/cypher/mod.rs:134` — `.ok()` | `og_data.og_audit` 행 수가 호출 수와 맞는지 |
 | 8 | 타입 별칭 뷰 생성 | `engine/src/catalog/types.rs:96` — `pgrx::log!`로 남기고 계속 진행. "Never fatal: the view is a convenience" | PostgreSQL 서버 로그에서 `could not create the alias view` 검색 |

@@ -104,7 +104,7 @@ AGE도 `cypher()` 호출을 질의 트리로 재작성한다. 다만 `agtype` �
 일반 인덱스가 없어서 조인 순서를 데이터가 아니라 기본값으로 고른다
 ([`docs/comparison.md`](../comparison.md) "A correction to how this repository has described AGE").
 
-**AGE를 골라야 할 때**: openCypher 커버리지가 더 중요하고 (`UNION`, `shortestPath` 등),
+**AGE를 골라야 할 때**: openCypher 커버리지가 더 중요하고 (`shortestPath` 등),
 깊은 순회를 쓰지 않으며, 이미 AGE 위에 데이터가 있을 때.
 
 ---
@@ -207,7 +207,7 @@ raw storage 경로(4.33 ms)보다 느리다.
 
 - 3홉 이내 지연시간이 SLA인 워크로드 — Neo4j가 11배 빠르다.
 - 순수 도달성만 필요하고 타입/패턴/RLS가 필요 없을 때 — 재귀 CTE 또는 pgGraph가 더 낫다.
-- `UNION`, `shortestPath`, `CALL {}`, GDS가 필요할 때 — 미지원이다
+- `shortestPath`, `CALL {}`, GDS가 필요할 때 — 미지원이다
   ([`docs/cypher.md`](../cypher.md), [`bolt/README.md`](../../bolt/README.md)).
 - 쓰기 확장을 위해 샤딩이 필요할 때 — 설계만 있고 구현이 없다 (spec 007).
 - SPARQL 엔드포인트가 필요할 때 — 미구현이다 (spec 006 partial).

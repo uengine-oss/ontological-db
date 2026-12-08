@@ -365,15 +365,18 @@ SELECT og_estimate('default', 'MATCH (a:Person), (b:Person) RETURN a.name, b.nam
 | `statement_timeout_ms` | int | `SET statement_timeout = <ms>` | ✅ 작동 |
 | `work_mem_kb` | int | `SET work_mem = <n>` | ✅ 작동 |
 | `read_only` | bool (`true`일 때만) | `SET default_transaction_read_only = on` | ✅ **다음 트랜잭션부터** |
-| `max_rows` | int | `SET og.max_rows = <n>` | ❌ **무연산** |
+| `max_rows` | int | `SET og.max_rows = <n>` | ✅ `og_cypher`·`og_cypher_json`·`og_typeql` 결과를 n행에서 자름 (NOTICE) |
 
-> ⚠️ **`max_rows`는 아무 효과가 없다.** `og.max_rows`를 **읽는 코드가 저장소
-> 어디에도 없다** (`grep -rn 'max_rows' engine/ portal/ bolt/` → `agent/mod.rs`의
-> 쓰기 두 줄뿐). `docs/api.md:178`의 "row caps"는 구현되지 않은 기능이다
-> → [12_improvements_api.md](12_improvements_api.md) **API-21**.
+> **`max_rows`는 결과를 자른다** (2026-12-08부터. 이전에는 읽는 코드가 없었다 →
+> [12_improvements_api.md](12_improvements_api.md) **API-21**). `og_cypher`·`og_cypher_json`·`og_typeql`이
+> `current_setting('og.max_rows', true)`를 읽어 결과를 n행에서 자르고, 잘리면
+> `NOTICE: og.max_rows = n: the result was cut at n rows`를 낸다. 오류는 아니다.
+> Cypher 읽기 질의는 SQL에서 `LIMIT`으로 잘리고(질의의 `ORDER BY`는 유지), 쓰기 질의와
+> `og_typeql`은 끝까지 실행된 뒤 반환 행만 잘린다. 미설정·빈 값·0·음수는 무제한, 정수가 아닌 값은 오류다.
+> 엔진 내부 호출(액션)은 잘리지 않는다. 시험: `engine/tests/sql/21_max_rows.sql`.
 
-> ⚠️ 네 개의 `SET` 모두 `.ok()`로 결과를 버린다. 실패해도 반환 JSON은
-> "적용됨"이라고 말한다.
+> 네 개의 `SET` 중 하나라도 실패하면 역할 이름을 담은 오류가 난다(이전에는 `.ok()`로
+> 버렸다). 다만 모두 세션 `SET`(`SET LOCAL` 아님)이므로 호출자가 `RESET`으로 풀 수 있다.
 
 **반환**
 
@@ -579,8 +582,8 @@ SELECT og_set_setting('genai.enabled', 'on');
 - **금지**: `og_explain_error`가 `{"ok": true}`를 준다고 해서 질의가 옳다고
   결론짓지 말 것. 라벨 오타는 잡히지 않는다(§3.1). 라벨 검증은
   `og_schema()` / `og_schema_for()` 로 별도로 할 것.
-- **금지**: `og_apply_role`의 `max_rows`에 의존하지 말 것 — **무연산**이다.
-  행 제한이 필요하면 질의에 `LIMIT`을 쓰거나 애플리케이션에서 자를 것.
+- **금지**: `og_apply_role`의 `max_rows`를 보안 경계로 쓰지 말 것 — 호출자가
+  `RESET og.max_rows`로 풀 수 있다. 결과가 잘렸는지는 NOTICE로만 알 수 있다.
 - **금지**: `og_estimate`의 `would_run: true`를 실행 승인으로 쓰지 말 것.
 - **금지**: `og_diagnose_empty`를 큰 그래프에 습관적으로 부르지 말 것 —
   부분 패턴을 실제로 실행한다.

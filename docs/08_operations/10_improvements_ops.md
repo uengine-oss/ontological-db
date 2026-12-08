@@ -31,7 +31,7 @@
 | [OPS-08](#ops-08) | 확장 수준 헬스체크 함수 부재 | **Med** | `engine/src/` 전체, `portal/server/index.js:151` |
 | [OPS-09](#ops-09) | Studio에 `SIGTERM` 핸들러가 없다 | **Low** | `portal/server/index.js:374`, `start.sh:73` |
 | [OPS-10](#ops-10) | 씨앗 설정 키 4종을 읽는 코드가 없다 | **Med** | `engine/sql/bootstrap.sql:256-260` |
-| [OPS-11](#ops-11) | `og.max_rows` 가드레일이 설정만 되고 읽히지 않는다 | **Med** | `engine/src/agent/mod.rs:437-439` |
+| [OPS-11](#ops-11) | `og.max_rows` 가드레일이 설정만 되고 읽히지 않는다 — **해결됨 (2026-12-08)** | **Med** | `engine/src/agent/mod.rs:437-439` |
 | [OPS-12](#ops-12) | Studio 커넥션 풀 `max: 8` 하드코딩 + 질의 타임아웃 없음 | **Med** | `portal/server/index.js:21-29,296-308` |
 | [OPS-13](#ops-13) | 회귀·벤치 게이트가 전부 수동 실행 | **High** | `.github` 부재, `bench/harness.py:1221` |
 | [OPS-14](#ops-14) | `tests/run.sh`의 무결성 결과가 종료 코드에 반영되지 않는다 | **Med** | `tests/run.sh:71-75` |
@@ -197,6 +197,7 @@
 | **제안** | ① `og_cypher`/`og_typeql`의 결과 반환 지점에서 `current_setting('og.max_rows', true)`를 읽어 잘라내고, 잘렸다는 사실을 결과나 NOTICE로 알린다. ② 구현 전까지는 `og_apply_role`이 지원하지 않는 키를 만나면 NOTICE로 알린다. ③ `.ok()`를 실제 오류 처리로 바꿔 `SET` 실패가 드러나게 한다 |
 | **예상 효과** | 선언한 가드레일과 실제 동작이 일치한다 |
 | **리스크** | 행 제한을 도입하면 기존에 전체 결과를 받던 호출자의 동작이 바뀐다. 기본값은 무제한으로 두고 명시적으로 설정한 세션에만 적용해야 한다 |
+| **상태** | **해결됨 (2026-12-08)**: og_cypher·og_typeql이 og.max_rows를 읽어 결과를 자르고 NOTICE를 낸다(읽기 질의는 SQL에서 LIMIT). og_apply_role의 SET 실패는 오류로 드러난다. 시험: engine/tests/sql/21_max_rows.sql. 제안 ①·③이 반영됐다(미설정·0·음수는 무제한). ②는 해당 없음 |
 
 ---
 
@@ -321,7 +322,7 @@ psql -h "$HOST" -p "$PORT" -d "$DB" -tAc "SELECT count(*) FROM og_check_integrit
 | Bolt가 TLS를 종단하지 않는 것 | 명시된 설계 — 앞단 프록시 (`bolt/README.md:68`) |
 | Bolt 5.x 미지원 | 명시된 지원 매트릭스 (`bolt/README.md:60-61`) |
 | 벤치마크에 동시성 워크로드가 없는 것 | 하네스의 공백으로 이미 선언되어 있다 (`bench/README.md:127`) |
-| Cypher의 `UNION` 미구현 | 기능 범위이지 운영 문제가 아니다. `README.md`의 스펙 상태표와 [`docs/cypher.md`](../cypher.md) 참조 |
+| ~~Cypher의 `UNION` 미구현~~ (이제 `UNION` / `UNION ALL`은 동작한다) | 기능 범위이지 운영 문제가 아니다. `README.md`의 스펙 상태표와 [`docs/cypher.md`](../cypher.md) 참조 |
 
 ---
 

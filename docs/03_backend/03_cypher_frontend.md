@@ -122,9 +122,9 @@ VECTOR  FULLTEXT  RANGE  TEXT  POINT  KEY
 | `CALL { … }` (서브쿼리) | ❌ | — | 파싱 오류 |
 | `LOAD CSV` | ❌ | — | 파싱 오류 |
 
-> **`UNION`은 파싱되지만 실행되지 않는다.** `ast::Query.union` 필드(`ast.rs:213-214`)는
-> 채워지지만 `Compiler::compile_read`(`compile.rs:351-370`)는 `q.clauses`만 읽고 `union`을 보지 않는다.
-> 브리핑 7절 스펙 상태표의 "003 working (`UNION` 미구현)"과 일치한다.
+> **(수정 전 기록)** `UNION`은 파싱되지만 실행되지 않았다. `ast::Query.union` 필드는
+> 채워졌지만 `Compiler::compile_read`는 `q.clauses`만 읽고 `union`을 보지 않았다.
+> 지금은 위 표대로 컴파일된다.
 
 ### 3.2 패턴 커버리지
 

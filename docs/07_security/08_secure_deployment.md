@@ -207,7 +207,8 @@ SELECT og_add_property('default', 'Person', 'age',   'int');
 ### 3.2 리소스 한도는 역할에 건다
 
 `og_apply_role`(`engine/src/agent/mod.rs:415-441`)은 세션 GUC 만 설정하며
-호출자가 되돌릴 수 있고, `og.max_rows` 는 **어떤 코드도 읽지 않는다**.
+호출자가 되돌릴 수 있다. `og.max_rows` 는 2026-12-08부터 `og_cypher`·`og_typeql` 이
+읽어 결과를 자르지만, 이것도 `RESET` 으로 풀린다.
 
 ```sql
 ALTER ROLE og_app SET statement_timeout            = '30s';

@@ -17,12 +17,12 @@
 |---|---|---|---|
 | 001 | [네이티브 그래프 스토리지](../../specs/001-graph-storage-engine/) | **working** | Table Access Method 아님 (v2 항목) |
 | 002 | [온톨로지 타입 시스템/상속 인덱싱](../../specs/002-ontology-type-system/) | **working** | — |
-| 003 | [네이티브 Cypher 엔진](../../specs/003-cypher-query-engine/) | **working** | `UNION` 미구현 (아래 ⚠️), `shortestPath` 미구현, 최상위 문법 아님 |
+| 003 | [네이티브 Cypher 엔진](../../specs/003-cypher-query-engine/) | **working** | `UNION` 수정됨 (아래 ✅), `shortestPath` 미구현, 최상위 문법 아님 |
 | 004 | [벡터/하이브리드 시맨틱 검색](../../specs/004-vector-hybrid-search/) | **working** | — |
 | 005 | [PostgreSQL/Supabase 인터op](../../specs/005-postgres-supabase-interop/) | **working** | — |
 | 006 | [RDF/OWL/SPARQL/SHACL](../../specs/006-semantic-web-adapters/) | **partial** | SPARQL 미구현, SHACL 미확인, GraphQL 미구현 |
 | 007 | [분산 클러스터](../../specs/007-distributed-cluster/) | **read replica만** | 샤딩은 설계만. shard 비트는 예약되어 있으나 항상 0 |
-| 008 | [에이전트 네이티브 인터페이스](../../specs/008-agent-native-interface/) | **working** | `max_rows` 한도가 강제되지 않음 (아래 ⚠️) |
+| 008 | [에이전트 네이티브 인터페이스](../../specs/008-agent-native-interface/) | **working** | `max_rows` 한도 강제됨 (2026-12-08, 아래 ✅). 세션 `SET` 이라 `RESET` 으로 해제 가능 |
 | 009 | [벤치마크/적합성 하네스](../../specs/009-benchmark-conformance/) | **working** | openCypher TCK 통과율 자동 게이트는 미확인 |
 | 010 | [TypeQL 질의 표면](../../specs/010-typeql-query-surface/) | **partial** | UDF(`fun`)는 파싱/저장/왕복만, 평가 불가 |
 | 011 | [Bolt 프로토콜 게이트웨이](../../specs/011-bolt-protocol-gateway/) | **working** | Bolt 3.x/5.x, `Path`, 시공간 타입, TLS, 실 라우팅 미지원 |
@@ -56,7 +56,7 @@
 ### 003 — `shortestPath`
 
 파서에 해당 토큰 처리가 없다. `bolt/README.md` 가 "`UNION` 과 `shortestPath` 는
-psql에서 실패하는 것과 똑같이 여기서도 실패한다"고 명시한다.
+psql에서 실패하는 것과 똑같이 여기서도 실패한다"고 명시한다(`UNION` 부분은 이제 틀렸다 — 위 ✅).
 백엔드 로컬 CSR 경로에는 양방향 최단거리(`og_csr_hops`)가 있으나
 **Cypher 문법으로 연결되어 있지 않다** ([`engine/src/storage/traverse.rs:434-476`](../../engine/src/storage/traverse.rs)).
 
@@ -73,7 +73,7 @@ PostgreSQL 16에 최상위 파서를 확장이 교체할 수 있는 훅이 없�
 
 - `plan.md` 의 Phasing 표는 P6 "WITH 체이닝, UNION — 미착수"라고 되어 있고,
   Complexity Tracking에도 "WITH 미지원"이 남아 있다.
-- [`docs/architecture.md`](../architecture.md) 도 "`WITH` and `UNION` are not implemented" 라고 적혀 있다.
+- [`docs/architecture.md`](../architecture.md) 도 "`WITH` and `UNION` are not implemented" 라고 적혀 있었다(2026-12-08 정정).
 - **그러나 코드에는 `Compiler::compile_with()` 가 구현되어 있고**
   ([`engine/src/cypher/compile.rs:372-408`](../../engine/src/cypher/compile.rs)),
   README 상태표는 `WITH` 를 working으로 적는다.
@@ -115,7 +115,7 @@ PostgreSQL 16에 최상위 파서를 확장이 교체할 수 있는 훅이 없�
 > 이 경로가 실제로 대기 서버에서 어떻게 동작하는지는 **미확인**이며,
 > [`08_improvements_architecture.md`](../01_architecture/08_improvements_architecture.md) **ARCH-03** 에 정리했다.
 
-### ⚠️ 008 — `max_rows` 한도가 강제되지 않는다
+### ✅ 008 — `max_rows` 한도: **강제됨 (2026-12-08. 이전에는 읽는 코드가 없었다)**
 
 `og_apply_role(name)` 은 역할의 한도를 세션에 적용한다:
 
@@ -124,12 +124,17 @@ PostgreSQL 16에 최상위 파서를 확장이 교체할 수 있는 훅이 없�
 | `statement_timeout_ms` | `SET statement_timeout` | ✅ PostgreSQL이 강제 |
 | `work_mem_kb` | `SET work_mem` | ✅ PostgreSQL이 강제 |
 | `read_only` | `SET default_transaction_read_only = on` | ✅ PostgreSQL이 강제 |
-| `max_rows` | `SET og.max_rows = N` | ❌ **읽는 코드가 없다** |
+| `max_rows` | `SET og.max_rows = N` | ✅ 엔진이 강제 — `og_cypher`·`og_cypher_json`·`og_typeql` 결과를 N행에서 자르고 NOTICE |
 
-`og.max_rows` 는 커스텀 GUC로 등록되지도 않았고
-(`engine/src/` 에 `GucRegistry` 호출 없음), 질의 경로 어디에서도 읽히지 않는다
-([`engine/src/agent/mod.rs:437-439`](../../engine/src/agent/mod.rs)).
-개선안: [`08_improvements_architecture.md`](../01_architecture/08_improvements_architecture.md) **ARCH-09**.
+`og_cypher`·`og_typeql` 이 `current_setting('og.max_rows', true)` 를 읽어 결과를 자르고,
+잘리면 `NOTICE: og.max_rows = N: the result was cut at N rows` 를 낸다(오류 아님).
+Cypher 읽기 질의는 SQL에서 `LIMIT` 으로 잘리고, 쓰기 질의는 끝까지 실행된 뒤 반환 행만 잘린다.
+미설정·0·음수는 무제한. `og_apply_role` 의 `SET` 실패도 이제 오류로 드러난다
+([`engine/src/cypher/mod.rs`](../../engine/src/cypher/mod.rs) `max_rows()`·`cap_rows()`,
+시험 [`engine/tests/sql/21_max_rows.sql`](../../engine/tests/sql/21_max_rows.sql)).
+남은 한계: 커스텀 GUC로 등록되지 않았고(`GucRegistry` 호출 없음), 세션 `SET` 이라
+호출자가 `RESET` 으로 풀 수 있다.
+경위: [`08_improvements_architecture.md`](../01_architecture/08_improvements_architecture.md) **ARCH-09**.
 
 ### 009 — TCK 자동 게이트
 
@@ -181,8 +186,8 @@ PostgreSQL 16에 최상위 파서를 확장이 교체할 수 있는 훅이 없�
 | 미지의 Cypher 함수 | 지원 함수 목록과 함께 오류 ([`compile.rs:1558-1566`](../../engine/src/cypher/compile.rs)) | ✅ 올바름 |
 | 존재하지 않는 라벨 | `NOTICE` + 빈 결과 (Cypher 의미론) ([`types.rs:160-175`](../../engine/src/catalog/types.rs)) | ✅ 올바름 |
 | 존재하지 않는 타입(쓰기) | 편집 거리 기반 후보 제안 오류 ([`types.rs:129-138`](../../engine/src/catalog/types.rs)) | ✅ 올바름 |
-| **Cypher `UNION`** | **조용히 첫 분기만 반환** | ❌ **원칙 위반** |
-| **에이전트 `max_rows`** | **조용히 무시** | ❌ **원칙 위반** |
+| Cypher `UNION` | 두 분기 모두 반환 (이전에는 조용히 첫 분기만) | ✅ 수정됨 |
+| 에이전트 `max_rows` | 결과를 잘라 `NOTICE` (이전에는 조용히 무시) | ✅ 수정됨 (2026-12-08) |
 
 ---
 
@@ -207,7 +212,7 @@ PostgreSQL 16에 최상위 파서를 확장이 교체할 수 있는 훅이 없�
 
 **Forbidden**
 - 이 문서와 [`README.md`](../../README.md) 상태표를 따로 갱신하지 말 것. 항상 같은 PR에서.
-- "파싱되니까 지원된다"고 판단하지 말 것. `UNION` 이 반례다.
+- "파싱되니까 지원된다"고 판단하지 말 것. 수정 전의 `UNION` 이 반례였다.
 - `docs/architecture.md` 와 `specs/003-*/plan.md` 의 "WITH 미지원" 서술을 근거로 인용하지 말 것 — 낡았다.
 
 **Required**
