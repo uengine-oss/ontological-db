@@ -88,6 +88,18 @@ RESET ROLE;
 SELECT pg_temp.expect('owner og_node', (SELECT count(*) FROM og_data.og_node n JOIN og_catalog.type t USING (type_id) JOIN og_catalog.graph g USING (graph_id) WHERE g.name = 'w'), 4::bigint);
 SELECT pg_temp.expect('owner virtual path', pg_temp.names($$MATCH (q:Q)-[:REFERS]->(m)-[:K]->(n) RETURN n.name AS x$$), 'c');
 
+\echo '=== og_refresh_rls restores the policies after a restore ==='
+-- pg_dump does not carry the policies written into the extension's tables; a
+-- restore brings back `true`. Simulate that, then repair it.
+ALTER POLICY og_read ON og_data.og_node USING (true);
+SET ROLE og_t20_reader;
+SELECT pg_temp.expect('og_node open after a simulated restore', (SELECT count(*) FROM og_data.og_node n JOIN og_catalog.type t USING (type_id) JOIN og_catalog.graph g USING (graph_id) WHERE g.name = 'w'), 4::bigint);
+RESET ROLE;
+SELECT og_refresh_rls();
+SET ROLE og_t20_reader;
+SELECT pg_temp.expect('og_node after og_refresh_rls', (SELECT count(*) FROM og_data.og_node n JOIN og_catalog.type t USING (type_id) JOIN og_catalog.graph g USING (graph_id) WHERE g.name = 'w'), 3::bigint);
+RESET ROLE;
+
 \echo '=== og_disable_rls puts it back ==='
 DO $$ BEGIN EXECUTE format('DROP POLICY t20 ON %s', pg_temp.ptab()); END $$;
 SELECT og_enable_rls('w', 'P', $$p_name <> 'b'$$);

@@ -847,7 +847,17 @@ BEGIN
 END
 $$;
 
-CREATE FUNCTION og__rls_ddl() RETURNS event_trigger
+-- Bring the registry policies, the visibility probe and the plan cache in line
+-- with which node types are under RLS now. The event trigger below calls it
+-- with force = false, so it does nothing unless the set changed.
+--
+-- Call it yourself (force defaults to true) after pg_dump / pg_restore: the
+-- policies and the probe belong to the extension, so a dump does not carry
+-- what was written into them and a restore brings back the install-time
+-- `true`, while the storage tables come back with RLS on. Also after
+-- installing this version into a database that already has RLS types.
+-- Returns the RLS node types it found.
+CREATE FUNCTION og_refresh_rls(force bool DEFAULT true) RETURNS int4[]
 LANGUAGE plpgsql SECURITY DEFINER SET search_path FROM CURRENT AS $$
 DECLARE
     now_t int4[] := og__rls_node_types();
@@ -857,8 +867,8 @@ DECLARE
     body  text := 'BEGIN' || chr(10);
 BEGIN
     SELECT types INTO was FROM og_catalog.rls_seen;
-    IF now_t = was THEN
-        RETURN;
+    IF NOT force AND now_t = was THEN
+        RETURN now_t;
     END IF;
     UPDATE og_catalog.rls_seen SET types = now_t;
 
@@ -894,6 +904,14 @@ BEGIN
         VALUES (nextval('og_catalog.schema_version_seq'), g,
                 'row-level security changed', og__schema_snapshot(g));
     END LOOP;
+    RETURN now_t;
+END
+$$;
+
+CREATE FUNCTION og__rls_ddl() RETURNS event_trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path FROM CURRENT AS $$
+BEGIN
+    PERFORM og_refresh_rls(false);
 END
 $$;
 
