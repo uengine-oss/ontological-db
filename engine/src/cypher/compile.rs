@@ -1832,10 +1832,16 @@ impl Compiler {
                 match self.binds.get(v).cloned() {
                     Some(Bind::Node { alias, tid }) => self.prop_sql(&alias, tid, p).0,
                     Some(Bind::Rel { alias: Some(a), tid, .. }) => self.prop_sql(&a, tid, p).0,
+                    // Both read a key out of a jsonb document, which `->>`
+                    // gives as text. Compared against a typed column — a map
+                    // from UNWIND $rows matched as `{id: r.id}` against a bigint
+                    // property — that is `bigint = text`, which PostgreSQL
+                    // refuses. Read it out at the type asked for, as a
+                    // parameter is.
                     Some(Bind::Rel { id_expr, .. }) => {
-                        format!("(og_edge_json({id_expr}) ->> {})", sql_str(p))
+                        json_key(&format!("og_edge_json({id_expr})"), p, hint)
                     }
-                    Some(Bind::Scalar { sql }) => format!("({sql} ->> {})", sql_str(p)),
+                    Some(Bind::Scalar { sql }) => json_key(&sql, p, hint),
                     Some(Bind::Path { .. }) => {
                         return Err(format!("'{v}' is a path; use length({v}) or nodes({v})"))
                     }
@@ -2538,6 +2544,18 @@ pub fn quote_ident(s: &str) -> String {
 }
 
 /// SQL string literal with proper escaping.
+/// `doc.key` for a jsonb document, read out at the SQL type the context asks
+/// for: text by default (`->>`), jsonb as is (`->`), anything else cast from
+/// the text.
+fn json_key(doc: &str, key: &str, hint: Option<&str>) -> String {
+    let k = sql_str(key);
+    match hint {
+        Some("jsonb") => format!("({doc} -> {k})"),
+        Some(t) if t != "text" => format!("({doc} ->> {k})::{t}"),
+        _ => format!("({doc} ->> {k})"),
+    }
+}
+
 pub fn sql_str(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }

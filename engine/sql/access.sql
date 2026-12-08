@@ -506,6 +506,51 @@ LANGUAGE sql STABLE AS $$
     ), false)
 $$;
 
+-- ----------------------------------------------------------------------------
+-- Reading the shared registries under row-level security on a node type
+--
+-- og_enable_rls puts a policy on a type's storage table, but every node also has
+-- a row in og_node, every edge one in og_edge, every adjacency segment one in
+-- og_adj — and those used to read `true`. A role that could not see a node could
+-- still list its id and type, and the edges and adjacency around it, by
+-- selecting from the registries directly.
+--
+-- So a registry row that belongs to a node type under RLS is visible exactly
+-- when that node's row in its storage table is: the same check, run as the same
+-- role, so the type's own policy decides. The policies below start as `true`;
+-- og__rls_ddl rewrites them with the current list of RLS types written in as a
+-- constant whenever that list changes. A graph with no RLS anywhere therefore
+-- reads exactly as before, and rows of other types pay one array comparison.
+-- (A list computed inside the policy — a subquery — ran once per statement,
+-- and the engine issues a statement per row in places such as og_node_json:
+-- that made a reader's traversal 2-3x slower even with no RLS at all.) The
+-- owner and superusers bypass these policies as they always have.
+-- ----------------------------------------------------------------------------
+
+-- Node types whose storage table has row-level security enabled, in order.
+CREATE FUNCTION og__rls_node_types() RETURNS int4[]
+LANGUAGE sql STABLE AS $$
+    SELECT COALESCE(array_agg(t.type_id ORDER BY t.type_id), '{}')
+      FROM og_catalog.type t
+      JOIN pg_class c ON c.oid = to_regclass(t.storage_table)
+     WHERE t.storage_table LIKE 'og\_data.n\_%'
+       AND c.relkind = 'r'
+       AND c.relrowsecurity
+$$;
+
+-- Can the current role see node `nid` of type `tid` in its storage table?
+--
+-- The body is generated: og__rls_ddl (below) rewrites it whenever the set of
+-- RLS node types changes, with one static branch per type. Static statements
+-- keep their plans for the session, where a dynamic EXECUTE planned the probe
+-- again on every row — about 56µs a row, which made a reader's traversal 4-5x
+-- slower. A branch checks the table privilege first and runs only for rows of
+-- its type, so a role with no SELECT on some other graph's table sees nothing
+-- of it instead of failing the whole scan. Until a type is under RLS, every
+-- node is visible here, as it is through its table.
+CREATE FUNCTION og__row_visible(tid int4, nid int8) RETURNS bool
+LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN true; END $$;
+
 ALTER TABLE og_data.og_node ENABLE ROW LEVEL SECURITY;
 CREATE POLICY og_read   ON og_data.og_node FOR SELECT USING (true);
 CREATE POLICY og_insert ON og_data.og_node FOR INSERT WITH CHECK (og_type_priv(type_id, 'INSERT'));
@@ -759,3 +804,103 @@ COMMENT ON FUNCTION og_grant(text, text, text) IS
 
 COMMENT ON FUNCTION og_revoke(text, text) IS
   'Take back what og_grant handed out. Naming a graph takes back that project alone and leaves the role''s other access in place; ''*'' clears the role out entirely. The role itself is left alone either way.';
+
+
+-- ============================================================================
+-- Row-level security changed outside og_enable_rls / og_disable_rls
+--
+-- Compiled Cypher depends on which node types are under RLS (unlabelled scans
+-- and variable-length hops add a visibility check for them), and compiled SQL
+-- is cached by schema version. og_enable_rls bumps the version; a plain
+-- `ALTER TABLE og_data.n_3 ENABLE ROW LEVEL SECURITY` did not, so a plan
+-- compiled before it — without the check — went on being used.
+--
+-- The trigger compares the set of RLS node types with the one it last saw and
+-- bumps the version of each graph whose set changed. Every other ALTER TABLE
+-- (the engine adds columns as properties appear) costs one catalog query.
+-- ============================================================================
+
+CREATE TABLE og_catalog.rls_seen (types int4[] NOT NULL);
+INSERT INTO og_catalog.rls_seen VALUES ('{}');
+
+-- The registry read policies for a given set of RLS node types.
+CREATE FUNCTION og__rls_write_policies(rls int4[]) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE
+    lit text := quote_literal(rls::text) || '::int4[]';
+    node text;
+    vis  text := '(og_id_type(%1$s) <> ALL (%2$s) OR og__row_visible(og_id_type(%1$s), %1$s))';
+BEGIN
+    IF cardinality(rls) = 0 THEN
+        EXECUTE 'ALTER POLICY og_read ON og_data.og_node        USING (true)';
+        EXECUTE 'ALTER POLICY og_read ON og_data.og_edge        USING (true)';
+        EXECUTE 'ALTER POLICY og_read ON og_data.og_adj         USING (true)';
+        EXECUTE 'ALTER POLICY og_read ON og_data.og_role_player USING (true)';
+        RETURN;
+    END IF;
+    node := format('(type_id <> ALL (%s) OR og__row_visible(type_id, id))', lit);
+    EXECUTE format('ALTER POLICY og_read ON og_data.og_node USING %s', node);
+    EXECUTE format('ALTER POLICY og_read ON og_data.og_edge USING (%s AND %s)',
+                   format(vis, 'src', lit), format(vis, 'dst', lit));
+    EXECUTE format('ALTER POLICY og_read ON og_data.og_adj USING %s', format(vis, 'src', lit));
+    EXECUTE format('ALTER POLICY og_read ON og_data.og_role_player USING %s', format(vis, 'player_id', lit));
+END
+$$;
+
+CREATE FUNCTION og__rls_ddl() RETURNS event_trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path FROM CURRENT AS $$
+DECLARE
+    now_t int4[] := og__rls_node_types();
+    was   int4[];
+    g     int4;
+    r     record;
+    body  text := 'BEGIN' || chr(10);
+BEGIN
+    SELECT types INTO was FROM og_catalog.rls_seen;
+    IF now_t = was THEN
+        RETURN;
+    END IF;
+    UPDATE og_catalog.rls_seen SET types = now_t;
+
+    -- Regenerate the visibility probe used by the registry policies.
+    FOR r IN
+        SELECT t.type_id, t.storage_table, to_regclass(t.storage_table)::oid AS rel
+          FROM og_catalog.type t
+         WHERE t.type_id = ANY (now_t)
+         ORDER BY t.type_id
+    LOOP
+        body := body || format(
+            '  IF tid = %s THEN' || chr(10) ||
+            '    IF NOT has_table_privilege(%s::oid, ''SELECT'') THEN RETURN false; END IF;' || chr(10) ||
+            '    RETURN EXISTS (SELECT 1 FROM %s WHERE id = nid);' || chr(10) ||
+            '  END IF;' || chr(10),
+            r.type_id, r.rel, r.storage_table);
+    END LOOP;
+    body := body || '  RETURN true;' || chr(10) || 'END';
+    EXECUTE format(
+        'CREATE OR REPLACE FUNCTION og__row_visible(tid int4, nid int8) RETURNS bool '
+        'LANGUAGE plpgsql STABLE AS %L', body);
+
+    -- Rewrite the registry read policies with the new list as a constant.
+    PERFORM og__rls_write_policies(now_t);
+
+    -- Plans compiled under the old set are stale.
+    FOR g IN
+        SELECT DISTINCT t.graph_id
+          FROM og_catalog.type t
+         WHERE (t.type_id = ANY (now_t)) <> (t.type_id = ANY (was))
+    LOOP
+        INSERT INTO og_catalog.schema_version (version, graph_id, description, snapshot)
+        VALUES (nextval('og_catalog.schema_version_seq'), g,
+                'row-level security changed', og__schema_snapshot(g));
+    END LOOP;
+END
+$$;
+
+CREATE EVENT TRIGGER og_rls_ddl ON ddl_command_end
+    WHEN TAG IN ('ALTER TABLE', 'DROP TABLE')
+    EXECUTE FUNCTION og__rls_ddl();
+
+-- The registry policies call this as whichever role is reading. It runs as
+-- that role and only answers what it could already find out, so PUBLIC is safe.
+GRANT EXECUTE ON FUNCTION og__row_visible(int4, int8) TO PUBLIC;

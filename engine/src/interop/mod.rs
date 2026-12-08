@@ -41,6 +41,25 @@ fn og_enable_rls(graph: &str, type_name: &str, policy_expr: &str) {
     crate::catalog::labeling::bump_schema_version(gid, &format!("row-level security on {type_name}"));
 }
 
+/// Undo [`og_enable_rls`] on a type and all of its subtypes: drop the policy it
+/// created and switch row-level security off. Anything else on the table —
+/// policies someone created by hand — is left as it is, but with RLS disabled
+/// none of them is evaluated.
+#[pg_extern]
+fn og_disable_rls(graph: &str, type_name: &str) {
+    let gid = types::graph_id(graph);
+    let tid = types::type_id(gid, type_name);
+    for sub in labeling::og_subtypes(tid) {
+        let Some(table) = types::storage_table(sub) else { continue };
+        Spi::run(&format!("DROP POLICY IF EXISTS og_policy ON {table}")).ok();
+        Spi::run(&format!("ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY"))
+            .unwrap_or_else(|e| error!("failed to un-force RLS on {table}: {e}"));
+        Spi::run(&format!("ALTER TABLE {table} DISABLE ROW LEVEL SECURITY"))
+            .unwrap_or_else(|e| error!("failed to disable RLS on {table}: {e}"));
+    }
+    crate::catalog::labeling::bump_schema_version(gid, &format!("row-level security off on {type_name}"));
+}
+
 /// PostgREST / supabase-js entry point: one call, one JSON array.
 #[pg_extern]
 fn og_cypher_json(graph: &str, query: &str, params: default!(JsonB, "'{}'")) -> JsonB {
