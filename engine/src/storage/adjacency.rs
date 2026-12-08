@@ -14,33 +14,90 @@ use pgrx::prelude::*;
 /// 8 KB heap page, which is what keeps the read sequential.
 pub const CHUNK: i32 = 256;
 
+/// The ordinary case: the tail segment exists and has room. A plain UPDATE,
+/// which is what an append costs nearly every time.
+const APPEND_TAIL: &str = "UPDATE og_data.og_adj a
+        SET nbr = a.nbr || $4::int8, eid = a.eid || $5::int8, n = a.n + 1
+      WHERE a.src = $1 AND a.etype = $2 AND a.dir = $3::text::\"char\"
+        AND a.seq = (SELECT max(seq) FROM og_data.og_adj
+                      WHERE src = $1 AND etype = $2 AND dir = $3::text::\"char\")
+        AND a.n < $6
+      RETURNING a.seq";
+
+/// Open the segment past the tail (seq 0 when there is none). When two sessions
+/// open the same one, the second waits on the first's insert and then takes the
+/// conflict arm against the committed row instead of failing on the primary
+/// key. `WHERE a.n < $6` makes a segment that filled up in the meantime return
+/// no row rather than grow past `CHUNK`; that is the caller's cue to go round.
+///
+/// The target is the tail itself when the tail has room, not blindly the one
+/// after it. We get here because the UPDATE saw a full tail — but under
+/// contention that view is stale by now: someone else has usually opened the
+/// next segment already. Aiming past *that* one leaves it behind with a single
+/// neighbour, and nothing ever fills it again (16 writers on 4 nodes: 640
+/// segments for 32,000 neighbours instead of 127).
+const APPEND_OPEN: &str = "INSERT INTO og_data.og_adj AS a (src, etype, dir, seq, n, nbr, eid)
+     VALUES ($1, $2, $3::text::\"char\",
+             COALESCE((SELECT CASE WHEN t.n < $6 THEN t.seq ELSE t.seq + 1 END
+                         FROM og_data.og_adj t
+                        WHERE t.src = $1 AND t.etype = $2 AND t.dir = $3::text::\"char\"
+                        ORDER BY t.seq DESC LIMIT 1), 0),
+             1, ARRAY[$4::int8], ARRAY[$5::int8])
+     ON CONFLICT (src, etype, dir, seq) DO UPDATE
+        SET nbr = a.nbr || EXCLUDED.nbr, eid = a.eid || EXCLUDED.eid, n = a.n + 1
+      WHERE a.n < $6
+     RETURNING seq";
+
+/// Losing the race for a new segment to writers who then fill it, this many
+/// times in a row, is not contention — it is a bug.
+const APPEND_ATTEMPTS: i32 = 8;
+
 /// Append one neighbour to the tail segment, allocating a new chunk when the
 /// tail is full.
+///
+/// This used to be "UPDATE the tail; if no row, INSERT at `max(seq) + 1`". Two
+/// sessions appending to the same `(src, etype, dir)` with a full (or no) tail
+/// both chose the same `seq` and the second died on the primary key. Nothing
+/// showed it only because `alloc_id` holds the edge type's allocation row until
+/// commit, which serialises every write of one relation type; that lock is not
+/// this function's to rely on.
+///
+/// Only the insert needed fixing, so only the insert changed: it is now
+/// `ON CONFLICT DO UPDATE`. Folding the tail update into the same statement
+/// reads better and measured the same in time, but every append then takes a
+/// row lock before its update, and that wrote 4–15% more WAL (100k appends,
+/// one hub / 10k nodes). An advisory lock per `(src, etype, dir)` was the other
+/// candidate: a round trip more on the hottest write path, and held to commit,
+/// so a bulk transaction touching a hundred thousand nodes would hold two
+/// hundred thousand of them and run out of `max_locks_per_transaction`.
+///
+/// The arrays stay aligned because both grow by exactly one element in the
+/// same row update, and `n` moves with them.
 pub fn append(src: i64, etype: i32, dir: char, nbr: i64, eid: i64) {
     let d = dir.to_string();
-    let updated = crate::spiu::one_mut::<i32>(
-        "UPDATE og_data.og_adj a
-            SET nbr = a.nbr || $4::int8, eid = a.eid || $5::int8, n = a.n + 1
-          WHERE a.src = $1 AND a.etype = $2 AND a.dir = $3::text::\"char\"
-            AND a.seq = (SELECT max(seq) FROM og_data.og_adj
-                          WHERE src = $1 AND etype = $2 AND dir = $3::text::\"char\")
-            AND a.n < $6
-          RETURNING a.seq",
-        &[src.into(), etype.into(), d.clone().into(), nbr.into(), eid.into(), CHUNK.into()],
-    )
-    .expect("adjacency append failed");
-
-    if updated.is_none() {
-        Spi::run_with_args(
-            "INSERT INTO og_data.og_adj (src, etype, dir, seq, n, nbr, eid)
-             VALUES ($1, $2, $3::text::\"char\",
-                     COALESCE((SELECT max(seq) + 1 FROM og_data.og_adj
-                                WHERE src = $1 AND etype = $2 AND dir = $3::text::\"char\"), 0),
-                     1, ARRAY[$4::int8], ARRAY[$5::int8])",
-            &[src.into(), etype.into(), d.into(), nbr.into(), eid.into()],
-        )
-        .expect("adjacency chunk insert failed");
+    for _ in 0..APPEND_ATTEMPTS {
+        for sql in [APPEND_TAIL, APPEND_OPEN] {
+            let placed = crate::spiu::one_mut::<i32>(
+                sql,
+                &[
+                    src.into(),
+                    etype.into(),
+                    d.clone().into(),
+                    nbr.into(),
+                    eid.into(),
+                    CHUNK.into(),
+                ],
+            )
+            .expect("adjacency append failed");
+            if placed.is_some() {
+                return;
+            }
+        }
     }
+    error!(
+        "adjacency append for node {src} (relation type {etype}, direction {dir}) found every \
+         segment it tried full after {APPEND_ATTEMPTS} attempts"
+    );
 }
 
 /// Remove one edge from a segment. Keeps the two arrays aligned by splicing at

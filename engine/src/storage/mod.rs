@@ -106,22 +106,23 @@ fn declare_new_props(type_id: i32, props: &Value, existing: &[(String, String, S
         return false;
     }
 
-    let Some((graph, type_name)) = Spi::connect(|client| -> Option<(String, String)> {
+    let Some((graph, type_name, gid)) = Spi::connect(|client| -> Option<(String, String, i32)> {
         let mut rows = client
             .select(
-                "SELECT g.name, t.name FROM og_catalog.type t
+                "SELECT g.name, t.name, t.graph_id FROM og_catalog.type t
                    JOIN og_catalog.graph g USING (graph_id) WHERE t.type_id = $1",
                 Some(1),
                 &[type_id.into()],
             )
             .ok()?;
         let r = rows.next()?;
-        Some((r.get::<String>(1).ok()??, r.get::<String>(2).ok()??))
+        Some((r.get::<String>(1).ok()??, r.get::<String>(2).ok()??, r.get::<i32>(3).ok()??))
     }) else {
         return false;
     };
 
     let mut changed = false;
+    let mut widened: Vec<&str> = Vec::new();
     for (key, value) in obj {
         let Some(want) = infer_column_type(value) else { continue };
         match existing.iter().find(|(n, _, _)| n == key) {
@@ -143,38 +144,196 @@ fn declare_new_props(type_id: i32, props: &Value, existing: &[(String, String, S
             // its own schema — and turning it into text because one write
             // disagreed would destroy that intent. (2026-08-16: doing so broke
             // the vector suite, which is what this guard is for.)
-            Some((_, col, dtype))
+            Some((_, _, dtype))
                 if WIDENABLE.contains(&dtype.as_str()) && !type_accepts(dtype, want) =>
             {
-                let name = types::try_type_name(type_id);
-                for sub in labeling::og_subtypes(type_id) {
-                    if let Some(table) = types::storage_table(sub) {
-                        // The type's alias view selects this column, and
-                        // PostgreSQL will not alter a column a view depends on.
-                        if let Some(n) = types::try_type_name(sub) {
-                            types::drop_alias_view(&n);
-                        }
-                        let _ = Spi::run(&format!(
-                            "ALTER TABLE {table} ALTER COLUMN {col} TYPE text USING {col}::text"
-                        ));
-                        crate::temporal::sync_history(sub);
-                        if let Some(n) = types::try_type_name(sub) {
-                            types::ensure_alias_view(sub, &n, &table);
-                        }
-                    }
-                }
-                let _ = name;
-                let _ = Spi::run_with_args(
-                    "UPDATE og_catalog.property SET data_type = 'text'
-                      WHERE type_id = ANY($1) AND name = $2",
-                    &[labeling::og_subtypes(type_id).into(), key.as_str().into()],
-                );
+                widen_to_text(gid, type_id, &type_name, key, want);
+                widened.push(key.as_str());
                 changed = true;
             }
             _ => {}
         }
     }
+    if !widened.is_empty() {
+        // The plan cache is keyed on the schema version (cypher::schema_epoch),
+        // and it is per backend: SQL another session compiled against the old
+        // column type stays cached until the version moves. `og_add_property`
+        // bumps for the branch above; this branch changes a column's type,
+        // which is no less a schema change.
+        labeling::bump_schema_version(
+            gid,
+            &format!("widen {type_name}.{} to text", widened.join(", ")),
+        );
+    }
     changed
+}
+
+/// Widen property `key` to `text` on every table that carries its column.
+///
+/// **The set is the declaration's family, not `type_id`'s subtypes.** A
+/// property inherited from a parent is a column copied into each descendant,
+/// and the parent's union view (`v_<parent>`) stacks those columns with
+/// `UNION ALL`. Widening only the written type and its descendants left the
+/// parent's view mixing `int8` and `text` in one column, and that view fails to
+/// build — so the next `MATCH (:Parent)` broke because of a write to a child.
+/// Hence: every ancestor that declares `key`, and all of their descendants.
+///
+/// Everything here runs inside the caller's write transaction. The physical
+/// `ALTER` comes first and the catalog follows it; a failure anywhere is an
+/// error, which rolls back the views dropped, the columns altered and the
+/// catalog rows together. Nothing is left half-widened.
+///
+/// The cost is real and stays: `ALTER COLUMN … TYPE` rewrites each table under
+/// `ACCESS EXCLUSIVE` until the write commits (SV-05; restricting when this may
+/// happen is the next step, not this one).
+fn widen_to_text(gid: i32, type_id: i32, type_name: &str, key: &str, want: &str) {
+    // (type_id, column, data_type, storage table, type name)
+    let family: Vec<(i32, String, String, Option<String>, String)> = Spi::connect(|client| {
+        client
+            .select(
+                "SELECT p.type_id, p.column_name, p.data_type, t.storage_table, t.name
+                   FROM og_catalog.property p
+                   JOIN og_catalog.type t USING (type_id)
+                  WHERE p.name = $2
+                    AND p.type_id IN (
+                        SELECT d.type_id
+                          FROM og_catalog.property rp
+                          JOIN og_catalog.type_label a ON a.type_id = rp.type_id
+                          JOIN og_catalog.type_label d
+                            ON d.graph_id = a.graph_id
+                           AND d.lft >= a.lft AND d.rgt <= a.rgt
+                         WHERE rp.name = $2 AND rp.type_id = ANY($1))
+                  ORDER BY p.type_id",
+                None,
+                &[labeling::og_supertypes(type_id).into(), key.into()],
+            )
+            .expect("property family lookup failed")
+            .filter_map(|r| {
+                Some((
+                    r.get::<i32>(1).ok()??,
+                    r.get::<String>(2).ok()??,
+                    r.get::<String>(3).ok()??,
+                    r.get::<String>(4).ok()?,
+                    r.get::<String>(5).ok()??,
+                ))
+            })
+            .collect()
+    });
+    // Members already at `text` need nothing; members declared as something we
+    // could not have inferred were declared on purpose (see WIDENABLE).
+    let members: Vec<_> = family
+        .into_iter()
+        .filter(|(_, _, dt, _, _)| WIDENABLE.contains(&dt.as_str()))
+        .collect();
+
+    // A virtual type's storage is a view over a foreign table, cast to the
+    // declared type. There is no column here to widen, and widening the rest
+    // of the family without it would leave the parent's union view unbuildable.
+    // Refuse before touching anything.
+    for (sub, _, dt, _, name) in &members {
+        if let Some(source) = crate::fabric::virtual_source(*sub) {
+            error!(
+                "cannot store a {want} value in '{key}' on '{type_name}': the property is {dt}, \
+                 and widening it to text would also have to change the virtual type '{name}', \
+                 whose rows live in {source}. write a {dt} value, or use another property name"
+            );
+        }
+    }
+
+    // `v_<tid>` / `ve_<tid>` select this column, and PostgreSQL refuses to
+    // alter the type of a column a view depends on — so once anyone had read
+    // the type, this write failed and took the whole transaction with it (the
+    // PDF's "case B"). The graph's views, not the type's: a subtype's table is
+    // a branch of every ancestor's union view. They are rebuilt lazily.
+    crate::cypher::views::drop_views_for_graph(gid);
+
+    let mut done_ids: Vec<i32> = Vec::new();
+    let mut done_cols: Vec<String> = Vec::new();
+    for (sub, col, dt, table, name) in &members {
+        let Some(table) = table else {
+            // Abstract: no table, but the catalog row still has to agree with
+            // its descendants, or the union view would cast NULL to the old type.
+            done_ids.push(*sub);
+            done_cols.push(col.clone());
+            continue;
+        };
+
+        // Whatever else still depends on the column. The type's own alias view
+        // (`og_data."<name>"`, `SELECT *`) is ours to rebuild; anything else —
+        // a user's view, a query-defined virtual node over this table — is
+        // not, and dropping it silently would be worse than refusing.
+        let mut has_alias = false;
+        let mut blockers: Vec<String> = Vec::new();
+        let hist = crate::temporal::history_table(table);
+        for rel in std::iter::once(table.as_str()).chain(hist.as_deref()) {
+            for (schema, view) in dependent_views(rel, col) {
+                if rel == table.as_str() && schema == "og_data" && &view == name {
+                    has_alias = true;
+                } else {
+                    blockers.push(format!("{schema}.{view}"));
+                }
+            }
+        }
+        if !blockers.is_empty() {
+            error!(
+                "cannot store a {want} value in '{key}' on '{type_name}': the property is {dt}, \
+                 and widening it to text is blocked by view(s) {} reading {table}.{col}. \
+                 drop or redefine those views, or write a {dt} value",
+                blockers.join(", ")
+            );
+        }
+
+        if has_alias {
+            types::drop_alias_view(name);
+        }
+        Spi::run(&format!("ALTER TABLE {table} ALTER COLUMN {col} TYPE text USING {col}::text"))
+            .unwrap_or_else(|e| error!("could not widen {table}.{col} to text: {e}"));
+        // A temporal type's history table mirrors the storage table's columns;
+        // the capture trigger copies whole rows into it, so it must follow.
+        // `sync_history` raises on failure itself.
+        crate::temporal::sync_history(*sub);
+        if has_alias {
+            types::ensure_alias_view(*sub, name, table);
+        }
+        done_ids.push(*sub);
+        done_cols.push(col.clone());
+    }
+
+    // By (type, column) rather than by name: while a property is being renamed
+    // (spec 012) two names share one column, and both must say `text`.
+    Spi::run_with_args(
+        "UPDATE og_catalog.property p SET data_type = 'text'
+           FROM unnest($1::int4[], $2::text[]) AS m(type_id, column_name)
+          WHERE p.type_id = m.type_id AND p.column_name = m.column_name",
+        &[done_ids.into(), done_cols.into()],
+    )
+    .unwrap_or_else(|e| error!("could not record '{key}' as text: {e}"));
+}
+
+/// Views (plain or materialised) that read column `col` of `table`, as
+/// (schema, name). Empty when the table does not exist.
+fn dependent_views(table: &str, col: &str) -> Vec<(String, String)> {
+    Spi::connect(|client| {
+        client
+            .select(
+                "SELECT DISTINCT n.nspname::text, v.relname::text
+                   FROM pg_depend d
+                   JOIN pg_rewrite r ON r.oid = d.objid
+                   JOIN pg_class v ON v.oid = r.ev_class
+                   JOIN pg_namespace n ON n.oid = v.relnamespace
+                   JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+                  WHERE d.classid = 'pg_rewrite'::regclass
+                    AND d.refclassid = 'pg_class'::regclass
+                    AND d.refobjid = to_regclass($1)
+                    AND a.attname = $2
+                    AND v.oid <> d.refobjid",
+                None,
+                &[table.into(), col.into()],
+            )
+            .expect("view dependency lookup failed")
+            .filter_map(|r| Some((r.get::<String>(1).ok()??, r.get::<String>(2).ok()??)))
+            .collect()
+    })
 }
 
 fn plan_props(type_id: i32, props: &Value, param: &str) -> PropPlan {
@@ -465,7 +624,75 @@ fn og_create_edge(
 ) -> i64 {
     let gid = types::graph_id(graph);
     let tid = types::type_id(gid, rel_type);
+    check_endpoints(gid, graph, rel_type, src, dst);
     create_edge_inner(gid, tid, rel_type, src, dst, props.0)
+}
+
+/// Refuse an edge whose endpoints are not nodes of the relation type's graph.
+///
+/// Only the SQL entry point needs this. Cypher, TypeQL, the RDF loader and the
+/// bulk paths reach `create_edge_inner` with ids they have just matched or
+/// created, and charging them two more lookups per edge would buy nothing. SQL
+/// takes whatever integer the caller typed — and an edge to a node that does
+/// not exist is invisible to every reader (the join drops it) and to
+/// `og_check_integrity`, which follows adjacency only as far as the edge.
+///
+/// A virtual node has no `og_node` row: its instances are rows of a foreign
+/// table, and a stored edge may point at one (`13_virtual_fabric.sql`, "a
+/// stored edge can hang off a virtual node"). For those the graph is still
+/// checked but existence is not — confirming it would be a remote query per
+/// edge, against a source that may change under us anyway.
+fn check_endpoints(gid: i32, graph: &str, rel_type: &str, src: i64, dst: i64) {
+    // One round trip for both ends: (ordinal, id, graph_id, graph name,
+    // has a registry row, is virtual). The type comes from the id itself.
+    let rows: Vec<(i32, i64, Option<i32>, Option<String>, bool, bool)> = Spi::connect(|client| {
+        client
+            .select(
+                "SELECT e.ord, e.ep, t.graph_id, g.name,
+                        EXISTS (SELECT 1 FROM og_data.og_node n WHERE n.id = e.ep),
+                        EXISTS (SELECT 1 FROM og_catalog.mapping m
+                                  JOIN pg_class c ON c.oid = to_regclass(t.storage_table)
+                                 WHERE m.type_id = t.type_id AND c.relkind = 'v')
+                   FROM (VALUES (0, $1::int8, $2::int4), (1, $3::int8, $4::int4)) AS e(ord, ep, tid)
+                   LEFT JOIN og_catalog.type  t ON t.type_id  = e.tid
+                   LEFT JOIN og_catalog.graph g ON g.graph_id = t.graph_id
+                  ORDER BY e.ord",
+                None,
+                &[src.into(), id::id_type(src).into(), dst.into(), id::id_type(dst).into()],
+            )
+            .expect("endpoint lookup failed")
+            .filter_map(|r| {
+                Some((
+                    r.get::<i32>(1).ok()??,
+                    r.get::<i64>(2).ok()??,
+                    r.get::<i32>(3).ok()?,
+                    r.get::<String>(4).ok()?,
+                    r.get::<bool>(5).ok()??,
+                    r.get::<bool>(6).ok()??,
+                ))
+            })
+            .collect()
+    });
+    for (ord, ep, ep_gid, ep_graph, stored, is_virtual) in rows {
+        let end = if ord == 0 { "source" } else { "target" };
+        match ep_gid {
+            None => error!(
+                "the {end} of '{rel_type}', {ep}, is not a node id: it names no type in any graph. \
+                 pass an id returned by og_create_node or by a MATCH"
+            ),
+            Some(g) if g != gid => error!(
+                "the {end} of '{rel_type}', node {ep}, belongs to graph '{}', not '{graph}': \
+                 an edge can only join nodes of its own graph",
+                ep_graph.unwrap_or_else(|| format!("#{g}"))
+            ),
+            Some(_) if !stored && !is_virtual => error!(
+                "the {end} of '{rel_type}', node {ep} ('{}'), does not exist in graph '{graph}'. \
+                 create it first, or pass an id returned by og_create_node or by a MATCH",
+                type_name_of(id::id_type(ep))
+            ),
+            _ => {}
+        }
+    }
 }
 
 pub fn create_edge_inner(

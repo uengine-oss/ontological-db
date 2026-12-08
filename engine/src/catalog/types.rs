@@ -475,25 +475,320 @@ fn og_create_graph(name: &str) -> i32 {
     gid
 }
 
+/// Drop a graph and everything stored under it.
+///
+/// Deleting the `graph` row cascades through the catalog, but most of what a
+/// graph leaves behind is not reachable by a foreign key: the shared registries
+/// in `og_data` carry no FK (they are the hottest write path), history tables
+/// do not depend on the storage table they copy, action functions only have a
+/// catalog row pointing at them, and grants and settings record the graph by
+/// **name** — so a graph recreated under the same name would inherit them.
+/// Each of those is removed here explicitly (docs/06_data/11, SV-01).
+///
+/// `og_data.og_history` (spec 008) is left alone, as `og_drop_type` leaves it:
+/// it is the record of who wrote what, keyed by entity id, and outlives the
+/// entity on purpose.
 #[pg_extern]
 fn og_drop_graph(name: &str) {
     let gid = graph_id(name);
-    Spi::connect(|client| {
-        let rows = client
+    // The ids are the only handle on most of what is removed below, and the
+    // catalog rows that hold them go last — so read them first.
+    let tids: Vec<i32> = Spi::connect(|client| {
+        client
             .select(
-                "SELECT storage_table FROM og_catalog.type
-                  WHERE graph_id = $1 AND storage_table IS NOT NULL",
+                "SELECT type_id FROM og_catalog.type WHERE graph_id = $1 ORDER BY type_id",
                 None,
                 &[gid.into()],
             )
-            .expect("type lookup failed");
-        let tables: Vec<String> = rows.filter_map(|r| r.get::<String>(1).ok().flatten()).collect();
-        for t in tables {
-            Spi::run(&format!("DROP TABLE IF EXISTS {t} CASCADE")).expect("drop table failed");
-        }
+            .expect("type lookup failed")
+            .filter_map(|r| r.get::<i32>(1).ok().flatten())
+            .collect()
     });
+
+    // Generated union views of an abstract type with no concrete descendant
+    // depend on no storage table, so dropping the tables would not take them.
+    crate::cypher::views::drop_views_for_graph(gid);
+    purge_types(name, &tids);
+
+    // Action functions: the catalog row cascades, the function would not.
+    let action_fns: Vec<String> = Spi::connect(|client| {
+        client
+            .select(
+                "SELECT fn_name FROM og_catalog.action WHERE graph_id = $1 AND fn_name <> ''",
+                None,
+                &[gid.into()],
+            )
+            .expect("action lookup failed")
+            .filter_map(|r| r.get::<String>(1).ok().flatten())
+            .collect()
+    });
+    for f in action_fns {
+        Spi::run(&format!(
+            "DROP FUNCTION IF EXISTS og_action.{}(jsonb)",
+            crate::spiu::ident(&f)
+        ))
+        .unwrap_or_else(|e| error!("could not drop action function og_action.{f}: {e}"));
+    }
+
+    // Recorded by name or by a bare graph_id without a foreign key.
+    Spi::run_with_args("DELETE FROM og_catalog.grantee WHERE graph = $1", &[name.into()])
+        .expect("grantee cleanup failed");
+    Spi::run_with_args(
+        "DELETE FROM og_catalog.schema_version WHERE graph_id = $1",
+        &[gid.into()],
+    )
+    .expect("schema version cleanup failed");
+    Spi::run_with_args(
+        "DELETE FROM og_data.og_triple_overflow WHERE graph_id = $1",
+        &[gid.into()],
+    )
+    .expect("triple overflow cleanup failed");
+
+    // A role names its player type through a foreign key with no cascade, and
+    // the cascade from `graph` removes types in an order of its own: a player
+    // type that goes before the relation naming it fails the whole delete.
+    Spi::run_with_args(
+        "DELETE FROM og_catalog.role WHERE rel_type_id = ANY($1)",
+        &[tids.to_vec().into()],
+    )
+    .expect("role cleanup failed");
+
     Spi::run_with_args("DELETE FROM og_catalog.graph WHERE graph_id = $1", &[gid.into()])
         .expect("graph delete failed");
+}
+
+/// The type bits of an identifier column, as a SQL expression — what
+/// `og_id_type()` computes, spelled out so a scan over a whole registry does
+/// not pay a function call per row.
+pub fn id_type_sql(col: &str) -> String {
+    format!(
+        "(({col} >> {}) & {})::int4",
+        crate::id::TYPE_SHIFT,
+        crate::id::TYPE_MASK
+    )
+}
+
+/// `pg_class.relkind` of a relation, or `None` when it does not exist.
+fn relkind(rel: &str) -> Option<char> {
+    crate::spiu::one::<String>(
+        "SELECT c.relkind::text FROM pg_class c WHERE c.oid = to_regclass($1)",
+        &[rel.into()],
+    )
+    .expect("relation lookup failed")
+    .and_then(|s| s.chars().next())
+}
+
+/// Drop a type's relation, whatever it currently is.
+///
+/// A type's storage is a table until it is mapped onto rows that live
+/// elsewhere, and then it is a view (`fabric::map_relation`, `og_map_table`).
+/// `DROP TABLE` on a view is an error, not a no-op, so asking first is what
+/// lets a graph holding a virtual type be dropped at all.
+fn drop_relation(rel: &str) {
+    let what = match relkind(rel) {
+        None => return,
+        Some('v') => "VIEW",
+        Some('m') => "MATERIALIZED VIEW",
+        Some('f') => "FOREIGN TABLE",
+        Some(_) => "TABLE",
+    };
+    Spi::run(&format!("DROP {what} IF EXISTS {rel} CASCADE"))
+        .unwrap_or_else(|e| error!("failed to drop {rel}: {e}"));
+}
+
+/// Edges of types **outside** `tids` with an endpoint of a type inside it.
+fn count_reaching_edges(tids: &[i32]) -> i64 {
+    crate::spiu::one::<i64>(
+        &format!(
+            "SELECT count(*) FROM og_data.og_edge e
+              WHERE e.type_id <> ALL($1) AND ({} = ANY($1) OR {} = ANY($1))",
+            id_type_sql("e.src"),
+            id_type_sql("e.dst")
+        ),
+        &[tids.to_vec().into()],
+    )
+    .expect("reaching edge count failed")
+    .unwrap_or(0)
+}
+
+/// Remove the edges of other types that end on a node of `tids`, the way
+/// `storage::delete_edge_inner` removes one edge — adjacency on the surviving
+/// end, typed row, registry row, role players — but one statement per step
+/// rather than several per edge. A type with a million nodes would otherwise
+/// cost several million SPI round trips here.
+///
+/// The node side needs nothing: its segments are deleted wholesale with the
+/// type (`purge_types`).
+fn detach_reaching_edges(tids: &[i32]) {
+    let ids = tids.to_vec();
+    let etypes: Vec<i32> = Spi::connect(|client| {
+        client
+            .select(
+                &format!(
+                    "SELECT DISTINCT e.type_id FROM og_data.og_edge e
+                      WHERE e.type_id <> ALL($1) AND ({} = ANY($1) OR {} = ANY($1))",
+                    id_type_sql("e.src"),
+                    id_type_sql("e.dst")
+                ),
+                None,
+                &[ids.clone().into()],
+            )
+            .expect("reaching edge lookup failed")
+            .filter_map(|r| r.get::<i32>(1).ok().flatten())
+            .collect()
+    });
+    if etypes.is_empty() {
+        return;
+    }
+
+    // 1. Splice the doomed edges out of the surviving endpoint's segments.
+    //    Those segments are found by their primary-key prefix (src, etype, dir)
+    //    from the doomed edges themselves; the arrays are rebuilt in order
+    //    without the doomed entries, and a segment left empty is deleted, as
+    //    `adjacency::remove` does. Must run while the og_edge rows still exist.
+    Spi::run_with_args(
+        &format!(
+            "WITH doomed AS (
+                 SELECT e.id, e.type_id, e.src, e.dst FROM og_data.og_edge e
+                  WHERE e.type_id = ANY($2) AND ({es} = ANY($1) OR {ed} = ANY($1))
+             ),
+             ends AS (
+                 SELECT d.src AS node, d.type_id AS etype, 'o'::\"char\" AS dir
+                   FROM doomed d WHERE {ds} <> ALL($1)
+                 UNION
+                 SELECT d.dst, d.type_id, 'i'::\"char\"
+                   FROM doomed d WHERE {dd} <> ALL($1)
+             ),
+             kept AS (
+                 SELECT a.src, a.etype, a.dir, a.seq,
+                        COALESCE(array_agg(u.nbr ORDER BY u.ord) FILTER (WHERE g.id IS NULL),
+                                 '{{}}'::int8[]) AS nbr,
+                        COALESCE(array_agg(u.eid ORDER BY u.ord) FILTER (WHERE g.id IS NULL),
+                                 '{{}}'::int8[]) AS eid
+                   FROM og_data.og_adj a
+                   JOIN ends x ON x.node = a.src AND x.etype = a.etype AND x.dir = a.dir
+                   CROSS JOIN LATERAL unnest(a.nbr, a.eid) WITH ORDINALITY AS u(nbr, eid, ord)
+                   LEFT JOIN doomed g ON g.id = u.eid
+                  GROUP BY a.src, a.etype, a.dir, a.seq
+                 HAVING bool_or(g.id IS NOT NULL)
+             ),
+             emptied AS (
+                 DELETE FROM og_data.og_adj a USING kept k
+                  WHERE a.src = k.src AND a.etype = k.etype AND a.dir = k.dir AND a.seq = k.seq
+                    AND cardinality(k.eid) = 0
+             )
+             UPDATE og_data.og_adj a
+                SET nbr = k.nbr, eid = k.eid, n = cardinality(k.eid)
+               FROM kept k
+              WHERE a.src = k.src AND a.etype = k.etype AND a.dir = k.dir AND a.seq = k.seq
+                AND cardinality(k.eid) > 0",
+            es = id_type_sql("e.src"),
+            ed = id_type_sql("e.dst"),
+            ds = id_type_sql("d.src"),
+            dd = id_type_sql("d.dst"),
+        ),
+        &[ids.clone().into(), etypes.clone().into()],
+    )
+    .unwrap_or_else(|e| error!("could not detach adjacency of reaching edges: {e}"));
+
+    // 2. The typed rows. A plain DELETE, so history and temporal triggers on
+    //    those tables record the removal like any other.
+    for et in &etypes {
+        let Some(table) = storage_table(*et) else { continue };
+        if !matches!(relkind(&table), Some('r' | 'p')) {
+            continue;
+        }
+        Spi::run_with_args(
+            &format!(
+                "DELETE FROM {table} WHERE {} = ANY($1) OR {} = ANY($1)",
+                id_type_sql("src"),
+                id_type_sql("dst")
+            ),
+            &[ids.clone().into()],
+        )
+        .unwrap_or_else(|e| error!("could not delete reaching edges from {table}: {e}"));
+    }
+
+    // 3. Registry rows, and the role players hanging off them.
+    Spi::run_with_args(
+        &format!(
+            "WITH gone AS (
+                 DELETE FROM og_data.og_edge e
+                  WHERE e.type_id = ANY($2) AND ({} = ANY($1) OR {} = ANY($1))
+                 RETURNING e.id
+             )
+             DELETE FROM og_data.og_role_player rp USING gone WHERE rp.edge_id = gone.id",
+            id_type_sql("e.src"),
+            id_type_sql("e.dst")
+        ),
+        &[ids.into(), etypes.into()],
+    )
+    .unwrap_or_else(|e| error!("could not delete reaching edges: {e}"));
+}
+
+/// Remove everything stored under `tids` short of their catalog rows: edges of
+/// other types ending on them, storage and history relations, and every
+/// registry row whose identifier carries one of these types.
+///
+/// The catalog rows must still exist while this runs. Row-level security on
+/// the registries (`og_type_priv` in access.sql) treats a type whose storage is
+/// gone as deletable but a type that is not in the catalog at all as not —
+/// so for anyone but the owner, deleting the type first would leave its rows
+/// silently in place.
+fn purge_types(graph: &str, tids: &[i32]) {
+    if tids.is_empty() {
+        return;
+    }
+    let ids = tids.to_vec();
+    detach_reaching_edges(&ids);
+
+    for &tid in tids {
+        if let Some(table) = storage_table(tid) {
+            drop_relation(&table);
+        }
+        // `h_<tid>` is created `LIKE` the storage table, not from it, so the
+        // CASCADE above does not reach it (temporal::enable_table).
+        drop_relation(&format!("og_data.h_{tid}"));
+    }
+
+    // Identifiers embed their type, so "belongs to one of these types" is a
+    // bit test even where the row itself records no type.
+    let by_id = |col: &str| format!("{} = ANY($1)", id_type_sql(col));
+    let statements = [
+        "DELETE FROM og_data.og_node WHERE type_id = ANY($1)".to_string(),
+        "DELETE FROM og_data.og_edge WHERE type_id = ANY($1)".to_string(),
+        // Segments of these relation types, and every segment *of* these
+        // nodes — the latter hold edges of other types that
+        // `detach_reaching_edges` has just removed. One scan for both: there is
+        // no index on `etype` (DATA-03).
+        format!("DELETE FROM og_data.og_adj WHERE etype = ANY($1) OR {}", by_id("src")),
+        "DELETE FROM og_data.og_id_alloc WHERE type_id = ANY($1)".to_string(),
+        format!(
+            "DELETE FROM og_data.og_role_player
+              WHERE {} OR {}
+                 OR role_id IN (SELECT role_id FROM og_catalog.role WHERE rel_type_id = ANY($1))",
+            by_id("edge_id"),
+            by_id("player_id")
+        ),
+        format!("DELETE FROM og_data.og_embedding_state WHERE {}", by_id("entity_id")),
+        format!("DELETE FROM og_data.og_source WHERE {}", by_id("entity_id")),
+        format!("DELETE FROM og_data.og_iri WHERE {}", by_id("entity_id")),
+    ];
+    for sql in &statements {
+        Spi::run_with_args(sql, &[ids.clone().into()])
+            .unwrap_or_else(|e| error!("type cleanup failed ({sql}): {e}"));
+    }
+
+    // `og_enable_history` records its switch by graph and type *name*. Left
+    // behind, it would turn capture back on for a type recreated under the
+    // same name (`inherit_history_capture`).
+    Spi::run_with_args(
+        "DELETE FROM og_catalog.setting
+          WHERE key IN (SELECT 'history.' || $1 || '.' || t.name
+                          FROM og_catalog.type t WHERE t.type_id = ANY($2))",
+        &[graph.into(), ids.into()],
+    )
+    .expect("history setting cleanup failed");
 }
 
 /// Declare a type.
@@ -906,15 +1201,25 @@ fn og_drop_type(graph: &str, name: &str, cascade: default!(bool, false)) {
     if n > 0 && !cascade {
         error!("type '{name}' has {n} instance(s) (including subtypes). pass cascade => true to remove them");
     }
-    for sub in subs {
-        if let Some(table) = storage_table(sub) {
-            Spi::run(&format!("DROP TABLE IF EXISTS {table} CASCADE")).expect("drop failed");
+    // Edges of *other* types that end here go with the type — left in place
+    // they point at nothing and no check found them (SV-02). For a stored type
+    // they only exist alongside instances, so the count above already refused;
+    // a virtual type has no instances here and can still have stored edges
+    // hanging off its rows, and those are data the caller should be told about.
+    if !cascade {
+        let reaching = count_reaching_edges(&subs);
+        if reaching > 0 {
+            error!(
+                "type '{name}' has {reaching} relationship(s) of other types ending on it. \
+                 pass cascade => true to remove them"
+            );
         }
-        Spi::run_with_args("DELETE FROM og_data.og_node WHERE type_id = $1", &[sub.into()]).ok();
-        Spi::run_with_args("DELETE FROM og_data.og_edge WHERE type_id = $1", &[sub.into()]).ok();
-        Spi::run_with_args("DELETE FROM og_data.og_adj WHERE etype = $1", &[sub.into()]).ok();
-        Spi::run_with_args("DELETE FROM og_catalog.type WHERE type_id = $1", &[sub.into()])
-            .expect("type delete failed");
     }
+    // `og_data.og_history` rows are kept: it is the change record keyed by
+    // entity id, and outliving the entity is what it is for. The per-type
+    // `h_<tid>` tables go with the type (`purge_types`).
+    purge_types(graph, &subs);
+    Spi::run_with_args("DELETE FROM og_catalog.type WHERE type_id = ANY($1)", &[subs.into()])
+        .expect("type delete failed");
     labeling::relabel_graph(gid);
 }

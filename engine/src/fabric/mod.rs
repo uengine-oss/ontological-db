@@ -25,7 +25,9 @@
 
 use crate::catalog::types;
 use crate::spiu::{ident, lit, one};
+use pgrx::pg_sys::panic::CaughtError;
 use pgrx::prelude::*;
+use std::panic::AssertUnwindSafe;
 
 pub mod sqlish;
 use pgrx::JsonB;
@@ -258,7 +260,8 @@ fn og_drop_datasource(name: &str) -> String {
     format!("datasource {name} dropped")
 }
 
-/// Pick up tables added at the source since the datasource was created.
+/// Pick up tables added at the source since the datasource was created, and
+/// warn about virtual types reading tables or columns it has since lost.
 #[pg_extern]
 fn og_refresh_datasource(name: &str) -> String {
     let (srv, engine, opts) = Spi::connect(|c| {
@@ -300,7 +303,177 @@ fn og_refresh_datasource(name: &str) -> String {
     .ok()
     .flatten()
     .unwrap_or(0);
+    report_vanished(name, &srv);
     format!("datasource {name}: {} new tables, {now} in all", now - have.len() as i64)
+}
+
+/// Warn about virtual types that read a table or a column the source no
+/// longer has. Nothing is dropped or remapped: whether the type should go,
+/// point elsewhere, or wait for the source to come back is the user's call.
+///
+/// The local foreign tables cannot answer this. They are definitions taken at
+/// import time, and a refresh only adds tables (`EXCEPT` the ones it has), so a
+/// column dropped at the source is still a column here — until a query sends
+/// it and the source refuses. The source's present shape is what a fresh
+/// `IMPORT FOREIGN SCHEMA` produces, so each remote schema is imported again,
+/// limited to the tables we have, into a scratch schema that is dropped
+/// straight after. That reads only the source's catalog, never its rows, and
+/// it works the same through postgres_fdw and mysql_fdw.
+///
+/// Which types are hit is read from the dependencies PostgreSQL recorded for
+/// the views: a view depends on exactly the columns it reads, so a type is
+/// reported only for a column it actually uses — through a mapping view
+/// directly, or through a view (a query-defined node) in between.
+fn report_vanished(ds: &str, srv: &str) {
+    // (local foreign table, remote schema, remote table), the remote names as
+    // the FDW will use them: its options when set, otherwise the local names
+    // (postgres_fdw's own defaults). `dbname` is mysql_fdw's schema.
+    let tables: Vec<(String, String, String)> = Spi::connect(|c| {
+        c.select(
+            "SELECT format('%I.%I', n.nspname, c.relname),
+                    coalesce((SELECT substr(o, 13) FROM unnest(ft.ftoptions) o WHERE left(o, 12) = 'schema_name='),
+                             (SELECT substr(o, 8) FROM unnest(ft.ftoptions) o WHERE left(o, 7) = 'dbname='),
+                             n.nspname::text),
+                    coalesce((SELECT substr(o, 12) FROM unnest(ft.ftoptions) o WHERE left(o, 11) = 'table_name='),
+                             c.relname::text)
+               FROM pg_foreign_table ft
+               JOIN pg_foreign_server s ON s.oid = ft.ftserver
+               JOIN pg_class c ON c.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE s.srvname = $1
+              ORDER BY 2, 3",
+            None,
+            &[srv.into()],
+        )
+        .expect("foreign table scan failed")
+        .filter_map(|r| Some((r.get::<String>(1).ok()??, r.get::<String>(2).ok()??, r.get::<String>(3).ok()??)))
+        .collect()
+    });
+    let mut schemas: Vec<&str> = tables.iter().map(|(_, s, _)| s.as_str()).collect();
+    schemas.dedup(); // sorted by the query
+
+    for (i, rschema) in schemas.into_iter().enumerate() {
+        let group: Vec<&(String, String, String)> = tables.iter().filter(|(_, s, _)| s == rschema).collect();
+        // Per backend, so two sessions refreshing at once cannot collide.
+        let stage = format!("og_refresh_{}_{i}", std::process::id());
+        // The import reaches the source and the comparison runs DDL; either
+        // failing must cost only this check, not the refresh that already
+        // succeeded. The subtransaction also takes the scratch schema with it.
+        let found = in_subtransaction(|| {
+            Spi::run(&format!("CREATE SCHEMA {}", ident(&stage))).map_err(|e| e.to_string())?;
+            let limit = group.iter().map(|(_, _, t)| ident(t)).collect::<Vec<_>>().join(", ");
+            Spi::run(&format!(
+                "IMPORT FOREIGN SCHEMA {} LIMIT TO ({limit}) FROM SERVER {} INTO {}",
+                ident(rschema), ident(srv), ident(&stage)
+            ))
+            .map_err(|e| e.to_string())?;
+            let mut found = Vec::new();
+            for (local, _, rtable) in &group {
+                let fresh = format!("{}.{}", ident(&stage), ident(rtable));
+                if let Some(hit) = vanished_in(local, &fresh) {
+                    found.push((local.clone(), hit));
+                }
+            }
+            Spi::run(&format!("DROP SCHEMA {} CASCADE", ident(&stage))).map_err(|e| e.to_string())?;
+            Ok::<_, String>(found)
+        })
+        .and_then(|r| r);
+
+        match found {
+            Err(why) => warning!(
+                "datasource {ds}: could not check schema '{rschema}' at the source for tables or columns \
+                 that have gone: {why}"
+            ),
+            Ok(found) => {
+                for (local, (table_gone, users)) in found {
+                    for (ty, cols) in users {
+                        if table_gone {
+                            warning!(
+                                "datasource {ds}: virtual type {ty} reads {local}, which the source no longer \
+                                 has. Every query over {ty} will fail until the table is back or the type \
+                                 is remapped or dropped"
+                            );
+                        } else {
+                            warning!(
+                                "datasource {ds}: virtual type {ty} reads column(s) {cols} of {local}, which \
+                                 the source no longer has. Queries that read them will fail until they are \
+                                 back or the type is remapped"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What `local` has that the freshly imported `fresh` does not, and which
+/// virtual types read it: `(whole table gone, [(graph.type, columns)])`, or
+/// `None` when nothing a type reads has gone.
+///
+/// Columns are matched by their remote name (`column_name` option, else the
+/// local name), which is what the FDW sends.
+fn vanished_in(local: &str, fresh: &str) -> Option<(bool, Vec<(String, String)>)> {
+    let table_gone = one::<bool>("SELECT to_regclass($1) IS NULL", &[fresh.into()])
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    let (attnums, names): (Vec<i32>, Vec<String>) = Spi::connect(|c| {
+        c.select(
+            "WITH remote_name AS (
+                 SELECT a.attrelid, a.attnum, a.attname::text AS attname,
+                        coalesce((SELECT substr(o, 13) FROM unnest(a.attfdwoptions) o
+                                   WHERE left(o, 12) = 'column_name='), a.attname::text) AS rname
+                   FROM pg_attribute a WHERE a.attnum > 0 AND NOT a.attisdropped)
+             SELECT l.attnum::int4, l.attname FROM remote_name l
+              WHERE l.attrelid = $1::regclass
+                AND ($3 OR l.rname NOT IN (SELECT f.rname FROM remote_name f
+                                             WHERE f.attrelid = to_regclass($2)))
+              ORDER BY l.attnum",
+            None,
+            &[local.into(), fresh.into(), table_gone.into()],
+        )
+        .expect("column comparison failed")
+        .filter_map(|r| Some((r.get::<i32>(1).ok()??, r.get::<String>(2).ok()??)))
+        .unzip()
+    });
+    if attnums.is_empty() {
+        return None;
+    }
+    // A view's rewrite rule depends on each column it reads (`refobjsubid`), or
+    // on the whole row (0). From there, anything built on such a view fails
+    // with it, so the walk upward follows every dependency.
+    let users: Vec<(String, String)> = Spi::connect(|c| {
+        c.select(
+            "WITH RECURSIVE gone(attnum, col) AS (
+                 SELECT * FROM unnest($2::int4[], $3::text[])),
+             dep(oid, col) AS (
+                 SELECT r.ev_class, g.col FROM gone g
+                   JOIN pg_depend d ON d.refclassid = 'pg_class'::regclass AND d.refobjid = $1::regclass
+                                   AND d.classid = 'pg_rewrite'::regclass
+                                   AND d.refobjsubid IN (g.attnum, 0)
+                   JOIN pg_rewrite r ON r.oid = d.objid
+                 UNION
+                 SELECT r.ev_class, dep.col FROM dep
+                   JOIN pg_depend d ON d.refobjid = dep.oid AND d.classid = 'pg_rewrite'::regclass
+                   JOIN pg_rewrite r ON r.oid = d.objid)
+             SELECT g.name || '.' || t.name, string_agg(DISTINCT dep.col, ', ' ORDER BY dep.col)
+               FROM dep JOIN pg_class c ON c.oid = dep.oid AND c.relkind = 'v'
+               JOIN pg_namespace n ON n.oid = c.relnamespace
+               JOIN og_catalog.type t ON t.storage_table = n.nspname || '.' || c.relname
+               JOIN og_catalog.graph g ON g.graph_id = t.graph_id
+              GROUP BY 1 ORDER BY 1",
+            None,
+            &[local.into(), attnums.into(), names.into()],
+        )
+        .expect("dependent type lookup failed")
+        .filter_map(|r| Some((r.get::<String>(1).ok()??, r.get::<String>(2).ok()??)))
+        .collect()
+    });
+    if users.is_empty() {
+        None
+    } else {
+        Some((table_gone, users))
+    }
 }
 
 
@@ -557,6 +730,10 @@ pub(crate) fn map_relation(
 /// Declare `(a:src_type)-[:rel_name]->(b:dst_type)` to hold exactly when
 /// `a.src_prop = b.dst_prop`. Either side may be virtual or native, which is the
 /// point: a node stored here can reach rows that are not.
+///
+/// Refused when PostgreSQL has no `=` between the two properties' types. A
+/// relationship that joins no rows, or whose sources cannot be reached to find
+/// out, is still created, with a NOTICE or a WARNING respectively.
 #[pg_extern]
 fn og_create_virtual_rel(
     graph: &str,
@@ -569,17 +746,32 @@ fn og_create_virtual_rel(
     let gid = types::graph_id(graph);
     let s = types::type_id(gid, src_type);
     let d = types::type_id(gid, dst_type);
+    let mut declared = Vec::with_capacity(2);
     for (t, tn, p) in [(s, src_type, src_prop), (d, dst_type, dst_prop)] {
-        let known = one::<bool>(
-            "SELECT true FROM og_catalog.property WHERE type_id = $1 AND name = $2",
+        let dtype = one::<String>(
+            "SELECT data_type FROM og_catalog.property WHERE type_id = $1 AND name = $2",
             &[t.into(), p.into()],
         )
         .ok()
         .flatten()
-        .unwrap_or(false);
-        if !known {
-            error!("'{tn}' has no declared property '{p}' to join on");
-        }
+        .unwrap_or_else(|| error!("'{tn}' has no declared property '{p}' to join on"));
+        declared.push(dtype);
+    }
+    // The compiler joins the two ends with a bare `lhs = rhs`, no cast
+    // (`join_virtual_rel`). Where PostgreSQL has no `=` between the two types —
+    // text against int4, '00031' against 31 — every query that crosses the
+    // relationship fails with "operator does not exist", and the cause is far
+    // from the query that shows it. So it is refused here. Asking PostgreSQL
+    // rather than keeping a table of "families" keeps every pair it can compare
+    // (int4 = int8, int4 = numeric, date = timestamptz) accepted, as before.
+    if let Err(why) = comparable(&declared[0], &declared[1]) {
+        error!(
+            "{src_type}.{src_prop} ({}) and {dst_type}.{dst_prop} ({}) cannot be compared ({why}), so a \
+             relationship joining them on equal values cannot run. Give one side a converted column with \
+             a view node — CREATE VIRTUAL NODE … KEY … AS SELECT <converted> AS <column>, … FROM … — \
+             and join on that",
+            declared[0], declared[1]
+        );
     }
     let rid = match types::try_type_id(gid, rel_name) {
         Some(r) => r,
@@ -597,7 +789,117 @@ fn og_create_virtual_rel(
         gid,
         &format!("virtual relationship {src_type}.{src_prop} -[{rel_name}]-> {dst_type}.{dst_prop}"),
     );
+    probe_virtual_rel(graph, rel_name, src_type, src_prop, dst_type, dst_prop);
     rid
+}
+
+/// `Ok` when PostgreSQL can resolve `a = b` for values of these two types.
+///
+/// The question is put to the parser itself, on typed NULLs, so the answer is
+/// whatever operator resolution would give the compiled join — implicit casts
+/// included. Nothing is read. A type name the catalog cannot resolve (an
+/// extension type that has since gone) is not judged here.
+fn comparable(a: &str, b: &str) -> Result<(), String> {
+    // `regtype` output is a properly quoted type name, so it can be spliced.
+    let resolve = |t: &str| {
+        one::<String>("SELECT to_regtype($1)::text", &[t.into()]).ok().flatten()
+    };
+    let (Some(ra), Some(rb)) = (resolve(a), resolve(b)) else { return Ok(()) };
+    if ra == rb {
+        return Ok(());
+    }
+    // A parse error aborts what it runs in, hence the subtransaction.
+    in_subtransaction(|| Spi::run(&format!("SELECT NULL::{ra} = NULL::{rb}")).map_err(|e| e.to_string()))
+        .and_then(|r| r)
+}
+
+/// Say whether a new virtual relationship joins any rows at all.
+///
+/// A relationship that joins nothing is legal — a native end may simply be
+/// empty yet — but it is also what a wrong key pair looks like, and the user
+/// would otherwise find out from a query that silently returns no rows. So
+/// it is a NOTICE, not a refusal.
+///
+/// The check runs the same SQL a Cypher hop over the relationship compiles to,
+/// cut to its first row. It reaches the sources, which is exactly why a failure
+/// here must not cost the definition: a source that is down for a minute is
+/// no reason to refuse a relationship that is correct. So the probe runs in a
+/// subtransaction of its own and a failure becomes a WARNING. What it cannot
+/// bound is how long an unreachable host takes to refuse a connection; that is
+/// the server's `connect_timeout`, when it has one.
+fn probe_virtual_rel(graph: &str, rel: &str, src: &str, src_prop: &str, dst: &str, dst_prop: &str) {
+    let what = format!("{src}.{src_prop} -[{rel}]-> {dst}.{dst_prop}");
+    // The lexer reads a back-quoted name up to the next back quote, with no
+    // escape for one inside it. Such a name cannot be written as Cypher, so it
+    // cannot be probed this way either.
+    if [rel, src, dst].iter().any(|n| n.contains('`')) {
+        notice!("virtual relationship {what}: not checked for rows (a name contains a back quote)");
+        return;
+    }
+    let query = format!("MATCH (a:`{src}`)-[:`{rel}`]->(b:`{dst}`) RETURN 1 AS hit LIMIT 1");
+    let found = in_subtransaction(|| {
+        // Compiling inside the subtransaction too: it may build the type views
+        // it reads, and a failure there belongs to the probe, not the caller.
+        let (sql, _) = crate::cypher::compile_cached(graph, &query)?;
+        one::<bool>(&format!("SELECT EXISTS ({sql})"), &[JsonB(json!({})).into()])
+            .map(|v| v.unwrap_or(false))
+            .map_err(|e| e.to_string())
+    })
+    .and_then(|r| r);
+    match found {
+        Ok(true) => {}
+        Ok(false) => notice!(
+            "virtual relationship {what} joins no rows: no {src}.{src_prop} equals any {dst}.{dst_prop} \
+             right now. If the keys are right and the data is just not there yet, ignore this"
+        ),
+        Err(why) => warning!(
+            "virtual relationship {what} was created, but whether it joins any rows could not be \
+             checked: {why}"
+        ),
+    }
+}
+
+/// Run `f` in a subtransaction of its own, and hand back a failure as its
+/// message instead of an aborted statement.
+///
+/// `PgTryBuilder` alone is not enough for this. It stops the unwind, but what
+/// the failed statement held — portals, snapshots, locks, and postgres_fdw's
+/// remote transaction, which it only cleans up from its (sub)transaction-abort
+/// callback — is released only by aborting a (sub)transaction. Catching without
+/// one leaves all of that behind for the rest of the transaction. This is the
+/// pattern PL/pgSQL's EXCEPTION block and PL/Python's subtransactions use:
+/// begin, and on error flush the error state, roll back, and put the caller's
+/// memory context and resource owner back, since ending a subtransaction does
+/// not.
+fn in_subtransaction<R>(f: impl FnOnce() -> R) -> Result<R, String> {
+    // Kept as integers so the catch handler, which must be unwind-safe, can
+    // carry them without an argument about raw pointers.
+    let (cxt, owner) =
+        unsafe { (pg_sys::CurrentMemoryContext as usize, pg_sys::CurrentResourceOwner as usize) };
+    let restore = move || unsafe {
+        pg_sys::CurrentMemoryContext = cxt as pg_sys::MemoryContext;
+        pg_sys::CurrentResourceOwner = owner as pg_sys::ResourceOwner;
+    };
+    unsafe { pg_sys::BeginInternalSubTransaction(std::ptr::null()) };
+    PgTryBuilder::new(AssertUnwindSafe(|| {
+        let out = f();
+        unsafe { pg_sys::ReleaseCurrentSubTransaction() };
+        restore();
+        Ok(out)
+    }))
+    .catch_others(move |e| {
+        unsafe {
+            pg_sys::FlushErrorState();
+            pg_sys::RollbackAndReleaseCurrentSubTransaction();
+        }
+        restore();
+        Err(match e {
+            CaughtError::PostgresError(r)
+            | CaughtError::ErrorReport(r)
+            | CaughtError::RustPanic { ereport: r, .. } => r.message().to_string(),
+        })
+    })
+    .execute()
 }
 
 /// A virtual relationship's definition, if `rel_tid` is one.

@@ -757,7 +757,65 @@ fn rename_label(gid: i32, clauses: &[&Clause]) -> bool {
     true
 }
 
+/// The property writes of one `SET` / `REMOVE` clause, one entry per entity.
+///
+/// Each item used to be its own UPDATE. On a bitemporal type every UPDATE
+/// fires the history trigger, and the trigger stamps rows with the
+/// transaction's `now()` — so the second UPDATE of a statement closed a row
+/// with `__sys_from = __sys_to`, which no as-of query can ever see. `SET n.a = 1,
+/// n.b = 2` cost one history row and one heap version per property.
+///
+/// Only the *writes* are collected. Values are still evaluated item by item
+/// against `env`, which is updated as before, so a later item sees exactly what
+/// it saw when every item wrote immediately: `eval` reads the bound row, never
+/// the table, so an UPDATE that has not happened yet is invisible to it either
+/// way.
+///
+/// A key that is already pending for the same entity flushes that entity
+/// first instead of overwriting it in the map. Merging would leave the final
+/// value the same, but two things would change: `properties-set` counts every
+/// assignment (Neo4j's rule, see `crate::stats`), and write-time promotion
+/// infers the column type from the value it sees — `SET n.x = 1.5, n.x = 2`
+/// declares `float8` today and would declare `int8` if only the last value
+/// reached it. Assigning one property twice in a clause is rare enough that
+/// the extra UPDATE is the cheaper price.
+#[derive(Default)]
+struct PendingWrites {
+    /// `(id, is_edge, props)` in order of first appearance. A clause names a
+    /// handful of entities at most, so a linear scan beats a map here.
+    entries: Vec<(i64, bool, Map<String, Value>)>,
+}
+
+impl PendingWrites {
+    /// Queue `props` for an entity. An empty map still registers the entity,
+    /// so the write — and the checks it runs (virtual type, privileges) —
+    /// happens at flush just as it did when `SET n = {}` wrote immediately.
+    fn add(&mut self, id: i64, is_edge: bool, props: Map<String, Value>) {
+        let idx = match self.entries.iter().position(|(eid, _, _)| *eid == id) {
+            Some(i) => i,
+            None => {
+                self.entries.push((id, is_edge, Map::new()));
+                self.entries.len() - 1
+            }
+        };
+        let entry = &mut self.entries[idx];
+        if props.keys().any(|k| entry.2.contains_key(k)) {
+            write_props(entry.0, entry.1, Value::Object(std::mem::take(&mut entry.2)));
+        }
+        entry.2.extend(props);
+    }
+
+    /// One UPDATE per entity. Must run before the next clause: `MERGE`,
+    /// `DELETE` and the read inside `MERGE` look at the tables, not at `env`.
+    fn flush(self) {
+        for (id, is_edge, props) in self.entries {
+            write_props(id, is_edge, Value::Object(props));
+        }
+    }
+}
+
 fn apply_set(items: &[SetOp], env: &mut eval::Env, params: &Value) {
+    let mut pending = PendingWrites::default();
     for item in items {
         match item {
             SetOp::Prop { var, prop, value } => {
@@ -768,22 +826,35 @@ fn apply_set(items: &[SetOp], env: &mut eval::Env, params: &Value) {
                 let v = eval::eval(value, env, params).unwrap_or(Value::Null);
                 let mut m = Map::new();
                 m.insert(prop.clone(), v.clone());
-                write_props(id, entity.get("_src").is_some(), Value::Object(m));
+                pending.add(id, entity.get("_src").is_some(), m);
                 if let Some(Value::Object(e)) = env.get_mut(var) {
                     e.insert(prop.clone(), v);
                 }
             }
-            SetOp::Map { var, value, merge } => {
+            SetOp::Map { var, value, merge: _ } => {
                 let Some(entity) = env.get(var).cloned() else {
                     error!("SET refers to unbound variable '{var}'");
                 };
                 let Some(id) = entity.get("_id").and_then(|x| x.as_i64()) else { continue };
                 let v = eval::eval(value, env, params).unwrap_or(Value::Null);
-                if !*merge {
-                    // `SET a = {..}` replaces: clear existing extension payload.
-                    write_props(id, entity.get("_src").is_some(), json!({}));
-                }
-                write_props(id, entity.get("_src").is_some(), v);
+                // `SET a = {..}` is meant to replace, and used to write `{}`
+                // first to that end. The storage layer treats an empty payload
+                // as nothing to do, so that write never cleared anything and
+                // `=` has behaved as `+=`. It is queued the same way here so
+                // the behaviour does not change underneath this batching; if
+                // replacement is implemented, it has to clear the entity's
+                // pending keys too, not just the stored ones.
+                //
+                // A value that is not a map (`SET n += null`) carried no keys
+                // to the storage layer either, so only the entity is queued.
+                let m = match v {
+                    Value::Object(m) => m,
+                    _ => Map::new(),
+                };
+                pending.add(id, entity.get("_src").is_some(), m);
+                // `env` is deliberately not updated here, as before: a later
+                // item reading `n.x` after `SET n += {x: …}` sees the value
+                // bound when the clause started.
             }
             SetOp::Label { var, labels } => {
                 // Adding a label the node already carries — its own type or one
@@ -818,6 +889,7 @@ fn apply_set(items: &[SetOp], env: &mut eval::Env, params: &Value) {
             }
         }
     }
+    pending.flush();
 }
 
 fn write_props(id: i64, is_edge: bool, props: Value) {
