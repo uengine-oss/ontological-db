@@ -129,6 +129,9 @@ pub struct Compiler {
     /// The type each node alias was bound to — a virtual relationship joins on
     /// the endpoints' columns, so it has to know whose columns they are.
     alias_tid: HashMap<String, Option<i32>>,
+    /// Node storage tables of this graph that have row-level security on,
+    /// looked up once per compile. See [`Compiler::visible`].
+    rls_nodes: Option<Vec<(i32, String)>>,
 }
 
 /// The joins and predicates of one OPTIONAL MATCH.
@@ -167,7 +170,62 @@ impl Compiler {
             optional: None,
             reachability_only: false,
             alias_tid: HashMap::new(),
+            rls_nodes: None,
         }
+    }
+
+    /// Node types of this graph whose storage table has row-level security
+    /// enabled (`og_enable_rls`), with that table.
+    fn rls_node_tables(&mut self) -> Vec<(i32, String)> {
+        if let Some(v) = &self.rls_nodes {
+            return v.clone();
+        }
+        let gid = self.gid;
+        let v: Vec<(i32, String)> = pgrx::spi::Spi::connect(|client| {
+            client
+                .select(
+                    "SELECT t.type_id, t.storage_table FROM og_catalog.type t \
+                       JOIN pg_class c ON c.oid = to_regclass(t.storage_table) \
+                      WHERE t.graph_id = $1 AND t.storage_table LIKE 'og\\_data.n\\_%' \
+                        AND c.relkind = 'r' AND c.relrowsecurity \
+                      ORDER BY t.type_id",
+                    None,
+                    &[gid.into()],
+                )
+                .map(|rows| {
+                    rows.filter_map(|r| {
+                        Some((r.get::<i32>(1).ok().flatten()?, r.get::<String>(2).ok().flatten()?))
+                    })
+                    .collect()
+                })
+                .unwrap_or_default()
+        });
+        self.rls_nodes = Some(v.clone());
+        v
+    }
+
+    /// A predicate that is true when the node `id_expr` (of type `type_expr`)
+    /// is a row the current role can see in its type's storage table.
+    ///
+    /// Labelled patterns read the per-type views, so the table's policy already
+    /// applies to them. Two places read node ids without going through those
+    /// tables: an unlabelled pattern scans the shared `og_node`, and a
+    /// variable-length hop walks the shared `og_adj`. Without this check a
+    /// hidden node still matched there — the path through it came back with its
+    /// properties null, and traversal went on past it. `None` when the graph
+    /// has no type under RLS, so such graphs compile exactly as before.
+    fn visible(&mut self, id_expr: &str, type_expr: &str) -> Option<String> {
+        let tables = self.rls_node_tables();
+        if tables.is_empty() {
+            return None;
+        }
+        let arms: Vec<String> = tables
+            .iter()
+            .map(|(t, tbl)| {
+                format!("WHEN {t} THEN EXISTS (SELECT 1 FROM {tbl} _rv WHERE _rv.id = {id_expr})")
+            })
+            .collect();
+        Some(format!("(CASE {type_expr} {} ELSE true END)", arms.join(" ")))
     }
 
     /// Compile one MATCH / OPTIONAL MATCH clause, including its `WHERE`.
@@ -1104,10 +1162,14 @@ impl Compiler {
                 // across graphs — the graph lives in `type_id` — so without this the
                 // pattern reads every graph's nodes, and `session(database=…)`
                 // stops isolating anything.
+                let vis = self
+                    .visible("_n.id", "_n.type_id")
+                    .map(|p| format!(" AND {p}"))
+                    .unwrap_or_default();
                 format!(
                     "(SELECT _n.* FROM og_data.og_node _n \
                       JOIN og_catalog.type _t ON _t.type_id = _n.type_id \
-                      WHERE _t.graph_id = {})",
+                      WHERE _t.graph_id = {}{vis})",
                     self.gid
                 )
             }
@@ -1354,6 +1416,44 @@ impl Compiler {
             // The regression suite only ever writes `*1..k`, which is why this
             // has never been observed. Reachability is an optimisation, and an
             // optimisation that changes the answer is not one.
+            // Under row-level security the walk must not pass through a node
+            // the role cannot see. `og_vlp` and `og_reach` walk `og_adj`, which
+            // carries no policy, so the hop is written out here with the
+            // visibility check on every node it steps onto.
+            if let Some(vis) = self.visible("u.nbr", "og_id_type(u.nbr)") {
+                let dir_cond = if rel.dir == Dir::Both {
+                    String::new()
+                } else {
+                    format!(" AND a.dir = {dir_lit}::\"char\"")
+                };
+                let type_cond = match &etypes {
+                    Some(_) => format!(" AND a.etype = ANY({etype_pred})"),
+                    None => String::new(),
+                };
+                self.notes.push(
+                    "variable-length hop checks row-level security on every node it visits"
+                        .to_string(),
+                );
+                self.from.push(format!(
+                    "{joiner} (WITH RECURSIVE walk(node, depth, path) AS ( \
+                       SELECT {from_alias}.id, 0, ARRAY[]::int8[] \
+                     UNION ALL \
+                       SELECT u.nbr, w.depth + 1, w.path || u.eid FROM walk w \
+                         JOIN og_data.og_adj a ON a.src = w.node{dir_cond}{type_cond} \
+                        CROSS JOIN LATERAL unnest(a.nbr, a.eid) AS u(nbr, eid) \
+                        WHERE w.depth < {max} AND NOT (u.eid = ANY (w.path)) AND {vis}) \
+                     SELECT node, depth, path FROM walk WHERE depth >= {min} AND depth <= {max}) {w}{on}"
+                ));
+                self.note_optional_join(&w);
+                self.constrain(format!("{to_alias}.id = {w}.node"));
+                if let Some(v) = &rel.var {
+                    self.binds.insert(
+                        v.clone(),
+                        Bind::Path { hops_expr: format!("to_jsonb({w}.path)") },
+                    );
+                }
+                return Ok(format!("to_jsonb({w}.path)"));
+            }
             let f = if rel.var.is_none()
                 && min <= 1
                 && self.reachability_only

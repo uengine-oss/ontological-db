@@ -759,12 +759,17 @@ impl Parser {
                 }
             }
             if self.eat_punct("*") {
-                let min = if let Tok::Int(n) = self.peek().clone() {
+                // Cypher: `*` is 1..unbounded, `*n` is exactly n, `*n..` is
+                // n..unbounded, `*..m` is 1..m. "Unbounded" is capped at
+                // MAX_VAR_LENGTH. A bare `*` used to fall through to `min` and
+                // came out as exactly one hop — a silently wrong answer.
+                let explicit_min = if let Tok::Int(n) = self.peek().clone() {
                     self.bump();
-                    n as u32
+                    Some(n as u32)
                 } else {
-                    1
+                    None
                 };
+                let min = explicit_min.unwrap_or(1);
                 let max = if self.eat_punct("..") {
                     if let Tok::Int(n) = self.peek().clone() {
                         self.bump();
@@ -772,10 +777,10 @@ impl Parser {
                     } else {
                         super::MAX_VAR_LENGTH
                     }
-                } else if min > 0 && !self.at_punct("]") {
+                } else if explicit_min.is_some() {
                     min
                 } else {
-                    min
+                    super::MAX_VAR_LENGTH
                 };
                 range = Some((min, max.max(min)));
             }
@@ -1301,6 +1306,23 @@ mod tests {
         let Clause::Match { patterns, .. } = &q.clauses[0] else { panic!() };
         let PatElem::Rel(r) = &patterns[0].elems[1] else { panic!() };
         assert_eq!(r.range, Some((1, 3)));
+    }
+
+    #[test]
+    fn var_length_forms() {
+        let range = |q: &str| {
+            let q = parse(q).unwrap();
+            let Clause::Match { patterns, .. } = &q.clauses[0] else { panic!() };
+            let PatElem::Rel(r) = &patterns[0].elems[1] else { panic!() };
+            r.range
+        };
+        let max = super::super::MAX_VAR_LENGTH;
+        assert_eq!(range("MATCH (a)-[:R*]->(b) RETURN b"), Some((1, max)));
+        assert_eq!(range("MATCH (a)-[*]->(b) RETURN b"), Some((1, max)));
+        assert_eq!(range("MATCH (a)-[:R*2]->(b) RETURN b"), Some((2, 2)));
+        assert_eq!(range("MATCH (a)-[:R*2..]->(b) RETURN b"), Some((2, max)));
+        assert_eq!(range("MATCH (a)-[:R*..3]->(b) RETURN b"), Some((1, 3)));
+        assert_eq!(range("MATCH (a)-[:R*0..1]->(b) RETURN b"), Some((0, 1)));
     }
 
     #[test]

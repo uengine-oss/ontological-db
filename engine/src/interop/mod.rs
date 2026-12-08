@@ -35,6 +35,10 @@ fn og_enable_rls(graph: &str, type_name: &str, policy_expr: &str) {
         ))
         .unwrap_or_else(|e| error!("failed to create policy on {table}: {e}"));
     }
+    // Compiled Cypher depends on which types are under RLS (unlabelled scans
+    // and variable-length hops add a visibility check for them), and compiled
+    // SQL is cached per schema version — so this is a schema change.
+    crate::catalog::labeling::bump_schema_version(gid, &format!("row-level security on {type_name}"));
 }
 
 /// PostgREST / supabase-js entry point: one call, one JSON array.
