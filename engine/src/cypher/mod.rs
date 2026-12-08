@@ -124,13 +124,53 @@ fn og_cypher(
     query: &str,
     params: default!(JsonB, "'{}'"),
 ) -> SetOfIterator<'static, JsonB> {
-    let rows = run_query(graph, query, &params.0);
-    SetOfIterator::new(rows.into_iter().map(JsonB))
+    let cap = max_rows();
+    let rows = run_query_capped(graph, query, &params.0, cap);
+    SetOfIterator::new(cap_rows(rows, cap).into_iter().map(JsonB))
+}
+
+/// `og.max_rows`, the row cap an agent role sets (`og_apply_role`). Unset,
+/// empty, zero or negative means no cap.
+///
+/// It used to be set and never read, so a role created with
+/// `{"max_rows": 1000}` reported the cap as applied while every query
+/// returned everything.
+pub fn max_rows() -> Option<usize> {
+    let v = crate::spiu::one::<String>("SELECT current_setting('og.max_rows', true)", &[])
+        .ok()
+        .flatten()?;
+    let v = v.trim();
+    if v.is_empty() {
+        return None;
+    }
+    match v.parse::<i64>() {
+        Ok(n) if n > 0 => Some(n as usize),
+        Ok(_) => None,
+        Err(_) => error!("og.max_rows must be an integer, got '{v}'"),
+    }
+}
+
+/// Keep the first `cap` rows, and say so when anything was cut.
+pub fn cap_rows(mut rows: Vec<Value>, cap: Option<usize>) -> Vec<Value> {
+    if let Some(n) = cap {
+        if rows.len() > n {
+            rows.truncate(n);
+            notice!("og.max_rows = {n}: the result was cut at {n} rows");
+        }
+    }
+    rows
 }
 
 /// The body of `og_cypher`, callable from Rust — actions run their Cypher
 /// through here so that it is parsed, checked and audited the same way.
 pub fn run_query(graph: &str, query: &str, params: &Value) -> Vec<Value> {
+    run_query_capped(graph, query, params, None)
+}
+
+/// [`run_query`], reading at most `cap + 1` rows of a read query — one past
+/// the cap, so the caller can tell a result that fits from one that was cut.
+/// Writes run in full whatever the cap; only what they return is cut.
+fn run_query_capped(graph: &str, query: &str, params: &Value, cap: Option<usize>) -> Vec<Value> {
     let started = std::time::Instant::now();
     // Each call reports what *it* changed, so the count starts here rather than
     // accumulating over the connection. See `crate::stats`.
@@ -156,7 +196,7 @@ pub fn run_query(graph: &str, query: &str, params: &Value) -> Vec<Value> {
     let rows = if is_write(&ast) {
         run_write(graph, &ast, params)
     } else {
-        run_read(graph, query, params)
+        run_read(graph, query, params, cap)
     };
 
     audit(graph, query, rows.len() as i64, started, None);
@@ -178,12 +218,17 @@ fn audit(graph: &str, query: &str, rows: i64, started: std::time::Instant, err: 
     crate::security::audit("cypher", graph, query, rows, started, err);
 }
 
-fn run_read(graph: &str, query: &str, params: &Value) -> Vec<Value> {
+fn run_read(graph: &str, query: &str, params: &Value, cap: Option<usize>) -> Vec<Value> {
     let (sql, _cols) = match compile_cached(graph, query) {
         Ok(v) => v,
         Err(e) => error!("cypher error: {e}"),
     };
-    exec_json(&sql, params)
+    match cap {
+        // The compiled statement yields one column, `row`. Capping it in SQL
+        // means a large result is never built just to be thrown away.
+        Some(n) => exec_json(&format!("SELECT row FROM (\n{sql}\n) _og_cap LIMIT {}", n + 1), params),
+        None => exec_json(&sql, params),
+    }
 }
 
 fn exec_json(sql: &str, params: &Value) -> Vec<Value> {

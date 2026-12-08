@@ -51,7 +51,9 @@ fn og_typeql(
     query: &str,
     _params: default!(JsonB, "'{}'"),
 ) -> SetOfIterator<'static, JsonB> {
-    SetOfIterator::new(run_action_body(graph, query).into_iter().map(JsonB))
+    let rows = run_action_body(graph, query);
+    let rows = crate::cypher::cap_rows(rows, crate::cypher::max_rows());
+    SetOfIterator::new(rows.into_iter().map(JsonB))
 }
 
 /// The body of `og_typeql`, callable from Rust (actions use it).

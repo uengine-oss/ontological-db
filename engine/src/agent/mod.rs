@@ -425,19 +425,25 @@ fn og_apply_role(name: &str) -> JsonB {
     .map(|j| j.0)
     .unwrap_or_else(|| error!("no agent role named '{name}'"));
 
+    // Each limit is a SET. A SET that fails used to be dropped (`.ok()`), and
+    // the function still reported the limit as applied.
+    let set = |stmt: String| {
+        Spi::run(&stmt).unwrap_or_else(|e| error!("agent role '{name}': {stmt} failed: {e}"));
+    };
     if let Some(ms) = limits.get("statement_timeout_ms").and_then(|v| v.as_i64()) {
-        Spi::run(&format!("SET statement_timeout = {ms}")).ok();
+        set(format!("SET statement_timeout = {ms}"));
     }
     if let Some(mem) = limits.get("work_mem_kb").and_then(|v| v.as_i64()) {
-        Spi::run(&format!("SET work_mem = {mem}")).ok();
+        set(format!("SET work_mem = {mem}"));
     }
     if let Some(ro) = limits.get("read_only").and_then(|v| v.as_bool()) {
         if ro {
-            Spi::run("SET default_transaction_read_only = on").ok();
+            set("SET default_transaction_read_only = on".into());
         }
     }
+    // Read back by og_cypher and og_typeql, which cut their result here.
     if let Some(rows) = limits.get("max_rows").and_then(|v| v.as_i64()) {
-        Spi::run(&format!("SET og.max_rows = {rows}")).ok();
+        set(format!("SET og.max_rows = {rows}"));
     }
     JsonB(json!({ "role": name, "applied": limits }))
 }
