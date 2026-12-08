@@ -144,7 +144,7 @@ partial means partial.
 |---|------|--------|
 | [001](specs/001-graph-storage-engine/) | Native graph storage engine | **working** — adjacency segments, typed property tables, bulk load, reorg, integrity checker |
 | [002](specs/002-ontology-type-system/) | Ontology type system & inheritance indexing | **working** — entity/relation/attribute types, multiple inheritance, roles, constraints, interval labels |
-| [003](specs/003-cypher-query-engine/) | Native Cypher engine | **working** — lexer, parser, compiler to SQL, read + write paths, `WITH`, list comprehensions, `CALL`. `UNION` not yet |
+| [003](specs/003-cypher-query-engine/) | Native Cypher engine | **working** — lexer, parser, compiler to SQL, read + write paths, `WITH`, list and pattern comprehensions, `CALL`, `UNION` |
 | [004](specs/004-vector-hybrid-search/) | Vector & hybrid semantic search | **working** — node *and relationship* embeddings, filter push-down, hybrid RRF ranking, recall harness |
 | [005](specs/005-postgres-supabase-interop/) | PostgreSQL / Supabase interop | **working** — relational views, RLS helper, PostgREST RPC, table mapping |
 | [006](specs/006-semantic-web-adapters/) | RDF / OWL / SPARQL / SHACL | **partial** — RDF load & dump, OWL→type-hierarchy mapping, overflow fidelity. SPARQL not yet |
@@ -342,4 +342,5 @@ docker exec og bash -lc 'cd /work && python3 bench/harness.py'   # benchmark + i
 
 ## Licence
 
-Apache-2.0.
+Apache License 2.0 — see [`LICENSE`](LICENSE). This covers the engine, the
+Bolt and SQL gateways and the portal in this repository.

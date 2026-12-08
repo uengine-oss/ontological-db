@@ -1,6 +1,7 @@
 {
   "name": "ontological-studio",
   "version": "0.1.0",
+  "license": "Apache-2.0",
   "private": true,
   "description": "Neo4j-Browser-style console for Ontological",
   "main": "server/index.js",
