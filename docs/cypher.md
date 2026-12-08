@@ -250,6 +250,18 @@ new column, because "write first, index later" is the ordinary order.
 
 ---
 
+## Equality and foreign sources
+
+`=` and `<>` are three-valued, as in Cypher: `null = null` is null, so
+`WHERE a.k = b.k` does not pair two nodes that both lack `k`. They compile to
+SQL `=` / `<>`, which a foreign source receives as a join or filter it can use
+(Databricks, 1B rows: a one-hop `WHERE` join went from 51.6 s to 1.4 s).
+
+`UNWIND $rows AS r MATCH (n:T {k: r.k})` (or `WHERE n.k = r.k`) against a
+typed column also adds `n.k = ANY(<every r.k>)` as a constant array, so a
+source that only takes constant conditions gets the whole list at once instead
+of sending its table back (same source: 66.8 s → about 1.7 s).
+
 ## Row-level security and row caps
 
 A query reads ordinary tables as the calling role, so PostgreSQL row-level

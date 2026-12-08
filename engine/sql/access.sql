@@ -922,3 +922,16 @@ CREATE EVENT TRIGGER og_rls_ddl ON ddl_command_end
 -- The registry policies call this as whichever role is reading. It runs as
 -- that role and only answers what it could already find out, so PUBLIC is safe.
 GRANT EXECUTE ON FUNCTION og__row_visible(int4, int8) TO PUBLIC;
+
+-- Every value of `key` in a JSON list of objects, as text: the list of an
+-- `UNWIND $rows AS r … {col: r.key}` restated as one constant array
+-- (`col = ANY(og__param_list($rows, 'key')::int4[])`). Immutable, so with the
+-- query parameter as its argument the planner evaluates it once and a foreign
+-- table receives a constant it can push to its source. Pure, so open to all.
+CREATE FUNCTION og__param_list(doc jsonb, key text) RETURNS text[]
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT array_agg(e ->> key)
+      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(doc) = 'array' THEN doc ELSE '[]'::jsonb END) AS e
+     WHERE jsonb_typeof(e) = 'object'
+$$;
+GRANT EXECUTE ON FUNCTION og__param_list(jsonb, text) TO PUBLIC;

@@ -132,6 +132,10 @@ pub struct Compiler {
     /// Node storage tables of this graph that have row-level security on,
     /// looked up once per compile. See [`Compiler::visible`].
     rls_nodes: Option<Vec<(i32, String)>>,
+    /// `UNWIND $param AS r`: r's SQL (`uw1.v`) and the parameter's SQL. A
+    /// property of r matched against a typed column also yields the whole
+    /// list as a constant array — see [`Compiler::unwound_list_filter`].
+    unwind_params: HashMap<String, (String, String)>,
 }
 
 /// The joins and predicates of one OPTIONAL MATCH.
@@ -171,6 +175,7 @@ impl Compiler {
             reachability_only: false,
             alias_tid: HashMap::new(),
             rls_nodes: None,
+            unwind_params: HashMap::new(),
         }
     }
 
@@ -270,7 +275,41 @@ impl Compiler {
         self.from
             .push(format!("{joiner}LATERAL jsonb_array_elements(({src})::jsonb) AS {a}(v)"));
         self.binds.insert(alias.to_string(), Bind::Scalar { sql: format!("{a}.v") });
+        if matches!(expr, Expr::Param(_)) {
+            self.unwind_params.insert(alias.to_string(), (format!("{a}.v"), src));
+        } else {
+            self.unwind_params.remove(alias);
+        }
         Ok(())
+    }
+
+    /// `col = r.key` where r comes from `UNWIND $param AS r`: the same match
+    /// restated as `col = ANY(<every r.key>::type[])`. It is implied by the
+    /// join, so it changes no result; what it adds is a filter on the column
+    /// alone. og__param_list is immutable and its argument is the query
+    /// parameter, so the planner folds the call into a constant array, and a
+    /// foreign table receives it — a source database that only takes
+    /// constant quals otherwise ships the whole table and the join runs here
+    /// (Databricks, 1B rows: 66.8 s → about 1.7 s).
+    ///
+    /// Only for a typed column: an undeclared property is read out of jsonb
+    /// and no source could use it anyway.
+    fn unwound_list_filter(&self, col: &str, ty: Option<&str>, v: &Expr) -> Option<String> {
+        let ty = ty?;
+        if ty == "jsonb" {
+            return None;
+        }
+        let Expr::Prop(base, key) = v else { return None };
+        let Expr::Var(r) = &**base else { return None };
+        let (bound, src) = self.unwind_params.get(r)?;
+        match self.binds.get(r) {
+            Some(Bind::Scalar { sql }) if sql == bound => {}
+            _ => return None,
+        }
+        Some(format!(
+            "({col} = ANY ((og__param_list(({src})::jsonb, {}))::{ty}[]))",
+            sql_str(key)
+        ))
     }
 
     /// Add a predicate, to wherever it belongs: the `ON` of an optional join
@@ -1322,6 +1361,9 @@ impl Compiler {
             // `text = jsonb` — an operator that does not exist.
             let rhs = self.expr(v, Some(ty.as_deref().unwrap_or("text")))?;
             self.constrain(format!("{lhs} = {rhs}"));
+            if let Some(f) = self.unwound_list_filter(&lhs, ty.as_deref(), v) {
+                self.constrain(f);
+            }
         }
         Ok(())
     }
@@ -1597,6 +1639,9 @@ impl Compiler {
             // `text = jsonb` — an operator that does not exist.
             let rhs = self.expr(v, Some(ty.as_deref().unwrap_or("text")))?;
             self.constrain(format!("{lhs} = {rhs}"));
+            if let Some(f) = self.unwound_list_filter(&lhs, ty.as_deref(), v) {
+                self.constrain(f);
+            }
         }
         Ok(())
     }
@@ -2164,8 +2209,23 @@ impl Compiler {
             BinOp::Div => format!("({ls} / NULLIF({rs}, 0))"),
             BinOp::Mod => format!("(({ls})::numeric % NULLIF(({rs})::numeric, 0))"),
             BinOp::Pow => format!("(({ls})::float8 ^ ({rs})::float8)"),
-            BinOp::Eq => format!("({ls} IS NOT DISTINCT FROM {rs})"),
-            BinOp::Ne => format!("({ls} IS DISTINCT FROM {rs})"),
+            // Cypher's `=` is three-valued: `null = null` is null, so a WHERE
+            // drops the row. `IS NOT DISTINCT FROM` said true and joined nulls
+            // to nulls; it also never reaches a foreign server as a join or a
+            // filter it can use — a WHERE join of two Databricks classes took
+            // 51.6 s against 1.4 s for the same join written `{k: a.k}`, which
+            // was always plain `=`.
+            BinOp::Eq => {
+                let eq = format!("({ls} = {rs})");
+                let also = self
+                    .unwound_list_filter(&ls, rhint.as_deref(), r)
+                    .or_else(|| self.unwound_list_filter(&rs, lhint.as_deref(), l));
+                match also {
+                    Some(f) => format!("({eq} AND {f})"),
+                    None => eq,
+                }
+            }
+            BinOp::Ne => format!("({ls} <> {rs})"),
             BinOp::Lt => format!("({ls} < {rs})"),
             BinOp::Le => format!("({ls} <= {rs})"),
             BinOp::Gt => format!("({ls} > {rs})"),

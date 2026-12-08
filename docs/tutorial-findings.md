@@ -11,7 +11,7 @@
 
 | 무엇 | 증상 | 조치 |
 |---|---|---|
-| `=` 가 `IS NOT DISTINCT FROM` 으로 컴파일 | 원천·로컬 모두 B-tree를 못 씀. `null = 'x'` 가 Cypher와 다르게 `false` | 한쪽이 상수·파라미터이면 `=` / `<>` |
+| `=` 가 `IS NOT DISTINCT FROM` 으로 컴파일 | 원천·로컬 모두 B-tree를 못 씀. `null = 'x'` 가 Cypher와 다르게 `false` | 한쪽이 상수·파라미터이면 `=` / `<>`. 2026-12-08부터 두 식 사이도 항상 `=` / `<>`(`null = null`은 null). `UNWIND $목록`의 키로 찾는 조건은 상수 배열 `= ANY(…)`로도 함께 보내 원천이 받음 |
 | `x IN [리터럴…]` 이 jsonb 포함으로 컴파일 | 인덱스를 못 쓰고 원천으로 내려가지 않음 | SQL `IN (…)` |
 | `OPTIONAL MATCH` 로 매칭되지 않은 노드가 `{}` | `count(n)` 이 0이 아니라 1. 안티 조인이 항상 빈 결과 | 별칭의 id가 NULL이면 NULL |
 | `og_cypher_explain` 의 `plan` 이 항상 `null`, `og_estimate` 의 추정치가 항상 0 | `EXPLAIN (FORMAT JSON)` 의 `json` 을 `jsonb` 로 읽고 실패를 삼킴 | `json` 으로 읽음 |
