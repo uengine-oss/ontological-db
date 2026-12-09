@@ -41,9 +41,9 @@ SELECT og_cypher_run(graph, query, params);    -- Bolt gateway: header {ok, writ
 (a)-[:KNOWS]-(b)             -- either direction
 (a)-[:KNOWS|FOLLOWS]->(b)    -- type alternatives
 (a)-[:KNOWS*1..3]->(b)       -- variable length, trail semantics
-(a)-[:KNOWS*]->(b)           -- 1 to 8 hops
+(a)-[:KNOWS*]->(b)           -- 1 to og.max_var_length (8) hops
 (a)-[:KNOWS*2]->(b)          -- exactly 2 hops
-(a)-[:KNOWS*2..]->(b)        -- 2 to 8 hops
+(a)-[:KNOWS*2..]->(b)        -- 2 to og.max_var_length (8) hops
 (a)-[:KNOWS*..3]->(b)        -- 1 to 3 hops
 (a)-[:KNOWS*0..1]->(b)       -- 0 hops binds b to a itself
 p = (a)-[:KNOWS]->(b)        -- path variable
@@ -54,9 +54,21 @@ compile time through the interval index, so it costs nothing per row.
 
 Variable-length paths never repeat a relationship within one path, which is what
 keeps a cycle from expanding forever. A bound left out follows Cypher: a missing
-lower bound is 1, a missing upper bound is unbounded — capped here at 8 hops
-(`MAX_VAR_LENGTH`), silently for now. `*n` alone means exactly `n`. (Before
-2026-12-08 a bare `*` was read as exactly one hop.)
+lower bound is 1, a missing upper bound is unbounded — capped here at the
+setting `og.max_var_length` (default 8, accepted 1..64; anything else is an
+error when the query runs). `*n` alone means exactly `n`. (Before 2026-12-08 a
+bare `*` was read as exactly one hop.)
+
+When a pattern with no upper bound (`*`, `*n..`) was actually cut — a path
+reached the cap and could have gone on by a relationship not already on it —
+the query raises one NOTICE per statement:
+`og.max_var_length = 8: a variable-length pattern with no upper bound stopped at
+8 hops and the graph goes further …`. Nothing is said when nothing lay beyond
+the cap. Under row-level security a relationship onward to a node the role
+cannot see does not count. An explicit bound (`*..12`, `*3..20`) is the
+query's own: it is not capped by the setting and never noticed. Raise the cap
+for a session with `SET og.max_var_length = 12`; a compiled plan is cached per
+value of the setting, so the change applies to the next query.
 
 Relationships match isomorphically, as in Cypher: one `MATCH` clause never
 traverses the same relationship twice. That is what stops

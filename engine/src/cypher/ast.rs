@@ -20,8 +20,10 @@ pub struct RelPat {
     pub types: Vec<String>,
     pub dir: Dir,
     pub props: Vec<(String, Expr)>,
-    /// `*min..max` — `None` means a single hop.
-    pub range: Option<(u32, u32)>,
+    /// `*min..max` — `None` means a single hop. The upper bound is `None`
+    /// when the query wrote none (`*`, `*n..`): the compiler resolves it from
+    /// `og.max_var_length` and reports when the walk was cut there.
+    pub range: Option<(u32, Option<u32>)>,
 }
 
 #[derive(Debug, Clone)]

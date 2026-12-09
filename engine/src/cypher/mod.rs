@@ -20,14 +20,43 @@ use serde_json::{json, Map, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-/// Upper bound applied when `*..` is written without an explicit maximum.
+/// Upper bound applied when `*`, `*n..` is written without an explicit
+/// maximum and `og.max_var_length` is not set.
 pub const MAX_VAR_LENGTH: u32 = 8;
+/// The largest value `og.max_var_length` accepts. An explicit bound in the
+/// query (`*..200`) is the user's and is not limited by this.
+pub const MAX_VAR_LENGTH_LIMIT: u32 = 64;
 
 thread_local! {
     /// Compiled-SQL cache. Parsing and compiling is the expensive part of a
     /// repeated query; PostgreSQL caches the resulting plan itself.
-    static PLAN_CACHE: RefCell<HashMap<(String, String, i64), (String, Vec<String>)>> =
+    /// Key: (graph, query, schema epoch, og.max_var_length).
+    static PLAN_CACHE: RefCell<HashMap<(String, String, i64, u32), (String, Vec<String>)>> =
         RefCell::new(HashMap::new());
+}
+
+/// `og.max_var_length`: the upper bound of a variable-length pattern that
+/// gives none (`*`, `*n..`). Unset or empty means [`MAX_VAR_LENGTH`].
+///
+/// The bound is written into the compiled SQL — it is the recursion limit, and
+/// it decides between trail enumeration and reachability — so it is part of
+/// the plan-cache key rather than read by the SQL at run time.
+pub fn max_var_length() -> u32 {
+    let v = crate::spiu::one::<String>("SELECT current_setting('og.max_var_length', true)", &[])
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let v = v.trim();
+    if v.is_empty() {
+        return MAX_VAR_LENGTH;
+    }
+    match v.parse::<i64>() {
+        Ok(n) if n >= 1 && n <= MAX_VAR_LENGTH_LIMIT as i64 => n as u32,
+        _ => error!(
+            "og.max_var_length must be an integer from 1 to {MAX_VAR_LENGTH_LIMIT}, got '{v}' \
+             (write an explicit upper bound such as *..100 for a longer walk)"
+        ),
+    }
 }
 
 /// The schema counter, as a cache-key component.
@@ -72,7 +101,7 @@ fn is_write(q: &Query) -> bool {
 }
 
 pub(crate) fn compile_cached(graph: &str, query: &str) -> Result<(String, Vec<String>), String> {
-    let key = (graph.to_string(), query.to_string(), schema_epoch());
+    let key = (graph.to_string(), query.to_string(), schema_epoch(), max_var_length());
     if let Some(hit) = PLAN_CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return Ok(hit);
     }
@@ -175,6 +204,8 @@ fn run_query_capped(graph: &str, query: &str, params: &Value, cap: Option<usize>
     // Each call reports what *it* changed, so the count starts here rather than
     // accumulating over the connection. See `crate::stats`.
     crate::stats::reset();
+    // The og.max_var_length notice is reported once per og_cypher() call.
+    crate::storage::traverse::new_statement();
     // A fabric statement (CREATE DATASOURCE, SHOW TABLES, CREATE VIRTUAL NODE …)
     // is not Cypher, but it arrives wherever Cypher does — the Studio, a Bolt
     // driver — so this is where it is recognised and handed on.

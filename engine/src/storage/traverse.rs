@@ -25,7 +25,7 @@
 //! Both are measured against `og_vlp` by `bench/csr/`.
 
 use pgrx::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
 // ---------------------------------------------------------------------------
@@ -85,12 +85,45 @@ fn og_reach(
     minhop: i32,
     maxhop: i32,
 ) -> TableIterator<'static, (name!(node, i64), name!(depth, i32))> {
-    let dir = match dir as u8 {
+    TableIterator::new(reach(src, etypes, dir, minhop, maxhop, false))
+}
+
+/// [`og_reach`] for a pattern that wrote no upper bound (`*`, `*n..`), where
+/// `maxhop` is `og.max_var_length`. Same answer; when the walk ends with
+/// nodes still unreached one hop beyond `maxhop`, it reports the cut (see
+/// [`report_cut`]). What the Cypher compiler emits for such a pattern; a
+/// database whose extension SQL predates it compiles to `og_reach` instead.
+#[allow(non_snake_case)]
+#[pg_extern(stable, parallel_restricted)]
+fn og__reach(
+    src: i64,
+    etypes: Option<Vec<i32>>,
+    dir: i8,
+    minhop: i32,
+    maxhop: i32,
+    capped: bool,
+) -> TableIterator<'static, (name!(node, i64), name!(depth, i32))> {
+    TableIterator::new(reach(src, etypes, dir, minhop, maxhop, capped))
+}
+
+fn dir_str(dir: i8) -> &'static str {
+    match dir as u8 {
         b'o' => "o",
         b'i' => "i",
         b'b' => "b",
         other => error!("direction must be 'o', 'i' or 'b', not '{}'", other as char),
-    };
+    }
+}
+
+fn reach(
+    src: i64,
+    etypes: Option<Vec<i32>>,
+    dir: i8,
+    minhop: i32,
+    maxhop: i32,
+    capped: bool,
+) -> Vec<(i64, i32)> {
+    let dir = dir_str(dir);
     let sql = format!(
         "SELECT a.nbr FROM og_data.og_adj a WHERE a.src = ANY($1::int8[]) AND {}",
         adj_where(dir, "a", "$2")
@@ -104,7 +137,7 @@ fn og_reach(
     // level and nothing but levels. Connecting and re-planning inside the loop
     // made that case ten times slower than the same walk written as a plain
     // recursive CTE, which was the measurement that found this.
-    let out = Spi::connect(|client| {
+    Spi::connect(|client| {
         let stmt = client
             .prepare(
                 sql.as_str(),
@@ -114,6 +147,13 @@ fn og_reach(
                 ],
             )
             .unwrap_or_else(|e| error!("adjacency scan could not be planned: {e}"));
+        let level = |frontier: &Vec<i64>| -> Vec<Vec<Option<i64>>> {
+            client
+                .select(&stmt, None, &[frontier.clone().into(), etypes.clone().into()])
+                .unwrap_or_else(|e| error!("adjacency scan failed: {e}"))
+                .filter_map(|r| r.get::<Vec<Option<i64>>>(1).ok().flatten())
+                .collect()
+        };
 
         let mut visited: HashSet<i64> = HashSet::with_capacity(1024);
         visited.insert(src);
@@ -132,14 +172,8 @@ fn og_reach(
             if frontier.is_empty() {
                 break;
             }
-            let segments: Vec<Vec<Option<i64>>> = client
-                .select(&stmt, None, &[frontier.clone().into(), etypes.clone().into()])
-                .unwrap_or_else(|e| error!("adjacency scan failed: {e}"))
-                .filter_map(|r| r.get::<Vec<Option<i64>>>(1).ok().flatten())
-                .collect();
-
             let mut next = Vec::new();
-            for seg in segments {
+            for seg in level(&frontier) {
                 for nbr in seg.into_iter().flatten() {
                     if visited.insert(nbr) {
                         next.push(nbr);
@@ -154,10 +188,143 @@ fn og_reach(
             }
             frontier = next;
         }
-        out
-    });
 
-    TableIterator::new(out)
+        // Cut at og.max_var_length: is there a node one hop further that the
+        // answer does not already hold? One more adjacency read of the last
+        // frontier, skipped once this statement has reported a cut.
+        if capped && !frontier.is_empty() && !cut_reported() {
+            let more = level(&frontier).into_iter().any(|seg| {
+                seg.into_iter()
+                    .flatten()
+                    .any(|nbr| !visited.contains(&nbr) || (nbr == src && !start_done))
+            });
+            if more {
+                report_cut(maxhop);
+            }
+        }
+        out
+    })
+}
+
+// ---------------------------------------------------------------------------
+// og.max_var_length — reporting a walk that was cut at the cap
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    /// Bumped by every `og_cypher()` call: one report per call.
+    static STATEMENT: Cell<u64> = const { Cell::new(0) };
+    /// The (statement start, call) in which a cut was last reported.
+    static CUT_REPORTED: Cell<Option<(i64, u64)>> = const { Cell::new(None) };
+    /// The onward-edge probe of [`og__vl_more`], planned once per backend and
+    /// direction ('o', 'i', 'b').
+    static PROBES: RefCell<[Option<pgrx::spi::OwnedPreparedStatement>; 3]> =
+        const { RefCell::new([None, None, None]) };
+}
+
+/// Start of an `og_cypher()` call.
+pub fn new_statement() {
+    STATEMENT.with(|s| s.set(s.get().wrapping_add(1)));
+}
+
+/// What identifies "this statement": the top-level statement's start time
+/// (so compiled SQL run by hand reports once per statement too) and the
+/// `og_cypher()` call within it.
+fn statement_key() -> (i64, u64) {
+    (unsafe { pg_sys::GetCurrentStatementStartTimestamp() }, STATEMENT.with(Cell::get))
+}
+
+fn cut_reported() -> bool {
+    CUT_REPORTED.with(|c| c.get()) == Some(statement_key())
+}
+
+/// Say once per statement that a pattern with no upper bound stopped at
+/// `og.max_var_length` while there was more beyond it.
+fn report_cut(max: i32) {
+    if cut_reported() {
+        return;
+    }
+    CUT_REPORTED.with(|c| c.set(Some(statement_key())));
+    notice!(
+        "og.max_var_length = {max}: a variable-length pattern with no upper bound stopped at \
+         {max} hops and the graph goes further; write an upper bound (*..n) or raise \
+         og.max_var_length"
+    );
+}
+
+/// Probe for a trail that `og_vlp` (or the row-level-security walk the Cypher
+/// compiler writes) ended at `maxhop` = `og.max_var_length`: could the trail
+/// ending at `node` along `path` be extended by one more edge — one not on
+/// the trail, to a node the current role can see? If so, report the cut.
+///
+/// Always true: the compiler adds it as `depth < max OR og__vl_more(...)`, so
+/// it filters nothing; it is there for the side effect. It costs one
+/// adjacency probe per trail at the cap, stopping at the first edge found,
+/// and after the first cut in a statement nothing at all.
+///
+/// Runs as the calling role, so the adjacency rows it reads and the
+/// visibility of the node it would step onto are decided by that role's
+/// policies (`og__row_visible`, as the registry policies use it): an edge
+/// onward to a node the role cannot see is not "more".
+#[allow(non_snake_case)]
+#[pg_extern(volatile, parallel_restricted)]
+fn og__vl_more(
+    node: i64,
+    // Arrays, not Vecs: they are read only when the probe actually runs, and
+    // after the first cut in a statement it never does.
+    path: Option<pgrx::datum::Array<'_, i64>>,
+    etypes: Option<pgrx::datum::Array<'_, i32>>,
+    dir: i8,
+    maxhop: i32,
+) -> bool {
+    if cut_reported() {
+        return true;
+    }
+    let path: Vec<i64> = path.map(|a| a.iter().flatten().collect()).unwrap_or_default();
+    let etypes: Option<Vec<i32>> = etypes.map(|a| a.iter().flatten().collect());
+    let d = dir_str(dir);
+    let slot = match d {
+        "o" => 0,
+        "i" => 1,
+        _ => 2,
+    };
+    let more = PROBES.with(|p| {
+        let mut probes = p.borrow_mut();
+        Spi::connect(|client| {
+            if probes[slot].is_none() {
+                let sql = format!(
+                    "SELECT EXISTS (SELECT 1 FROM og_data.og_adj a, \
+                       LATERAL unnest(a.nbr, a.eid) AS u(nbr, eid) \
+                      WHERE a.src = $1 AND {} AND u.eid <> ALL ($3::int8[]) \
+                        AND og__row_visible(og_id_type(u.nbr), u.nbr))",
+                    adj_where(d, "a", "$2")
+                );
+                let stmt = client
+                    .prepare(
+                        sql.as_str(),
+                        &[
+                            PgOid::BuiltIn(PgBuiltInOids::INT8OID),
+                            PgOid::BuiltIn(PgBuiltInOids::INT4ARRAYOID),
+                            PgOid::BuiltIn(PgBuiltInOids::INT8ARRAYOID),
+                        ],
+                    )
+                    .unwrap_or_else(|e| error!("onward-edge probe could not be planned: {e}"));
+                probes[slot] = Some(stmt.keep());
+            }
+            let stmt = probes[slot].as_ref().expect("prepared above");
+            client
+                .select(stmt, Some(1), &[node.into(), etypes.into(), path.into()])
+                .unwrap_or_else(|e| error!("onward-edge probe failed: {e}"))
+                .first()
+                .get_one::<bool>()
+                .ok()
+                .flatten()
+                .unwrap_or(false)
+        })
+    });
+    if more {
+        report_cut(maxhop);
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------

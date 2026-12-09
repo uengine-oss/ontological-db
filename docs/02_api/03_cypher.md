@@ -360,9 +360,9 @@ p = (a)-[:KNOWS]->(b)        -- path variable
 - 다중 라벨 `(a:A:B)`는 **가장 구체적인** 라벨로 해석된다. 두 라벨이 한 상속
   체인에 없으면 아무것도 매치하지 않는다
   ([engine/src/catalog/types.rs:152](../../engine/src/catalog/types.rs#L152)).
-- **상한 없는 `*..`는 8홉으로 잘린다** — `MAX_VAR_LENGTH = 8`
-  ([engine/src/cypher/mod.rs:24](../../engine/src/cypher/mod.rs#L24),
-  [parser.rs:697](../../engine/src/cypher/parser.rs#L697)).
+- **상한 없는 `*`, `*n..`는 `og.max_var_length`(기본 8, 1..64)에서 멈춘다.** 실제로 더 갈 수
+  있었으면 문장당 한 번 NOTICE를 낸다. `*..12`처럼 상한을 쓰면 설정과 무관하다
+  ([engine/src/cypher/mod.rs](../../engine/src/cypher/mod.rs)).
 
 ### 3.3 표현식
 

@@ -195,6 +195,9 @@ COMMENT ON FUNCTION og_reach_sql IS
 -- for a reason that has nothing to do with either — the planner would pick
 -- different join orders for the two and the comparison would measure the guess.
 ALTER FUNCTION og_reach(int8, int4[], "char", int4, int4) ROWS 100;
+-- og__reach is og_reach for a pattern with no upper bound (it also reports a
+-- walk cut at og.max_var_length); same answer, same estimate.
+ALTER FUNCTION og__reach(int8, int4[], "char", int4, int4, bool) ROWS 100;
 
 -- ---------------------------------------------------------------------------
 -- Row → JSON helpers used when a query returns a whole node/relationship whose
@@ -935,3 +938,13 @@ LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
      WHERE jsonb_typeof(e) = 'object'
 $$;
 GRANT EXECUTE ON FUNCTION og__param_list(jsonb, text) TO PUBLIC;
+
+-- Variable-length patterns with no upper bound (`*`, `*n..`) walk to
+-- og.max_var_length; these report when the walk was cut there (D21). The
+-- Cypher compiler emits them into the SQL every reader runs, and they run as
+-- that reader — every row they read is checked against the caller's own
+-- privileges and policies — so, like og__row_visible, they are open to all.
+-- Listing them under og_grant would leave out every role granted before an
+-- upgrade that added them (function grants are not replayed).
+GRANT EXECUTE ON FUNCTION og__reach(int8, int4[], "char", int4, int4, bool) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION og__vl_more(int8, int8[], int4[], "char", int4) TO PUBLIC;

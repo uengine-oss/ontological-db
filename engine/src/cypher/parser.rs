@@ -760,9 +760,12 @@ impl Parser {
             }
             if self.eat_punct("*") {
                 // Cypher: `*` is 1..unbounded, `*n` is exactly n, `*n..` is
-                // n..unbounded, `*..m` is 1..m. "Unbounded" is capped at
-                // MAX_VAR_LENGTH. A bare `*` used to fall through to `min` and
-                // came out as exactly one hop — a silently wrong answer.
+                // n..unbounded, `*..m` is 1..m. "Unbounded" is recorded as no
+                // upper bound; the compiler resolves it from og.max_var_length
+                // (so a cached plan cannot outlive a change of the setting) and
+                // says when the walk was cut there. A bare `*` used to fall
+                // through to `min` and came out as exactly one hop — a silently
+                // wrong answer.
                 let explicit_min = if let Tok::Int(n) = self.peek().clone() {
                     self.bump();
                     Some(n as u32)
@@ -773,16 +776,16 @@ impl Parser {
                 let max = if self.eat_punct("..") {
                     if let Tok::Int(n) = self.peek().clone() {
                         self.bump();
-                        n as u32
+                        Some(n as u32)
                     } else {
-                        super::MAX_VAR_LENGTH
+                        None
                     }
                 } else if explicit_min.is_some() {
-                    min
+                    Some(min)
                 } else {
-                    super::MAX_VAR_LENGTH
+                    None
                 };
-                range = Some((min, max.max(min)));
+                range = Some((min, max.map(|m| m.max(min))));
             }
             if self.at_punct("{") {
                 props = self.parse_prop_map()?;
@@ -1305,7 +1308,7 @@ mod tests {
         let q = parse("MATCH (a)-[:R*1..3]->(b) RETURN b").unwrap();
         let Clause::Match { patterns, .. } = &q.clauses[0] else { panic!() };
         let PatElem::Rel(r) = &patterns[0].elems[1] else { panic!() };
-        assert_eq!(r.range, Some((1, 3)));
+        assert_eq!(r.range, Some((1, Some(3))));
     }
 
     #[test]
@@ -1316,13 +1319,14 @@ mod tests {
             let PatElem::Rel(r) = &patterns[0].elems[1] else { panic!() };
             r.range
         };
-        let max = super::super::MAX_VAR_LENGTH;
-        assert_eq!(range("MATCH (a)-[:R*]->(b) RETURN b"), Some((1, max)));
-        assert_eq!(range("MATCH (a)-[*]->(b) RETURN b"), Some((1, max)));
-        assert_eq!(range("MATCH (a)-[:R*2]->(b) RETURN b"), Some((2, 2)));
-        assert_eq!(range("MATCH (a)-[:R*2..]->(b) RETURN b"), Some((2, max)));
-        assert_eq!(range("MATCH (a)-[:R*..3]->(b) RETURN b"), Some((1, 3)));
-        assert_eq!(range("MATCH (a)-[:R*0..1]->(b) RETURN b"), Some((0, 1)));
+        assert_eq!(range("MATCH (a)-[:R*]->(b) RETURN b"), Some((1, None)));
+        assert_eq!(range("MATCH (a)-[*]->(b) RETURN b"), Some((1, None)));
+        assert_eq!(range("MATCH (a)-[:R*2]->(b) RETURN b"), Some((2, Some(2))));
+        assert_eq!(range("MATCH (a)-[:R*2..]->(b) RETURN b"), Some((2, None)));
+        assert_eq!(range("MATCH (a)-[:R*..3]->(b) RETURN b"), Some((1, Some(3))));
+        assert_eq!(range("MATCH (a)-[:R*0..1]->(b) RETURN b"), Some((0, Some(1))));
+        assert_eq!(range("MATCH (a)-[:R*3..1]->(b) RETURN b"), Some((3, Some(3))));
+        assert_eq!(range("MATCH (a)-[:R*..12]->(b) RETURN b"), Some((1, Some(12))));
     }
 
     #[test]

@@ -244,7 +244,7 @@ return Err(format!("unknown function '{other}'. supported: count, sum, …"));
 | 상한 | 값 | 위치 |
 |---|---|---|
 | 인접 세그먼트 크기 | `CHUNK = 256` | [`adjacency.rs:15`](../../engine/src/storage/adjacency.rs) |
-| 가변 길이 상한 (`*..` 무한대) | `MAX_VAR_LENGTH = 8` | [`cypher/mod.rs:24`](../../engine/src/cypher/mod.rs) |
+| 가변 길이 상한 (`*`, `*n..`) | 설정 `og.max_var_length`, 기본 8 (1..64). 잘렸으면 NOTICE | [`cypher/mod.rs`](../../engine/src/cypher/mod.rs) |
 | 컴파일 캐시 항목 | 512 (초과 시 전량 폐기) | [`cypher/mod.rs:61-63`](../../engine/src/cypher/mod.rs) |
 | genai 타임아웃 | 5,000 ms 기본 | [`compat/genai.rs:41`](../../engine/src/compat/genai.rs) |
 | 임베딩 차원 | 1..16,000 | [`vector/mod.rs:41-43`](../../engine/src/vector/mod.rs) |

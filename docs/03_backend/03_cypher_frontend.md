@@ -144,8 +144,10 @@ VECTOR  FULLTEXT  RANGE  TEXT  POINT  KEY
 | `shortestPath(...)` / `allShortestPaths(...)` | ❌ | — |
 | `<->` (양방향 화살표) | 렉서만 | `lexer.rs:230` — `parse_rel_pat`는 `<-` / `-` / `->`만 본다 |
 
-**가변 길이 기본 상한**: `*..`처럼 최대값을 안 쓰면 `MAX_VAR_LENGTH = 8`이 들어간다
-(`parser.rs:697` → `cypher/mod.rs:24`).
+**가변 길이 기본 상한**: `*`, `*n..`처럼 최대값을 안 쓰면 파서는 상한 없음(`None`)으로 두고,
+컴파일러가 설정 `og.max_var_length`(기본 `MAX_VAR_LENGTH = 8`, 허용 1..64)로 채운다.
+이 값은 계획 캐시 키에 들어간다(`cypher/mod.rs`). 상한에서 실제로 잘렸으면 문장당 한 번 NOTICE를 낸다
+(`og__vl_more`, `og__reach`, `storage/traverse.rs`).
 
 **라벨 대안의 함정**: `(n:A|B)`는 `labels = ["A","B"]`로 평탄화되는데,
 컴파일러의 `resolve_label_set`(`catalog/types.rs:152-189`)은 이를 **교집합**으로 해석한다

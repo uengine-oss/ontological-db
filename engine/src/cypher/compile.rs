@@ -136,6 +136,12 @@ pub struct Compiler {
     /// property of r matched against a typed column also yields the whole
     /// list as a constant array — see [`Compiler::unwound_list_filter`].
     unwind_params: HashMap<String, (String, String)>,
+    /// `og.max_var_length`, the upper bound of `*` / `*n..` (part of the
+    /// plan-cache key, see `cypher::compile_cached`).
+    max_var_length: u32,
+    /// Whether this database has the helpers that report a walk cut at
+    /// `og.max_var_length` (`og__vl_more`, `og__reach`); looked up once.
+    have_cut_probe: Option<bool>,
 }
 
 /// The joins and predicates of one OPTIONAL MATCH.
@@ -176,7 +182,38 @@ impl Compiler {
             alias_tid: HashMap::new(),
             rls_nodes: None,
             unwind_params: HashMap::new(),
+            max_var_length: crate::cypher::max_var_length(),
+            have_cut_probe: None,
         }
+    }
+
+    /// The extension SQL keeps its version and is only brought up to date by a
+    /// migration, so a database installed before the cut report existed has
+    /// the new library and none of its SQL helpers. It compiles as before:
+    /// the same bound, no report.
+    fn have_cut_probe(&mut self) -> bool {
+        if let Some(b) = self.have_cut_probe {
+            return b;
+        }
+        let b = pgrx::spi::Spi::get_one::<bool>(
+            "SELECT to_regprocedure('og__vl_more(int8,int8[],int4[],\"char\",int4)') IS NOT NULL \
+                AND to_regprocedure('og__reach(int8,int4[],\"char\",int4,int4,bool)') IS NOT NULL",
+        )
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+        self.have_cut_probe = Some(b);
+        b
+    }
+
+    /// A predicate that is always true and, for a trail of the lateral walk
+    /// `w` that stopped at the cap `max`, reports when it could have gone on
+    /// (`og__vl_more`). Only trails at the cap pay anything, and after the
+    /// first report in a statement only a function call.
+    fn cut_probe(w: &str, max: u32, etype_pred: &str, dir_lit: &str) -> String {
+        format!(
+            "({w}.depth < {max} OR og__vl_more({w}.node, {w}.path, {etype_pred}, {dir_lit}::\"char\", {max}))"
+        )
     }
 
     /// Node types of this graph whose storage table has row-level security
@@ -1444,7 +1481,15 @@ impl Compiler {
             None => crate::temporal::temporal_tables(self.gid, 'e'),
         };
 
-        if let Some((min, max)) = rel.range {
+        if let Some((min, upper)) = rel.range {
+            // No upper bound written (`*`, `*n..`): walk to og.max_var_length
+            // and say so when there was more beyond it. An explicit bound is
+            // the user's own and is neither capped nor reported.
+            let (max, capped) = match upper {
+                Some(m) => (m, false),
+                None => (self.max_var_length.max(min), true),
+            };
+            let capped = capped && self.have_cut_probe();
             if !temporal_rels.is_empty() {
                 self.constrain(
                     "og_require_current('variable-length traversal over a temporal relationship type')"
@@ -1498,6 +1543,9 @@ impl Compiler {
                 ));
                 self.note_optional_join(&w);
                 self.constrain(format!("{to_alias}.id = {w}.node"));
+                if capped {
+                    self.constrain(Self::cut_probe(&w, max, &etype_pred, dir_lit));
+                }
                 if let Some(v) = &rel.var {
                     self.binds.insert(
                         v.clone(),
@@ -1506,24 +1554,31 @@ impl Compiler {
                 }
                 return Ok(format!("to_jsonb({w}.path)"));
             }
-            let f = if rel.var.is_none()
+            let reach = rel.var.is_none()
                 && min <= 1
                 && self.reachability_only
-                && prefer_reachability(max)
-            {
+                && prefer_reachability(max);
+            if reach {
                 self.notes.push(format!(
                     "variable-length hop compiled as reachability (og_reach): \
                      no path is observable, so trails are not enumerated"
                 ));
-                "og_reach"
+                // og__reach is og_reach that also reports a cut at the cap.
+                let f = if capped { "og__reach" } else { "og_reach" };
+                let tail = if capped { ", true" } else { "" };
+                self.from.push(format!(
+                    "{joiner} {f}({from_alias}.id, {etype_pred}, {dir_lit}::\"char\", {min}, {max}{tail}) {w}{on}"
+                ));
             } else {
-                "og_vlp"
-            };
-            self.from.push(format!(
-                "{joiner} {f}({from_alias}.id, {etype_pred}, {dir_lit}::\"char\", {min}, {max}) {w}{on}"
-            ));
+                self.from.push(format!(
+                    "{joiner} og_vlp({from_alias}.id, {etype_pred}, {dir_lit}::\"char\", {min}, {max}) {w}{on}"
+                ));
+            }
             self.note_optional_join(&w);
             self.constrain(format!("{to_alias}.id = {w}.node"));
+            if capped && !reach {
+                self.constrain(Self::cut_probe(&w, max, &etype_pred, dir_lit));
+            }
             if let Some(v) = &rel.var {
                 self.binds.insert(
                     v.clone(),
