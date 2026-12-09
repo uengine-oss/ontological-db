@@ -70,6 +70,17 @@ pub fn node_created() {
     bump(&LABELS_ADDED, 1);
 }
 
+/// `node_created`, `n` times (a bulk write, D18).
+pub fn nodes_created(n: i64) {
+    bump(&NODES_CREATED, n);
+    bump(&LABELS_ADDED, n);
+}
+
+/// `relationship_created`, `n` times (a bulk write, D18).
+pub fn relationships_created(n: i64) {
+    bump(&RELATIONSHIPS_CREATED, n);
+}
+
 pub fn node_deleted() {
     bump(&NODES_DELETED, 1);
 }
@@ -91,6 +102,11 @@ pub fn properties_set(props: &Value) {
     if let Value::Object(m) = props {
         bump(&PROPERTIES_SET, m.len() as i64);
     }
+}
+
+/// `properties_set` for a total already counted (a bulk write, D18).
+pub fn bump_properties(n: i64) {
+    bump(&PROPERTIES_SET, n);
 }
 
 pub fn index_added() {

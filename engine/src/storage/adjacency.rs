@@ -100,6 +100,133 @@ pub fn append(src: i64, etype: i32, dir: char, nbr: i64, eid: i64) {
     );
 }
 
+/// Append many neighbours at once — the bulk write path (D18).
+///
+/// Entry `k` puts `(nbrs[k], eids[k])` on `nodes[k]`'s `(etype, dir)` list.
+/// Entries are grouped per node, in the order given, and laid out exactly as
+/// that many `append` calls would lay them out: the tail segment filled up to
+/// [`CHUNK`], then new segments of `CHUNK` each. That is one locking read of
+/// the tails, one UPDATE for all tails and one INSERT for all new segments,
+/// instead of one or two statements per entry — and a hub's segment array is
+/// rewritten once per batch, not once per edge.
+///
+/// Concurrency: the tails are read `FOR UPDATE`, so an append racing for the
+/// same tail waits. A segment another session opened past a tail we saw is a
+/// primary-key conflict on our INSERT; those entries are skipped there
+/// (`ON CONFLICT DO NOTHING`) and appended one at a time with `append`, which
+/// already handles that race.
+pub fn append_bulk(etype: i32, dir: char, nodes: &[i64], nbrs: &[i64], eids: &[i64]) {
+    if nodes.is_empty() {
+        return;
+    }
+    let d = dir.to_string();
+    // Distinct nodes, first-appearance order.
+    let mut distinct: Vec<i64> = Vec::new();
+    {
+        let mut seen = std::collections::HashSet::new();
+        for n in nodes {
+            if seen.insert(*n) {
+                distinct.push(*n);
+            }
+        }
+    }
+    let tails: std::collections::HashMap<i64, (i32, i32)> = Spi::connect(|client| {
+        client
+            .select(
+                "SELECT a.src, a.seq, a.n FROM og_data.og_adj a
+                  WHERE a.etype = $2 AND a.dir = $3::text::\"char\"
+                    AND (a.src, a.seq) IN (SELECT src, max(seq) FROM og_data.og_adj
+                                             WHERE src = ANY($1) AND etype = $2 AND dir = $3::text::\"char\"
+                                             GROUP BY src)
+                  FOR UPDATE",
+                None,
+                &[distinct.into(), etype.into(), d.clone().into()],
+            )
+            .expect("adjacency tail lookup failed")
+            .filter_map(|r| Some((r.get::<i64>(1).ok()??, (r.get::<i32>(2).ok()??, r.get::<i32>(3).ok()??))))
+            .collect()
+    });
+
+    // Where each entry goes: (node, seq) and whether that segment exists.
+    // state per node: (current seq, fill of current seq, current seq exists)
+    let mut state: std::collections::HashMap<i64, (i32, i32, bool)> = std::collections::HashMap::new();
+    let (mut un, mut us, mut unbr, mut ueid, mut uord) = (vec![], vec![], vec![], vec![], vec![]);
+    let (mut inode, mut iseq, mut inbr, mut ieid, mut iord) = (vec![], vec![], vec![], vec![], vec![]);
+    for k in 0..nodes.len() {
+        let node = nodes[k];
+        let st = state.entry(node).or_insert_with(|| match tails.get(&node) {
+            Some((seq, n)) => (*seq, *n, true),
+            // No segment yet: the first one is seq 0, opened by this batch.
+            None => (-1, CHUNK, false),
+        });
+        if st.1 >= CHUNK {
+            *st = (st.0 + 1, 0, false);
+        }
+        st.1 += 1;
+        if st.2 {
+            un.push(node);
+            us.push(st.0);
+            unbr.push(nbrs[k]);
+            ueid.push(eids[k]);
+            uord.push(k as i64);
+        } else {
+            inode.push(node);
+            iseq.push(st.0);
+            inbr.push(nbrs[k]);
+            ieid.push(eids[k]);
+            iord.push(k as i64);
+        }
+    }
+
+    if !un.is_empty() {
+        Spi::run_with_args(
+            "UPDATE og_data.og_adj a
+                SET nbr = a.nbr || g.nbrs, eid = a.eid || g.eids, n = a.n + g.c
+               FROM (SELECT node, seq, array_agg(nbr ORDER BY ord) AS nbrs,
+                            array_agg(eid ORDER BY ord) AS eids, count(*)::int4 AS c
+                       FROM unnest($1::int8[], $2::int4[], $3::int8[], $4::int8[], $5::int8[])
+                            AS u(node, seq, nbr, eid, ord)
+                      GROUP BY node, seq) g
+              WHERE a.src = g.node AND a.etype = $6 AND a.dir = $7::text::\"char\" AND a.seq = g.seq",
+            &[un.into(), us.into(), unbr.into(), ueid.into(), uord.into(), etype.into(), d.clone().into()],
+        )
+        .expect("adjacency bulk append failed");
+    }
+    if !inode.is_empty() {
+        let placed: std::collections::HashSet<(i64, i32)> = Spi::connect_mut(|client| {
+            client
+                .update(
+                    "INSERT INTO og_data.og_adj (src, etype, dir, seq, n, nbr, eid)
+                     SELECT node, $6, $7::text::\"char\", seq, count(*)::int4,
+                            array_agg(nbr ORDER BY ord), array_agg(eid ORDER BY ord)
+                       FROM unnest($1::int8[], $2::int4[], $3::int8[], $4::int8[], $5::int8[])
+                            AS u(node, seq, nbr, eid, ord)
+                      GROUP BY node, seq
+                     ON CONFLICT (src, etype, dir, seq) DO NOTHING
+                     RETURNING src, seq",
+                    None,
+                    &[
+                        inode.clone().into(),
+                        iseq.clone().into(),
+                        inbr.clone().into(),
+                        ieid.clone().into(),
+                        iord.into(),
+                        etype.into(),
+                        d.into(),
+                    ],
+                )
+                .expect("adjacency bulk insert failed")
+                .filter_map(|r| Some((r.get::<i64>(1).ok()??, r.get::<i32>(2).ok()??)))
+                .collect()
+        });
+        for k in 0..inode.len() {
+            if !placed.contains(&(inode[k], iseq[k])) {
+                append(inode[k], etype, dir, inbr[k], ieid[k]);
+            }
+        }
+    }
+}
+
 /// Remove one edge from a segment. Keeps the two arrays aligned by splicing at
 /// the same index.
 pub fn remove(src: i64, etype: i32, dir: char, eid: i64) {

@@ -76,6 +76,18 @@ still bind the same relationship.
 Write clauses run over the bindings the read part produced, inside the caller's
 transaction. Adjacency is maintained in both directions in the same transaction.
 
+**Bulk creation.** `UNWIND $rows AS r CREATE (n:L {…})` and
+`UNWIND $rows AS r MATCH (a …), (b …) CREATE (a)-[:T {…}]->(b)` are written
+set-based: one id range, one insert per table and one adjacency write per
+`(node, type, direction)` for the whole batch, and the type decision (below)
+made once over all rows. Covered: a single `CREATE` clause whose patterns are
+new single nodes or one relationship between already-bound nodes, optionally
+followed by `RETURN`. Anything else (`MERGE`, `SET` after the `CREATE`, a path
+through a new node, `OPTIONAL MATCH` endpoints) runs row by row as before; so
+does every write under `SET og.bulk_write = off`. Constraints, privileges, RLS,
+temporal columns and `og_cypher_stats()` counters behave the same either way,
+and a failing row still fails the whole statement.
+
 **Property types.** The first value written to a new property types its column
 (`int8`, `float8`, `bool`, `text`). After that the column keeps its type:
 

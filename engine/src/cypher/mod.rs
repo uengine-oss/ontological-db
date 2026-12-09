@@ -354,13 +354,74 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
         {
             error!("WITH must be the last read clause before a write clause");
         }
+        // A node the write only joins a new relationship to needs its id, not
+        // its properties: `UNWIND … MATCH (a), (b) CREATE (a)-[:T]->(b)` spent
+        // half its time building JSON for nodes nothing reads (D18). Only when
+        // CREATE is the sole write clause and no OPTIONAL MATCH can bind null —
+        // then `{_id}` is all either CREATE path reads from the binding.
+        let slim: Vec<String> = {
+            let writes: Vec<&Clause> = q.clauses.iter().skip(read_clauses.len()).collect();
+            let no_optional = !read_clauses.iter().any(|c| matches!(c, Clause::Match { optional: true, .. }));
+            match writes.as_slice() {
+                [Clause::Create(pats)] if with_proj.is_none() && no_optional => {
+                    let matched: Vec<&str> = read_clauses
+                        .iter()
+                        .filter_map(|c| match c {
+                            Clause::Match { patterns, .. } => Some(patterns),
+                            _ => None,
+                        })
+                        .flatten()
+                        .flat_map(|p| p.elems.iter())
+                        .filter_map(|e| match e {
+                            PatElem::Node(n) => n.var.as_deref(),
+                            _ => None,
+                        })
+                        .collect();
+                    let mut v: Vec<String> = Vec::new();
+                    for p in pats {
+                        if let [PatElem::Node(a), PatElem::Rel(_), PatElem::Node(b)] = p.elems.as_slice() {
+                            for end in [a, b] {
+                                if let Some(n) = &end.var {
+                                    if matched.contains(&n.as_str()) && !v.contains(n) {
+                                        v.push(n.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // A variable the CREATE also reads elsewhere (a property
+                    // expression, a node pattern) keeps its full binding.
+                    v.retain(|n| {
+                        pats.iter().all(|p| {
+                            p.elems.iter().all(|e| match e {
+                                PatElem::Node(np) => {
+                                    np.props.iter().all(|(_, x)| !expr_mentions(x, n))
+                                        && (np.var.as_deref() != Some(n.as_str())
+                                            || (np.labels.is_empty() && np.props.is_empty()))
+                                }
+                                PatElem::Rel(rp) => rp.props.iter().all(|(_, x)| !expr_mentions(x, n)),
+                            })
+                        })
+                    });
+                    v
+                }
+                _ => Vec::new(),
+            }
+        };
         let proj = match &with_proj {
             Some(p) => p.clone(),
             None => Projection {
                 items: c
                     .bound_vars()
                     .into_iter()
-                    .map(|v| ReturnItem { expr: Expr::Var(v.clone()), alias: Some(v) })
+                    .map(|v| {
+                        let expr = if slim.contains(&v) {
+                            Expr::Func { name: "id".into(), args: vec![Expr::Var(v.clone())], distinct: false }
+                        } else {
+                            Expr::Var(v.clone())
+                        };
+                        ReturnItem { expr, alias: Some(v) }
+                    })
                     .collect(),
                 ..Default::default()
             },
@@ -376,6 +437,7 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
                 let mut env = HashMap::new();
                 if let Value::Object(m) = row {
                     for (k, v) in m {
+                        let v = if slim.contains(&k) { json!({ "_id": v }) } else { v };
                         env.insert(k, v);
                     }
                 }
@@ -396,9 +458,23 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
     // it is a schema change and not a per-node one. See `rename_label`.
     let renamed = rename_label(gid, &write_clauses);
 
+    // `UNWIND $rows AS r CREATE …` and `UNWIND … MATCH (a), (b) CREATE
+    // (a)-[:T]->(b)` write the whole batch set-based (D18) when the CREATE is
+    // the only write clause; see `bulk_create` for the shapes covered.
+    let bulk_done = !renamed
+        && envs.len() >= 2
+        && bulk_write_enabled()
+        && matches!(write_clauses.first(), Some(Clause::Create(_)))
+        && write_clauses[1..].iter().all(|c| matches!(c, Clause::Return(_)))
+        && match write_clauses.first() {
+            Some(Clause::Create(pats)) => bulk_create(graph, gid, pats, &mut envs, params, write_clauses.len() > 1),
+            _ => false,
+        };
+    let per_row_clauses: &[&Clause] = if bulk_done { &write_clauses[1..] } else { &write_clauses[..] };
+
     let mut out = Vec::new();
     for env in envs.iter_mut() {
-        for clause in &write_clauses {
+        for clause in per_row_clauses {
             if renamed && matches!(clause, Clause::Set(items) | Clause::Remove(items)
                 if items.iter().all(|i| matches!(i, SetOp::Label { .. })))
             {
@@ -546,6 +622,173 @@ fn cmp_json(a: &Value, b: &Value) -> std::cmp::Ordering {
     match (a.as_f64(), b.as_f64()) {
         (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
         _ => a.to_string().cmp(&b.to_string()),
+    }
+}
+
+/// `og.bulk_write` — `on` (the default) or `off`, which sends every write
+/// through the per-row path. For comparing the two paths, and as a way out
+/// should the bulk path ever disagree with it.
+fn bulk_write_enabled() -> bool {
+    let v = crate::spiu::one::<String>("SELECT current_setting('og.bulk_write', true)", &[])
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    match v.trim().to_ascii_lowercase().as_str() {
+        "" | "on" | "true" | "1" => true,
+        "off" | "false" | "0" => false,
+        other => error!("og.bulk_write must be 'on' or 'off', got '{other}'"),
+    }
+}
+
+/// One CREATE over every binding row at once (D18, defect E17).
+///
+/// Covered: a CREATE clause whose patterns are each either a single new node
+/// `(n:L {…})` — its variable unbound — or one relationship between two nodes
+/// already bound `(a)-[r:T {…}]->(b)` (bound by the read part or by an earlier
+/// node pattern of the same clause), followed by nothing but `RETURN`.
+/// Each pattern becomes one `storage::create_nodes_bulk` /
+/// `create_edges_bulk` call over all rows. Anything else — `MERGE`, `SET`
+/// after the CREATE, a path through a new node, a path variable, an endpoint
+/// that is null in some row (OPTIONAL MATCH), a variable-length or untyped
+/// relationship — returns `false` before writing anything, and the per-row
+/// path runs as it always has.
+///
+/// Differences from the per-row path, all invisible to the result: ids of one
+/// type are allocated in row order as before, but two node patterns of the
+/// same type in one clause are allocated pattern by pattern rather than
+/// interleaved; and `RETURN` sees the nodes after every row was written, which
+/// is also what Neo4j does.
+fn bulk_create(
+    graph: &str,
+    gid: i32,
+    pats: &[Pattern],
+    envs: &mut [eval::Env],
+    params: &Value,
+    returns: bool,
+) -> bool {
+    enum Step<'a> {
+        Node(&'a NodePat),
+        Edge(&'a NodePat, &'a RelPat, &'a NodePat),
+    }
+    let bound_id = |env: &eval::Env, v: &Option<String>| -> bool {
+        v.as_ref()
+            .and_then(|v| env.get(v))
+            .and_then(|x| x.get("_id"))
+            .and_then(Value::as_i64)
+            .is_some()
+    };
+    let mut steps: Vec<Step> = Vec::new();
+    let mut created: Vec<&str> = Vec::new();
+    for p in pats {
+        if p.path_var.is_some() {
+            return false;
+        }
+        match p.elems.as_slice() {
+            [PatElem::Node(np)] => {
+                if np.labels.is_empty() {
+                    return false;
+                }
+                if let Some(v) = &np.var {
+                    if created.contains(&v.as_str()) || envs.iter().any(|e| e.contains_key(v)) {
+                        return false;
+                    }
+                    created.push(v);
+                }
+                steps.push(Step::Node(np));
+            }
+            [PatElem::Node(a), PatElem::Rel(r), PatElem::Node(b)] => {
+                if r.types.len() != 1 || r.range.is_some() {
+                    return false;
+                }
+                for end in [a, b] {
+                    let Some(v) = &end.var else { return false };
+                    let from_clause = created.contains(&v.as_str());
+                    if !from_clause && !envs.iter().all(|e| bound_id(e, &end.var)) {
+                        return false;
+                    }
+                }
+                if let Some(v) = &r.var {
+                    if created.contains(&v.as_str()) || envs.iter().any(|e| e.contains_key(v)) {
+                        return false;
+                    }
+                    created.push(v);
+                }
+                steps.push(Step::Edge(a, r, b));
+            }
+            _ => return false,
+        }
+    }
+
+    let id_of = |env: &eval::Env, v: &Option<String>| -> i64 {
+        v.as_ref()
+            .and_then(|v| env.get(v))
+            .and_then(|x| x.get("_id"))
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| error!("bulk CREATE: an endpoint lost its binding"))
+    };
+    for step in steps {
+        match step {
+            Step::Node(np) => {
+                let tid = crate::catalog::types::resolve_or_create_label_set(gid, graph, &np.labels, "entity");
+                let label = np.labels.last().map(String::as_str).unwrap_or("");
+                let payloads: Vec<Value> = envs.iter().map(|env| props_json(&np.props, env, params)).collect();
+                let ids = crate::storage::create_nodes_bulk(tid, label, payloads);
+                if let Some(v) = &np.var {
+                    bind_bulk(envs, v, &ids, returns, "og_node_json");
+                }
+            }
+            Step::Edge(a, r, b) => {
+                let mut src = Vec::with_capacity(envs.len());
+                let mut dst = Vec::with_capacity(envs.len());
+                for env in envs.iter() {
+                    let (x, y) = (id_of(env, &a.var), id_of(env, &b.var));
+                    let (s, d) = match r.dir {
+                        Dir::In => (y, x),
+                        _ => (x, y),
+                    };
+                    src.push(s);
+                    dst.push(d);
+                }
+                let tid = crate::catalog::types::resolve_or_create_label_set(gid, graph, &r.types[..1], "relation");
+                let payloads: Vec<Value> = envs.iter().map(|env| props_json(&r.props, env, params)).collect();
+                let ids = crate::storage::create_edges_bulk(tid, &r.types[0], src, dst, payloads);
+                if let Some(v) = &r.var {
+                    bind_bulk(envs, v, &ids, returns, "og_edge_json");
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Does `e` mention variable `var` anywhere? Conservative: any `Var(var)` in
+/// the expression's debug form counts.
+fn expr_mentions(e: &Expr, var: &str) -> bool {
+    format!("{e:?}").contains(&format!("Var({var:?})"))
+}
+
+/// Bind `var` to the created ids in every row: the full JSON (one query for
+/// all rows) when a `RETURN` will read it, otherwise only the id a later
+/// pattern needs.
+fn bind_bulk(envs: &mut [eval::Env], var: &str, ids: &[i64], full: bool, json_fn: &str) {
+    let values: Vec<Value> = if full {
+        Spi::connect(|client| {
+            client
+                .select(
+                    &format!("SELECT {json_fn}(u.id) FROM unnest($1::int8[]) WITH ORDINALITY AS u(id, o) ORDER BY u.o"),
+                    None,
+                    &[ids.to_vec().into()],
+                )
+                .unwrap_or_else(|e| error!("bulk CREATE: could not read back the created rows: {e}"))
+                .map(|r| r.get::<JsonB>(1).ok().flatten().map(|j| j.0).unwrap_or(Value::Null))
+                .collect()
+        })
+    } else {
+        ids.iter().map(|id| json!({ "_id": id })).collect()
+    };
+    for (env, (v, id)) in envs.iter_mut().zip(values.into_iter().zip(ids)) {
+        let v = if v.is_null() { json!({ "_id": id }) } else { v };
+        env.insert(var.to_string(), v);
     }
 }
 

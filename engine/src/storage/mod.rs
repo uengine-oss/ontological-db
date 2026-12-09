@@ -34,6 +34,24 @@ pub fn alloc_id(type_id: i32) -> i64 {
     id::make_id(0, type_id, local)
 }
 
+/// Allocate `n` consecutive local ids in one statement (a bulk write, D18).
+/// The same ids `n` calls of `alloc_id` would hand out, in the same order.
+pub fn alloc_ids(type_id: i32, n: usize) -> Vec<i64> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let n = n as i64;
+    let first = crate::spiu::one_mut::<i64>(
+        "INSERT INTO og_data.og_id_alloc (type_id, next_id) VALUES ($1, 1 + $2)
+         ON CONFLICT (type_id) DO UPDATE SET next_id = og_id_alloc.next_id + $2
+         RETURNING next_id - $2",
+        &[type_id.into(), n.into()],
+    )
+    .expect("id allocation failed")
+    .unwrap();
+    (0..n).map(|k| id::make_id(0, type_id, first + k)).collect()
+}
+
 struct PropPlan {
     columns: Vec<String>,
     exprs: Vec<String>,
@@ -348,13 +366,16 @@ fn reconcile_props(type_id: i32, payloads: &[&Value], existing: &[(String, Strin
         };
         match column {
             None => {
+                // A role that may not change the schema keeps the key in
+                // `__ext`, as ADR-025 says — whatever its values' types, as
+                // writing the rows one at a time would.
+                if !may_change() {
+                    continue;
+                }
                 if let Some((w, s)) = conflict {
                     refuse_mismatch(&graph, &type_name, key, want, w, s, " (an earlier value in this statement declared it)");
                 }
-                if may_change() {
-                    steps.push(SchemaStep::Add(key, want));
-                }
-                // Otherwise the key stays in `__ext`, as ADR-025 says.
+                steps.push(SchemaStep::Add(key, want));
             }
             Some(dt) => {
                 if let Some((w, s)) = conflict {
@@ -651,9 +672,8 @@ fn dependent_views(table: &str, col: &str) -> Vec<(String, String)> {
     })
 }
 
-fn plan_props(type_id: i32, props: &Value, param: &str) -> PropPlan {
-    crate::security::check_reserved_keys(props);
-    let rows: Vec<(String, String, String)> = Spi::connect(|client| {
+fn property_rows(type_id: i32) -> Vec<(String, String, String)> {
+    Spi::connect(|client| {
         client
             .select(
                 "SELECT name, column_name, data_type FROM og_catalog.property WHERE type_id = $1",
@@ -669,36 +689,31 @@ fn plan_props(type_id: i32, props: &Value, param: &str) -> PropPlan {
                 )
             })
             .collect()
-    });
+    })
+}
+
+fn plan_props(type_id: i32, props: &Value, param: &str) -> PropPlan {
+    plan_props_bulk(type_id, &[props], param)
+}
+
+/// `plan_props` over the payloads of a bulk write: one schema decision over
+/// the union of keys (D18), and one column list — a payload without a key
+/// writes NULL there, which is what leaving the column out writes too.
+fn plan_props_bulk(type_id: i32, payloads: &[&Value], param: &str) -> PropPlan {
+    for p in payloads {
+        crate::security::check_reserved_keys(p);
+    }
+    let rows = property_rows(type_id);
 
     // Promote anything new to a real column, and settle type disagreements,
     // before planning the write.
-    let rows = if reconcile_props(type_id, &[props], &rows) {
-        Spi::connect(|client| {
-            client
-                .select(
-                    "SELECT name, column_name, data_type FROM og_catalog.property WHERE type_id = $1",
-                    None,
-                    &[type_id.into()],
-                )
-                .expect("property lookup failed")
-                .map(|r| {
-                    (
-                        r.get::<String>(1).unwrap().unwrap(),
-                        r.get::<String>(2).unwrap().unwrap(),
-                        r.get::<String>(3).unwrap().unwrap(),
-                    )
-                })
-                .collect()
-        })
-    } else {
-        rows
-    };
+    let rows = if reconcile_props(type_id, payloads, &rows) { property_rows(type_id) } else { rows };
 
+    let present = |k: &str| payloads.iter().any(|p| p.get(k).is_some());
     let mut plan = PropPlan { columns: vec![], exprs: vec![], declared: vec![], ext_needed: false };
     for (name, col, dtype) in rows {
         plan.declared.push(name.clone());
-        if props.get(&name).is_none() {
+        if !present(&name) {
             continue;
         }
         let lit = quote_json_key(&name);
@@ -714,10 +729,9 @@ fn plan_props(type_id: i32, props: &Value, param: &str) -> PropPlan {
         plan.columns.push(col);
         plan.exprs.push(expr);
     }
-    plan.ext_needed = props
-        .as_object()
-        .map(|o| o.keys().any(|k| !plan.declared.contains(k)))
-        .unwrap_or(false);
+    plan.ext_needed = payloads.iter().any(|p| {
+        p.as_object().map(|o| o.keys().any(|k| !plan.declared.contains(k))).unwrap_or(false)
+    });
     plan
 }
 
@@ -805,6 +819,56 @@ pub fn create_node_inner(_gid: i32, tid: i32, type_name: &str, props: Value) -> 
     crate::stats::properties_set(&written);
 
     nid
+}
+
+/// `create_node_inner` for many nodes of one type at once (D18): one id range,
+/// one registry insert, one insert into the type table, one schema decision
+/// over the union of keys. Constraints (unique, required), RLS `WITH CHECK`,
+/// temporal capture and column privileges act on every row exactly as they do
+/// on single inserts; a failing row fails the statement, as before.
+pub fn create_nodes_bulk(tid: i32, type_name: &str, payloads: Vec<Value>) -> Vec<i64> {
+    if payloads.is_empty() {
+        return Vec::new();
+    }
+    if types::type_kind(tid) != 'e' {
+        error!("'{type_name}' is not an entity type");
+    }
+    let table = types::storage_table(tid)
+        .unwrap_or_else(|| error!("'{type_name}' is abstract and cannot be instantiated"));
+    refuse_virtual_write(tid);
+
+    let refs: Vec<&Value> = payloads.iter().collect();
+    let plan = plan_props_bulk(tid, &refs, "r.p");
+    let ext = ext_expr(&plan, "r.p");
+
+    let mut cols = vec!["id".to_string()];
+    let mut vals = vec!["($1::int8[])[r.i]".to_string()];
+    cols.extend(plan.columns.iter().cloned());
+    vals.extend(plan.exprs.iter().cloned());
+    if plan.ext_needed {
+        cols.push("__ext".into());
+        vals.push(ext);
+    }
+    crate::security::check_write(tid, &table, crate::security::WriteOp::Create, &cols);
+    let ids = alloc_ids(tid, payloads.len());
+
+    Spi::run_with_args(
+        "INSERT INTO og_data.og_node (id, type_id) SELECT unnest($1::int8[]), $2",
+        &[ids.clone().into(), tid.into()],
+    )
+    .expect("node registry insert failed");
+
+    let props_set: i64 = payloads.iter().map(|p| p.as_object().map_or(0, |o| o.len() as i64)).sum();
+    let sql = format!(
+        "INSERT INTO {table} ({}) SELECT {} FROM jsonb_array_elements($2) WITH ORDINALITY AS r(p, i)",
+        cols.join(", "),
+        vals.join(", ")
+    );
+    Spi::run_with_args(&sql, &[ids.clone().into(), JsonB(Value::Array(payloads)).into()])
+        .unwrap_or_else(|e| error!("node insert failed: {e}"));
+    crate::stats::nodes_created(ids.len() as i64);
+    crate::stats::bump_properties(props_set);
+    ids
 }
 
 #[pg_extern]
@@ -1064,6 +1128,80 @@ pub fn create_edge_inner(
     crate::stats::properties_set(&written);
 
     eid
+}
+
+/// `create_edge_inner` for many edges of one relation type at once (D18).
+///
+/// One id range, one registry insert, one insert into the type table, and the
+/// adjacency appended per `(node, direction)` group instead of per edge
+/// (`adjacency::append_bulk`). Role player types are checked once per distinct
+/// endpoint type. Everything else is what the single-edge path does.
+pub fn create_edges_bulk(tid: i32, rel_type: &str, src: Vec<i64>, dst: Vec<i64>, payloads: Vec<Value>) -> Vec<i64> {
+    if payloads.is_empty() {
+        return Vec::new();
+    }
+    if types::type_kind(tid) != 'r' {
+        error!("'{rel_type}' is not a relation type");
+    }
+    let table = types::storage_table(tid)
+        .unwrap_or_else(|| error!("'{rel_type}' is abstract and cannot be instantiated"));
+
+    // Role checks depend only on the endpoint types; check each pair once, in
+    // the order the rows would have met them.
+    let mut seen: Vec<(i32, i32)> = Vec::new();
+    for (s, d) in src.iter().zip(dst.iter()) {
+        let pair = (id::id_type(*s), id::id_type(*d));
+        if !seen.contains(&pair) {
+            seen.push(pair);
+            validate_roles(tid, rel_type, *s, *d);
+        }
+    }
+
+    let refs: Vec<&Value> = payloads.iter().collect();
+    let plan = plan_props_bulk(tid, &refs, "r.p");
+    let ext = ext_expr(&plan, "r.p");
+
+    let mut cols = vec!["id".to_string(), "src".into(), "dst".into()];
+    let mut vals = vec![
+        "($1::int8[])[r.i]".to_string(),
+        "($2::int8[])[r.i]".into(),
+        "($3::int8[])[r.i]".into(),
+    ];
+    cols.extend(plan.columns.iter().cloned());
+    vals.extend(plan.exprs.iter().cloned());
+    if plan.ext_needed {
+        cols.push("__ext".into());
+        vals.push(ext);
+    }
+    crate::security::check_write(tid, &table, crate::security::WriteOp::Create, &cols);
+    let ids = alloc_ids(tid, payloads.len());
+
+    Spi::run_with_args(
+        "INSERT INTO og_data.og_edge (id, type_id, src, dst)
+         SELECT e.id, $4, e.src, e.dst FROM unnest($1::int8[], $2::int8[], $3::int8[]) AS e(id, src, dst)",
+        &[ids.clone().into(), src.clone().into(), dst.clone().into(), tid.into()],
+    )
+    .expect("edge registry insert failed");
+
+    let props_set: i64 = payloads.iter().map(|p| p.as_object().map_or(0, |o| o.len() as i64)).sum();
+    let sql = format!(
+        "INSERT INTO {table} ({}) SELECT {} FROM jsonb_array_elements($4) WITH ORDINALITY AS r(p, i)",
+        cols.join(", "),
+        vals.join(", ")
+    );
+    Spi::run_with_args(
+        &sql,
+        &[ids.clone().into(), src.clone().into(), dst.clone().into(), JsonB(Value::Array(payloads)).into()],
+    )
+    .unwrap_or_else(|e| error!("edge insert failed: {e}"));
+
+    // Both adjacency directions, same transaction — spec 001 FR-012.
+    adjacency::append_bulk(tid, 'o', &src, &dst, &ids);
+    adjacency::append_bulk(tid, 'i', &dst, &src, &ids);
+
+    crate::stats::relationships_created(ids.len() as i64);
+    crate::stats::bump_properties(props_set);
+    ids
 }
 
 /// Enforce role player types declared on the relation — spec 002 FR-017.
