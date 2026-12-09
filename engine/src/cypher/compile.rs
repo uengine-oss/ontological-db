@@ -152,6 +152,12 @@ pub struct Compiler {
     unlabelled: std::cell::RefCell<HashMap<String, UnlabelledNeeds>>,
     /// This graph's stored node types, looked up once per compile.
     unlabelled_types: Option<Vec<StoredNodeType>>,
+    /// Variables the current MATCH's `WHERE` pins to explicit ids
+    /// (`id(n) = …`) — see [`Compiler::unlabelled_is_lookup`].
+    pinned_vars: Vec<String>,
+    /// Set by `compile_pattern` for the node it is binding: read it per id
+    /// (`og_node` + `og_node_json`), not through the union.
+    unlabelled_lookup: bool,
 }
 
 /// What a query reads of one unlabelled node binding.
@@ -221,6 +227,8 @@ impl Compiler {
             have_rls_walkers: None,
             unlabelled: std::cell::RefCell::new(HashMap::new()),
             unlabelled_types: None,
+            pinned_vars: Vec::new(),
+            unlabelled_lookup: false,
         }
     }
 
@@ -323,6 +331,61 @@ impl Compiler {
             })
             .collect();
         Some(format!("(CASE {type_expr} {} ELSE true END)", arms.join(" ")))
+    }
+
+    /// Should the unlabelled node at `idx` of pattern `p` be read per id
+    /// (`og_node` + `og_node_json`, the path before the union) rather than
+    /// through the union of the graph's type tables?
+    ///
+    /// The union pays off when the node is *scanned*. When the node is
+    /// reached from something else, or named by id, the result is usually a
+    /// handful of rows and the union only costs: planning a branch per type,
+    /// and — the planner prices each branch's json as nearly free — a hash
+    /// join that builds every node's json to keep a few. Measured on graphs
+    /// of 200 nodes per type, 5 rows reached by one hop from `(a:A {key:1})`
+    /// (base engine → union, ms): 20 types 1.3 → 12.0, 50 types 1.2 → 28.6,
+    /// 100 types 1.3 → 54.9, 300 types 1.3 → 172; on the 20,000-node
+    /// one-type graph 2.0 → 2.6. `id(n) = X`: 20 types 0.8 → 1.8, 300 types
+    /// 0.5 → 17.9. There is no type count at which the union wins for a
+    /// small anchored result, so there is no threshold: these always take
+    /// the per-id path, which is the base engine's plan (3,000 rows reached
+    /// by one hop: about 290 ms either way).
+    ///
+    /// Per id when:
+    /// - the node is pinned by id — `id(n) = …`, `elementId(n) = …`,
+    ///   `id(n) IN […]` in this clause's WHERE, or `{_id: …}` inline;
+    /// - another node of the same pattern anchors it: labelled, carrying
+    ///   inline properties, bound before this pattern, or pinned by id — so the node is
+    ///   reached by a hop (fixed or variable length) from a narrower start.
+    ///
+    /// A node alone in its pattern, or in a pattern of only bare unlabelled
+    /// nodes (`(n)-[:K]->(m)`), is a scan and reads the union.
+    fn unlabelled_is_lookup(
+        &self,
+        p: &Pattern,
+        idx: usize,
+        np: &NodePat,
+        pre_bound: &[String],
+    ) -> bool {
+        if !np.labels.is_empty() {
+            return false;
+        }
+        let pinned = |n: &NodePat| {
+            n.props.iter().any(|(k, _)| k == "_id")
+                || n.var.as_ref().is_some_and(|v| self.pinned_vars.contains(v))
+        };
+        if pinned(np) {
+            return true;
+        }
+        p.elems.iter().enumerate().any(|(j, e)| match e {
+            PatElem::Node(o) if j != idx => {
+                !o.labels.is_empty()
+                    || !o.props.is_empty()
+                    || pinned(o)
+                    || o.var.as_ref().is_some_and(|v| pre_bound.contains(v))
+            }
+            _ => false,
+        })
     }
 
     fn is_unlabelled(&self, alias: &str) -> bool {
@@ -513,10 +576,12 @@ impl Compiler {
         if optional {
             self.optional = Some(OptionalScope::default());
         }
+        self.pinned_vars = where_.map(id_pinned_vars).unwrap_or_default();
         let result = (|slf: &mut Self| -> CResult<()> {
             for p in patterns {
                 slf.compile_pattern(p, optional)?;
             }
+            slf.pinned_vars.clear();
             if let Some(w) = where_ {
                 let sql = slf.expr(w, Some("bool"))?;
                 slf.constrain(sql);
@@ -1359,13 +1424,19 @@ impl Compiler {
             self.reachability_only = false;
         }
 
+        // Variables bound before this pattern: an anchor, as opposed to a node
+        // this same pattern binds on its way.
+        let pre_bound: Vec<String> = self.binds.keys().cloned().collect();
         for (idx, elem) in p.elems.iter().enumerate() {
             match elem {
                 PatElem::Node(np) => {
                     let mark = self.from.len();
                     let inferred = self.infer_virtual_label(p, idx, np);
                     let np = inferred.as_ref().unwrap_or(np);
-                    let alias = self.bind_node(np, optional)?;
+                    self.unlabelled_lookup = self.unlabelled_is_lookup(p, idx, np, &pre_bound);
+                    let bound = self.bind_node(np, optional);
+                    self.unlabelled_lookup = false;
+                    let alias = bound?;
                     let node_join_added = self.from.len() > mark;
                     if let (Some(prev), Some(rel)) = (prev_node.clone(), pending_rel.take()) {
                         let hop = self.join_rel(&prev, rel, &alias, optional)?;
@@ -1474,6 +1545,26 @@ impl Compiler {
         let alias = self.fresh("n");
         let rel = match tid {
             Some(t) => views::ensure_view(t, false),
+            None if self.unlabelled_lookup => {
+                // 상류가 더한 가드 — 미라벨 패턴에도 시간 제약을 건다(spec 013).
+                self.guard_untyped_nodes();
+                // Read per id: the shared `og_node`, properties through
+                // `og_node_json`. An unlabelled scan still belongs to one
+                // graph. `og_node` is shared across graphs — the graph lives
+                // in `type_id` — so without the graph filter the pattern reads
+                // every graph's nodes, and `session(database=…)` stops
+                // isolating anything.
+                let vis = self
+                    .visible("_n.id", "_n.type_id")
+                    .map(|p| format!(" AND {p}"))
+                    .unwrap_or_default();
+                format!(
+                    "(SELECT _n.* FROM og_data.og_node _n \
+                      JOIN og_catalog.type _t ON _t.type_id = _n.type_id \
+                      WHERE _t.graph_id = {}{vis})",
+                    self.gid
+                )
+            }
             None => {
                 // 상류가 더한 가드 — 미라벨 패턴에도 시간 제약을 건다(spec 013).
                 self.guard_untyped_nodes();
@@ -2972,6 +3063,42 @@ fn schema_changed_in_this_transaction(gid: i32) -> bool {
 /// inspects FROM entries for alias references mistakes it for one.
 fn unlabelled_token(alias: &str) -> String {
     format!("/*og_unlabelled {alias}*/")
+}
+
+/// Variables a WHERE pins to explicit ids: `id(v) = e`, `e = id(v)`, the same
+/// with `elementId`, and `id(v) IN <list or parameter>`, in any conjunct.
+fn id_pinned_vars(e: &Expr) -> Vec<String> {
+    fn id_var(e: &Expr) -> Option<&String> {
+        match e {
+            Expr::Func { name, args, .. }
+                if matches!(name.to_ascii_lowercase().as_str(), "id" | "elementid") =>
+            {
+                match args.as_slice() {
+                    [Expr::Var(v)] => Some(v),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![e];
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::Binary(BinOp::And, a, b) => {
+                stack.push(a);
+                stack.push(b);
+            }
+            Expr::Binary(BinOp::Eq, a, b) => {
+                out.extend(id_var(a).or(id_var(b)).cloned());
+            }
+            Expr::Binary(BinOp::In, a, b) if matches!(**b, Expr::List(_) | Expr::Param(_)) => {
+                out.extend(id_var(a).cloned());
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// `labels(n)` for a node of type `tid`, as the per-row expression computes

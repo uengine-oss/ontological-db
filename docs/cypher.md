@@ -63,6 +63,15 @@ properties, then the `__ext` object on top. (Before 2026-12-09 it scanned
 about 0.2 s for `RETURN n` and 2 ms for `RETURN count(n)`;
 400,000 nodes over 20 types: 53 s → 6.6 s and 45 s → 28 ms.)
 
+That union is for a node that is *scanned*. An unlabelled node named by id
+(`id(n) = …`, `elementId(n) = …`, `id(n) IN […]` in the same `MATCH`'s
+`WHERE`, or `{_id: …}`), or reached from another node of its pattern that is
+labelled, filtered, bound earlier or named by id (`(a:P {k: 1})-[:K]->(m)`,
+also over `*1..n`), is read per id as before: `og_node`, then `og_node_json`
+for the properties. For a few rows the union only costs planning a branch per
+type; measured on 20–300 types it made a 5-row hop 10–130× slower, so these
+shapes keep the old plan at every type count.
+
 Variable-length paths never repeat a relationship within one path, which is what
 keeps a cycle from expanding forever. A bound left out follows Cypher: a missing
 lower bound is 1, a missing upper bound is unbounded — capped here at the

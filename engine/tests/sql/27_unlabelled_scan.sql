@@ -163,6 +163,114 @@ SELECT pg_temp.same('after rollback', pg_temp.rows('MATCH (n) RETURN count(n) AS
 SELECT og_drop_type('u', 'Late', cascade => true);
 SELECT pg_temp.same('dropped type', pg_temp.rows('MATCH (n) RETURN count(n) AS c'), ARRAY['{"c": 9}']);
 
+\echo '=== two paths: per id when pinned or anchored, the union when scanned ==='
+-- An unlabelled node named by id, or reached from a labelled / bound / filtered
+-- node, is read per id (og_node + og_node_json, the plan before the union):
+-- for a few rows the union only costs planning and a hash join that builds
+-- every node's json. A bare scan reads the union. Each pair below asks the
+-- same question both ways — `id(n) + 0 = X` and an unlabelled start are not
+-- recognised as anchors — on a graph of 6 types and one of 41.
+CREATE FUNCTION pg_temp.rowsg(g text, q text) RETURNS text[] LANGUAGE sql AS $$
+    SELECT COALESCE(array_agg(r::text ORDER BY r::text), '{}') FROM og_cypher(g, q) r
+$$;
+CREATE FUNCTION pg_temp.path(g text, q text, want text) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE sql text := og_cypher_sql(g, q); got text;
+BEGIN
+    got := CASE WHEN sql LIKE '%FROM og_data.og_node \_n %' THEN 'per-id' ELSE 'union' END;
+    IF got <> want THEN RAISE EXCEPTION 'path of [%]: got %, want %', q, got, want; END IF;
+END $$;
+-- Both ways, same answer; and each way took the path it should.
+CREATE FUNCTION pg_temp.both(g text, label text, per_id text, via_union text) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pg_temp.path(g, per_id, 'per-id');
+    PERFORM pg_temp.path(g, via_union, 'union');
+    PERFORM pg_temp.same(g || ': ' || label, pg_temp.rowsg(g, per_id), pg_temp.rowsg(g, via_union));
+END $$;
+
+SELECT og_create_graph('u41');
+DO $$
+DECLARE hub int8; ids int8[] := '{}';
+BEGIN
+  FOR t IN 1..40 LOOP
+    PERFORM og_create_type('u41', 'W' || t, 'entity');
+    PERFORM og_add_property('u41', 'W' || t, 'name', 'string');
+    ids := ids || og_create_node('u41', 'W' || t, jsonb_build_object('name', 'w' || t, 'x' || t, t));
+  END LOOP;
+  PERFORM og_create_type('u41', 'Secret', 'entity');
+  PERFORM og_add_property('u41', 'Secret', 'lvl', 'int');
+  ids := ids || og_create_node('u41', 'Secret', '{"lvl": 2}') || og_create_node('u41', 'Secret', '{"lvl": 1}');
+  PERFORM og_create_type('u41', 'K', 'relation');
+  hub := ids[1];
+  -- the hub reaches 6 nodes, both Secrets among them; w3 reaches on to w4
+  FOR i IN 2..5 LOOP PERFORM og_create_edge('u41', 'K', hub, ids[i]); END LOOP;
+  PERFORM og_create_edge('u41', 'K', hub, ids[41]);
+  PERFORM og_create_edge('u41', 'K', hub, ids[42]);
+  PERFORM og_create_edge('u41', 'K', ids[3], ids[30]);
+END $$;
+
+CREATE FUNCTION pg_temp.battery(g text, hub text, some_id int8) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pg_temp.both(g, 'id(n) =',
+        format('MATCH (n) WHERE id(n) = %s RETURN n, labels(n) AS l', some_id),
+        format('MATCH (n) WHERE id(n) + 0 = %s RETURN n, labels(n) AS l', some_id));
+    PERFORM pg_temp.both(g, 'elementId(n) =',
+        format($q$MATCH (n) WHERE elementId(n) = '%s' RETURN n.name AS x$q$, some_id),
+        format($q$MATCH (n) WHERE (elementId(n) = '%s') = true RETURN n.name AS x$q$, some_id));
+    PERFORM pg_temp.both(g, 'id(n) IN',
+        format('MATCH (n) WHERE id(n) IN [%s, 1] RETURN n', some_id),
+        format('MATCH (n) WHERE id(n) + 0 IN [%s, 1] RETURN n', some_id));
+    PERFORM pg_temp.both(g, 'one hop',
+        format('MATCH (a %s)-[:K]->(m) RETURN m, m.name AS x, id(m) AS i', hub),
+        format('MATCH (a)-[:K]->(m) WHERE a.name = %s RETURN m, m.name AS x, id(m) AS i', split_part(split_part(hub, ': ', 2), '}', 1)));
+    PERFORM pg_temp.both(g, 'count over one hop',
+        format('MATCH (a %s)-[:K]->(m) RETURN count(m) AS c', hub),
+        format('MATCH (a)-[:K]->(m) WHERE a.name = %s RETURN count(m) AS c', split_part(split_part(hub, ': ', 2), '}', 1)));
+    PERFORM pg_temp.both(g, 'variable length',
+        format('MATCH (a %s)-[:K*1..2]->(m) RETURN m.name AS x', hub),
+        format('MATCH (a)-[:K*1..2]->(m) WHERE a.name = %s RETURN m.name AS x', split_part(split_part(hub, ': ', 2), '}', 1)));
+END $$;
+SELECT pg_temp.battery('u', $${name: 'ann-ext'}$$, (SELECT id FROM og_data.n_3 WHERE p_name = 'bob'));
+SELECT pg_temp.battery('u41', $${name: 'w1'}$$, (SELECT (r->>'i')::int8 FROM og_cypher('u41', $q$MATCH (n:W3) RETURN id(n) AS i$q$) r));
+SELECT pg_temp.path('u41', 'MATCH (n) RETURN n', 'union');
+SELECT pg_temp.path('u41', 'MATCH (n)-[:K]->(m) RETURN n, m', 'union');
+SELECT pg_temp.path('u41', 'MATCH (p:W1) OPTIONAL MATCH (p)-[:K]->(m) RETURN m', 'per-id');
+SELECT pg_temp.path('u41', 'MATCH (p:W1) WHERE (p)-[:K]->({name: "w3"}) RETURN p', 'per-id');
+SELECT pg_temp.path('u41', $q$MATCH (n {name: 'w1'}) RETURN n$q$, 'union');
+SELECT pg_temp.same('u41 hop', pg_temp.rowsg('u41', $q$MATCH (a {name: 'w1'})-[:K]->(m) RETURN m.name AS x, m.lvl AS l$q$),
+       ARRAY['{"l": 1, "x": null}', '{"l": 2, "x": null}', '{"l": null, "x": "w2"}', '{"l": null, "x": "w3"}',
+             '{"l": null, "x": "w4"}', '{"l": null, "x": "w5"}']);
+
+\echo '=== RLS on the per-id path: a hidden node is no row, not a null row ==='
+DROP ROLE IF EXISTS og_t27_r2;
+CREATE ROLE og_t27_r2;
+SELECT og_grant('og_t27_r2', 'read', 'u41');
+SELECT og_enable_rls('u41', 'Secret', $$p_lvl <> 2$$);
+SELECT (r->>'i')::int8 AS hidden FROM og_cypher('u41', 'MATCH (s:Secret {lvl: 2}) RETURN id(s) AS i') r \gset
+SET ROLE og_t27_r2;
+SELECT pg_temp.path('u41', format('MATCH (n) WHERE id(n) = %s RETURN n', :hidden), 'per-id');
+SELECT pg_temp.same('hidden by id', pg_temp.rowsg('u41', format('MATCH (n) WHERE id(n) = %s RETURN n', :hidden)), '{}');
+SELECT pg_temp.same('hidden by id, union', pg_temp.rowsg('u41', format('MATCH (n) WHERE id(n) + 0 = %s RETURN n', :hidden)), '{}');
+SELECT pg_temp.same('hidden by id IN', pg_temp.rowsg('u41', format('MATCH (n) WHERE id(n) IN [%s] RETURN count(n) AS c', :hidden)), ARRAY['{"c": 0}']);
+SELECT pg_temp.same('hop skips hidden', pg_temp.rowsg('u41', $q$MATCH (a {name: 'w1'})-[:K]->(m) RETURN m.name AS x, m.lvl AS l$q$),
+       ARRAY['{"l": 1, "x": null}', '{"l": null, "x": "w2"}', '{"l": null, "x": "w3"}', '{"l": null, "x": "w4"}', '{"l": null, "x": "w5"}']);
+SELECT pg_temp.battery('u41', $${name: 'w1'}$$, :hidden);
+SELECT pg_temp.path('u41', 'MATCH (p:W1) OPTIONAL MATCH (p)-[:K]->(m) RETURN m.lvl AS l', 'per-id');
+-- The hidden neighbour is never bound and never counted (count(m) = 5). Its
+-- adjacency entry still yields a row with m null under OPTIONAL MATCH
+-- (count(*) = 6) — the base engine answers the same; pinned, not endorsed.
+SELECT pg_temp.same('optional: the hidden neighbour is not bound or counted',
+       pg_temp.rowsg('u41', 'MATCH (p:W1) OPTIONAL MATCH (p)-[:K]->(m) RETURN count(m) AS c, count(*) AS s'),
+       ARRAY['{"c": 5, "s": 6}']);
+SELECT pg_temp.same('optional: no hidden properties',
+       pg_temp.rowsg('u41', 'MATCH (p:W1) OPTIONAL MATCH (p)-[:K]->(m) RETURN m.lvl AS l'),
+       ARRAY['{"l": 1}', '{"l": null}', '{"l": null}', '{"l": null}', '{"l": null}', '{"l": null}']);
+SELECT pg_temp.same('optional with nothing visible keeps one null row',
+       pg_temp.rowsg('u41', 'MATCH (p:W2) OPTIONAL MATCH (p)-[:K]->(m) RETURN p.name AS p, m AS m'),
+       ARRAY['{"m": null, "p": "w2"}']);
+RESET ROLE;
+DROP OWNED BY og_t27_r2;
+DROP ROLE og_t27_r2;
+
 \echo '=== a graph with no types ==='
 SELECT og_create_graph('u0');
 SELECT pg_temp.same('empty graph', ARRAY[(SELECT count(*) FROM og_cypher('u0', 'MATCH (n) RETURN n'))::text], ARRAY['0']);
