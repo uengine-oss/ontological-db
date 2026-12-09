@@ -82,8 +82,12 @@ SELECT og_create_edge('keep', 'LINK', :hub, :spoke) \g /dev/null
 SELECT og_create_edge('keep', 'LINK', :hub, :hub2) AS link_hubs \gset
 SELECT og_create_edge('keep', 'LINK', :spoke, :hub) \g /dev/null
 SELECT og_create_node('keep', 'Blob', '{"meta": {"a": 1}}') \g /dev/null
+-- Widening is no longer the default (D12: a mismatch is refused); the
+-- transitional setting keeps it reachable, and this shape must stay clean.
+SET og.type_mismatch = 'text';
 SELECT og_cypher('keep', 'CREATE (:Gauge {v: 1})') \g /dev/null
 SELECT og_cypher('keep', 'CREATE (:Gauge {v: "high"})') \g /dev/null
+RESET og.type_mismatch;
 
 -- ---------------------------------------------------------------------------
 -- 'tq' — TypeQL: attribute tables (a_<tid>, column `val`), the internal $has

@@ -17,6 +17,7 @@ use crate::catalog::{labeling, types};
 use crate::id;
 use pgrx::prelude::*;
 use pgrx::JsonB;
+use pgrx::PgSqlErrorCode;
 use serde_json::Value;
 
 /// Allocate the next local id inside a type's 36-bit space and compose the
@@ -64,45 +65,255 @@ fn infer_column_type(v: &Value) -> Option<&'static str> {
     }
 }
 
-/// Column types this module is allowed to widen. Exactly the ones it can
-/// create by inference — anything else was declared deliberately.
+/// Column types this module is allowed to widen under `og.type_mismatch =
+/// 'text'`. Exactly the ones it can create by inference — anything else was
+/// declared deliberately.
 const WIDENABLE: &[&str] = &["bool", "int8", "float8"];
+
+/// Column types whose values have a JSON kind of their own. A value of another
+/// kind is a type mismatch (D12). Every other column type — `timestamptz`,
+/// `date`, `uuid`, `vector(N)`, `text[]`, `jsonb` … — is written from whatever
+/// the payload holds and cast by PostgreSQL, as before: a date arrives as a
+/// string, and that is not a disagreement.
+const KIND_TYPED: &[&str] = &["bool", "int2", "int4", "int8", "float4", "float8", "numeric", "text"];
 
 /// Can a column of `declared` hold a value that wants `wanted`?
 fn type_accepts(declared: &str, wanted: &str) -> bool {
-    if declared == wanted {
+    if declared == wanted || !KIND_TYPED.contains(&declared) {
         return true;
     }
-    // Widening within numbers is fine; everything else is not.
-    matches!((declared, wanted), ("float8", "int8") | ("numeric", "int8") | ("numeric", "float8"))
+    match wanted {
+        // An integer fits every number column (PostgreSQL still range-checks
+        // `int2`/`int4`); a float fits the columns that keep fractions.
+        "int8" => matches!(declared, "int2" | "int4" | "float4" | "float8" | "numeric"),
+        "float8" => matches!(declared, "float4" | "numeric"),
+        _ => false,
+    }
 }
 
-/// Declare properties this type has not seen before, so they become real
-/// columns instead of living in `__ext`.
+/// What a type disagreement does: `og.type_mismatch`.
 ///
-/// Why this is worth doing at write time: a Cypher application never declares
-/// anything — Neo4j has no schema to declare against. Without this every
-/// property a Cypher app writes lands in the jsonb payload, where it cannot be
-/// indexed, has no statistics, and (before this) lost its type on the way out.
+/// `error` (the default) refuses the write. `text` is the behaviour before D12
+/// — a column created by inference is widened to `text` for good — kept only
+/// while ingestion code that relied on it is audited. It is transitional.
+#[derive(Clone, Copy, PartialEq)]
+enum MismatchMode {
+    Error,
+    Text,
+}
+
+fn mismatch_mode() -> MismatchMode {
+    let v = crate::spiu::one::<String>("SELECT current_setting('og.type_mismatch', true)", &[])
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    match v.trim().to_ascii_lowercase().as_str() {
+        "" | "error" => MismatchMode::Error,
+        "text" => MismatchMode::Text,
+        other => error!("og.type_mismatch must be 'error' or 'text', got '{other}'"),
+    }
+}
+
+/// Is `og_catalog.property.inferred` present? A database whose `.so` is newer
+/// than its catalog has no such column until it is migrated.
+pub fn has_inferred_flag() -> bool {
+    crate::spiu::one::<bool>(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute
+                         WHERE attrelid = 'og_catalog.property'::regclass
+                           AND attname = 'inferred' AND NOT attisdropped)",
+        &[],
+    )
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+}
+
+/// Record that `key` on `type_id` and its subtypes was declared by inference.
+pub fn mark_inferred(type_id: i32, key: &str) {
+    if !has_inferred_flag() {
+        return;
+    }
+    Spi::run_with_args(
+        "UPDATE og_catalog.property SET inferred = true WHERE type_id = ANY($1) AND name = $2",
+        &[labeling::og_subtypes(type_id).into(), key.into()],
+    )
+    .unwrap_or_else(|e| error!("could not mark '{key}' as inferred: {e}"));
+}
+
+/// `true`: the column was created by inference (first write, or a Neo4j
+/// `CREATE INDEX`/`CONSTRAINT` on a property never written). `false`: declared
+/// on purpose. `None`: not known — a property recorded before the flag existed,
+/// or a catalog without the column. Read through `to_jsonb` so that a missing
+/// column reads as `None` instead of failing.
+fn inferred_flag(type_id: i32, key: &str) -> Option<bool> {
+    crate::spiu::one::<bool>(
+        "SELECT (to_jsonb(p) ->> 'inferred')::bool FROM og_catalog.property p
+          WHERE p.type_id = $1 AND p.name = $2",
+        &[type_id.into(), key.into()],
+    )
+    .ok()
+    .flatten()
+}
+
+/// What one statement wants to write into one property: the column type its
+/// values agree on, and the first value that disagrees with the others.
+struct KeyWant {
+    want: &'static str,
+    /// (type wanted, sample) of the first value that cannot share a column
+    /// with the ones before it.
+    conflict: Option<(&'static str, String)>,
+    sample: String,
+}
+
+fn sample_of(v: &Value) -> String {
+    let s = v.to_string();
+    if s.chars().count() > 40 {
+        format!("{}…", s.chars().take(40).collect::<String>())
+    } else {
+        s
+    }
+}
+
+/// The column types a batch of payloads wants, per key, in first-seen order.
+/// Integers and floats share a column (`float8`); any other mix is a conflict,
+/// exactly as writing the same rows one at a time would find it.
+fn wanted_types(payloads: &[&Value]) -> Vec<(String, KeyWant)> {
+    let mut out: Vec<(String, KeyWant)> = Vec::new();
+    for p in payloads {
+        let Some(obj) = p.as_object() else { continue };
+        for (key, value) in obj {
+            let Some(w) = infer_column_type(value) else { continue };
+            match out.iter_mut().find(|(k, _)| k == key) {
+                None => out.push((
+                    key.clone(),
+                    KeyWant { want: w, conflict: None, sample: sample_of(value) },
+                )),
+                Some((_, kw)) => {
+                    if kw.want == w || kw.conflict.is_some() {
+                        continue;
+                    }
+                    match (kw.want, w) {
+                        ("int8", "float8") => {
+                            kw.want = "float8";
+                            kw.sample = sample_of(value);
+                        }
+                        ("float8", "int8") => {}
+                        _ => kw.conflict = Some((w, sample_of(value))),
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A Cypher-facing name for a column or value type.
+fn kind_name(t: &str) -> &str {
+    match t {
+        "int2" | "int4" | "int8" => "integer",
+        "float4" | "float8" | "numeric" => "float",
+        "text" => "string",
+        "bool" => "boolean",
+        other => other,
+    }
+}
+
+/// The `og_schema_apply` spelling of a column type.
+fn decl_name(t: &str) -> &str {
+    match t {
+        "int8" => "long",
+        "float8" => "float",
+        "text" => "string",
+        "bool" => "bool",
+        other => other,
+    }
+}
+
+/// Refuse a value whose type the column cannot hold (D12, defect E6).
+#[allow(clippy::too_many_arguments)]
+fn refuse_mismatch(
+    graph: &str,
+    type_name: &str,
+    key: &str,
+    column_type: &str,
+    wanted: &str,
+    sample: &str,
+    why: &str,
+) -> ! {
+    let fix = match column_type {
+        "int2" | "int4" | "int8" => "convert the value with toInteger()",
+        "float4" | "float8" | "numeric" => "convert the value with toFloat()",
+        "text" => "convert the value with toString()",
+        "bool" => "convert the value with toBoolean()",
+        _ => "write a value of the column's type",
+    };
+    let alter = format!(
+        "SELECT og_schema_apply('{}', '{{\"kind\":\"alter_property_type\",\"type\":\"{}\",\"property\":\"{}\",\"to\":\"{}\"}}')",
+        graph.replace('\'', "''"),
+        type_name.replace('\'', "''").replace('"', "\\\""),
+        key.replace('\'', "''").replace('"', "\\\""),
+        decl_name(wanted)
+    );
+    ereport!(
+        ERROR,
+        PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
+        format!(
+            "OG_TYPE_MISMATCH: cannot store a {} value ({sample}) in property '{key}' of '{type_name}': \
+             the column is {column_type} ({}){why}. {fix}, or change the property's type: {alter}",
+            kind_name(wanted),
+            kind_name(column_type),
+        ),
+        "SET og.type_mismatch = 'text' restores the widening to text used before; it is transitional"
+    );
+    // `ereport!(ERROR, …)` does not return; the type system cannot see that.
+    #[allow(unreachable_code)]
+    loop {}
+}
+
+/// One decided change to the schema, made only after every key was checked.
+enum SchemaStep<'a> {
+    Add(&'a str, &'static str),
+    /// Retype the family's `from` columns to `to` (promotion, an empty
+    /// inferred placeholder taking its first value's type, or text widening).
+    Retype { key: &'a str, from: Vec<&'static str>, to: &'static str, what: &'static str },
+}
+
+/// Bring the schema in line with what a write is about to store, or refuse it.
 ///
-/// A property whose value later disagrees with its column is **widened to
-/// text** rather than refused. Neo4j allows a property to hold different types
-/// on different nodes; text is the one column type that can represent all of
-/// them, and widening is one-way so it cannot oscillate.
-fn declare_new_props(type_id: i32, props: &Value, existing: &[(String, String, String)]) -> bool {
-    let Some(obj) = props.as_object() else { return false };
-    // Only a key that is new, or whose column must widen, needs anything done —
-    // and only then is it worth asking whether this role may do it.
-    let needs_work = obj.iter().any(|(key, value)| match infer_column_type(value) {
-        None => false,
-        Some(want) => match existing.iter().find(|(n, _, _)| n == key) {
-            None => true,
-            Some((_, _, dtype)) => WIDENABLE.contains(&dtype.as_str()) && !type_accepts(dtype, want),
-        },
+/// * A key the type has never seen becomes a typed column, as before — so a
+///   Cypher application, which never declares anything, still gets columns
+///   it can index and that keep their type.
+/// * A value the column holds as it is (an integer in a `float8` column, a
+///   string in a `timestamptz` one) needs nothing.
+/// * A float written to an `int8` column created by inference promotes the
+///   column to `float8`; numbers stay numbers and `m.v + 1` stays arithmetic.
+/// * An inferred column that holds no value yet — the placeholder a Neo4j
+///   `CREATE CONSTRAINT … IS UNIQUE` declares before the first write — takes
+///   the type of its first value.
+/// * Every other disagreement is refused (`og.type_mismatch = 'error'`, the
+///   default) or, under `'text'`, widened to text as before D12.
+///
+/// All keys are decided before anything changes. A role that may not change
+/// the schema keeps writing new keys into `__ext` (ADR-025); a mismatch that
+/// would need a schema change is refused for it, in both modes, unless `text`
+/// mode left the old behaviour (a cast) in place.
+///
+/// `payloads` is one write's properties, or every row of a bulk write: the
+/// decision is made once over the union of keys, with the same errors.
+fn reconcile_props(type_id: i32, payloads: &[&Value], existing: &[(String, String, String)]) -> bool {
+    let wants = wanted_types(payloads);
+    if wants.is_empty() {
+        return false;
+    }
+    // Fast path: nothing new and nothing that disagrees.
+    let clean = wants.iter().all(|(key, kw)| {
+        kw.conflict.is_none()
+            && match existing.iter().find(|(n, _, _)| n == key) {
+                None => false,
+                Some((_, _, dt)) => type_accepts(dt, kw.want),
+            }
     });
-    if !needs_work || !crate::security::can_change_schema() {
-        // A writer may not change the schema. Undeclared values stay in
-        // `__ext`, which is what ADR-025 always said happened here.
+    if clean {
         return false;
     }
 
@@ -121,74 +332,134 @@ fn declare_new_props(type_id: i32, props: &Value, existing: &[(String, String, S
         return false;
     };
 
-    let mut changed = false;
-    let mut widened: Vec<&str> = Vec::new();
-    for (key, value) in obj {
-        let Some(want) = infer_column_type(value) else { continue };
-        match existing.iter().find(|(n, _, _)| n == key) {
+    let mut mode_cache: Option<MismatchMode> = None;
+    let mut mode = move || *mode_cache.get_or_insert_with(mismatch_mode);
+    let mut schema_cache: Option<bool> = None;
+    let mut may_change = move || *schema_cache.get_or_insert_with(crate::security::can_change_schema);
+
+    let mut steps: Vec<SchemaStep> = Vec::new();
+    for (key, kw) in &wants {
+        let column = existing.iter().find(|(n, _, _)| n == key).map(|(_, _, dt)| dt.as_str());
+        // A conflict inside the statement itself: the column the first values
+        // ask for cannot hold a later one.
+        let (want, conflict) = match (&kw.conflict, mode()) {
+            (Some(_), MismatchMode::Text) => ("text", None),
+            (c, _) => (kw.want, c.as_ref()),
+        };
+        match column {
             None => {
+                if let Some((w, s)) = conflict {
+                    refuse_mismatch(&graph, &type_name, key, want, w, s, " (an earlier value in this statement declared it)");
+                }
+                if may_change() {
+                    steps.push(SchemaStep::Add(key, want));
+                }
+                // Otherwise the key stays in `__ext`, as ADR-025 says.
+            }
+            Some(dt) => {
+                if let Some((w, s)) = conflict {
+                    if !type_accepts(dt, w) {
+                        refuse_mismatch(&graph, &type_name, key, dt, w, s, "");
+                    }
+                }
+                if type_accepts(dt, want) {
+                    continue;
+                }
+                let flag = inferred_flag(type_id, key);
+                let step = if dt == "int8" && want == "float8" && flag != Some(false) {
+                    Some(SchemaStep::Retype { key, from: vec!["int8"], to: "float8", what: "promote" })
+                } else if flag == Some(true)
+                    && WIDENABLE.iter().chain(["text"].iter()).any(|t| *t == dt)
+                    && !family_has_values(type_id, key)
+                {
+                    let from: &'static str = match dt {
+                        "bool" => "bool",
+                        "int8" => "int8",
+                        "float8" => "float8",
+                        _ => "text",
+                    };
+                    Some(SchemaStep::Retype { key, from: vec![from], to: want, what: "retype empty" })
+                } else if mode() == MismatchMode::Text {
+                    // The behaviour before D12, exactly: inferable columns
+                    // widen to text, deliberate ones are left to the cast.
+                    if WIDENABLE.contains(&dt) {
+                        Some(SchemaStep::Retype {
+                            key,
+                            from: WIDENABLE.to_vec(),
+                            to: "text",
+                            what: "widen",
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    refuse_mismatch(&graph, &type_name, key, dt, want, &kw.sample, "");
+                };
+                match step {
+                    Some(s) if may_change() => steps.push(s),
+                    Some(_) if mode() == MismatchMode::Text => {}
+                    Some(_) => refuse_mismatch(
+                        &graph,
+                        &type_name,
+                        key,
+                        dt,
+                        want,
+                        &kw.sample,
+                        ", and changing the column's type is a schema change this role may not make",
+                    ),
+                    None => {}
+                }
+            }
+        }
+    }
+
+    let mut changed = false;
+    let mut retyped: Vec<String> = Vec::new();
+    for step in steps {
+        match step {
+            SchemaStep::Add(key, want) => {
                 // `og_add_property` raises on a duplicate; this branch is the
                 // only place that reaches it, and only for names not present.
                 if Spi::run_with_args(
                     "SELECT og_add_property($1, $2, $3, $4, false, false)",
-                    &[graph.clone().into(), type_name.clone().into(), key.as_str().into(), want.into()],
+                    &[graph.clone().into(), type_name.clone().into(), key.into(), want.into()],
                 )
                 .is_ok()
                 {
+                    mark_inferred(type_id, key);
                     changed = true;
                 }
             }
-            // Widen only what we could have inferred ourselves. A property
-            // declared as `vector(1536)` or `timestamptz` was declared on
-            // purpose — by `og_add_embedding`, or by an application that knows
-            // its own schema — and turning it into text because one write
-            // disagreed would destroy that intent. (2026-08-16: doing so broke
-            // the vector suite, which is what this guard is for.)
-            Some((_, _, dtype))
-                if WIDENABLE.contains(&dtype.as_str()) && !type_accepts(dtype, want) =>
-            {
-                widen_to_text(gid, type_id, &type_name, key, want);
-                widened.push(key.as_str());
+            SchemaStep::Retype { key, from, to, what } => {
+                retype_family(gid, type_id, &type_name, key, &from, to);
+                retyped.push(format!("{what} {type_name}.{key} to {to}"));
                 changed = true;
             }
-            _ => {}
         }
     }
-    if !widened.is_empty() {
+    if !retyped.is_empty() {
         // The plan cache is keyed on the schema version (cypher::schema_epoch),
         // and it is per backend: SQL another session compiled against the old
         // column type stays cached until the version moves. `og_add_property`
-        // bumps for the branch above; this branch changes a column's type,
-        // which is no less a schema change.
-        labeling::bump_schema_version(
-            gid,
-            &format!("widen {type_name}.{} to text", widened.join(", ")),
-        );
+        // bumps for the branch above; a column's type changing is no less a
+        // schema change.
+        labeling::bump_schema_version(gid, &retyped.join(", "));
     }
     changed
 }
 
-/// Widen property `key` to `text` on every table that carries its column.
+/// The tables carrying property `key` for `type_id`'s declaration family:
+/// (type_id, column, data_type, storage table, type name).
 ///
 /// **The set is the declaration's family, not `type_id`'s subtypes.** A
 /// property inherited from a parent is a column copied into each descendant,
 /// and the parent's union view (`v_<parent>`) stacks those columns with
-/// `UNION ALL`. Widening only the written type and its descendants left the
+/// `UNION ALL`. Retyping only the written type and its descendants left the
 /// parent's view mixing `int8` and `text` in one column, and that view fails to
 /// build — so the next `MATCH (:Parent)` broke because of a write to a child.
 /// Hence: every ancestor that declares `key`, and all of their descendants.
-///
-/// Everything here runs inside the caller's write transaction. The physical
-/// `ALTER` comes first and the catalog follows it; a failure anywhere is an
-/// error, which rolls back the views dropped, the columns altered and the
-/// catalog rows together. Nothing is left half-widened.
-///
-/// The cost is real and stays: `ALTER COLUMN … TYPE` rewrites each table under
-/// `ACCESS EXCLUSIVE` until the write commits (SV-05; restricting when this may
-/// happen is the next step, not this one).
-fn widen_to_text(gid: i32, type_id: i32, type_name: &str, key: &str, want: &str) {
-    // (type_id, column, data_type, storage table, type name)
-    let family: Vec<(i32, String, String, Option<String>, String)> = Spi::connect(|client| {
+fn property_family(type_id: i32, key: &str) -> Vec<(i32, String, String, Option<String>, String)> {
+    Spi::connect(|client| {
         client
             .select(
                 "SELECT p.type_id, p.column_name, p.data_type, t.storage_table, t.name
@@ -218,24 +489,67 @@ fn widen_to_text(gid: i32, type_id: i32, type_name: &str, key: &str, want: &str)
                 ))
             })
             .collect()
-    });
-    // Members already at `text` need nothing; members declared as something we
-    // could not have inferred were declared on purpose (see WIDENABLE).
+    })
+}
+
+/// Does any table of the family (or its history) hold a value for `key`?
+fn family_has_values(type_id: i32, key: &str) -> bool {
+    property_family(type_id, key).into_iter().any(|(_, col, _, table, _)| {
+        let Some(table) = table else { return false };
+        let hist = crate::temporal::history_table(&table);
+        std::iter::once(table.clone()).chain(hist).any(|rel| {
+            // A history table exists only once history is enabled.
+            let present = crate::spiu::one::<bool>("SELECT to_regclass($1) IS NOT NULL", &[rel.as_str().into()])
+                .ok()
+                .flatten()
+                .unwrap_or(false);
+            present
+                && crate::spiu::one::<bool>(
+                    &format!("SELECT EXISTS (SELECT 1 FROM {rel} WHERE {col} IS NOT NULL)"),
+                    &[],
+                )
+                .ok()
+                .flatten()
+                .unwrap_or(true)
+        })
+    })
+}
+
+/// Change property `key`'s column from one of `from` to `to` on every table of
+/// its declaration family (see `property_family`).
+///
+/// Used for the three changes a write may make to a column's type: `int8 →
+/// float8` (numbers stay numbers), an empty inferred placeholder taking the
+/// type of its first value, and — only under `og.type_mismatch = 'text'` — the
+/// old widening to text.
+///
+/// Everything here runs inside the caller's write transaction. The physical
+/// `ALTER` comes first and the catalog follows it; a failure anywhere is an
+/// error, which rolls back the views dropped, the columns altered and the
+/// catalog rows together. Nothing is left half-changed.
+///
+/// The cost is real and stays: `ALTER COLUMN … TYPE` rewrites each table under
+/// `ACCESS EXCLUSIVE` until the write commits (SV-05).
+fn retype_family(gid: i32, type_id: i32, type_name: &str, key: &str, from: &[&str], to: &str) {
+    let family = property_family(type_id, key);
+    // Members already at `to` need nothing; members of any other type were
+    // declared on purpose and are left alone.
     let members: Vec<_> = family
         .into_iter()
-        .filter(|(_, _, dt, _, _)| WIDENABLE.contains(&dt.as_str()))
+        .filter(|(_, _, dt, _, _)| dt != to && from.contains(&dt.as_str()))
         .collect();
 
     // A virtual type's storage is a view over a foreign table, cast to the
-    // declared type. There is no column here to widen, and widening the rest
+    // declared type. There is no column here to change, and changing the rest
     // of the family without it would leave the parent's union view unbuildable.
     // Refuse before touching anything.
     for (sub, _, dt, _, name) in &members {
         if let Some(source) = crate::fabric::virtual_source(*sub) {
             error!(
-                "cannot store a {want} value in '{key}' on '{type_name}': the property is {dt}, \
-                 and widening it to text would also have to change the virtual type '{name}', \
-                 whose rows live in {source}. write a {dt} value, or use another property name"
+                "cannot store a {} value in '{key}' on '{type_name}': the property is {dt}, \
+                 and changing it to {to} would also have to change the virtual type '{name}', \
+                 whose rows live in {source}. write a {dt} value, or use another property name",
+                kind_name(to)
             );
         }
     }
@@ -276,9 +590,10 @@ fn widen_to_text(gid: i32, type_id: i32, type_name: &str, key: &str, want: &str)
         }
         if !blockers.is_empty() {
             error!(
-                "cannot store a {want} value in '{key}' on '{type_name}': the property is {dt}, \
-                 and widening it to text is blocked by view(s) {} reading {table}.{col}. \
+                "cannot store a {} value in '{key}' on '{type_name}': the property is {dt}, \
+                 and changing it to {to} is blocked by view(s) {} reading {table}.{col}. \
                  drop or redefine those views, or write a {dt} value",
+                kind_name(to),
                 blockers.join(", ")
             );
         }
@@ -286,8 +601,8 @@ fn widen_to_text(gid: i32, type_id: i32, type_name: &str, key: &str, want: &str)
         if has_alias {
             types::drop_alias_view(name);
         }
-        Spi::run(&format!("ALTER TABLE {table} ALTER COLUMN {col} TYPE text USING {col}::text"))
-            .unwrap_or_else(|e| error!("could not widen {table}.{col} to text: {e}"));
+        Spi::run(&format!("ALTER TABLE {table} ALTER COLUMN {col} TYPE {to} USING {col}::{to}"))
+            .unwrap_or_else(|e| error!("could not change {table}.{col} to {to}: {e}"));
         // A temporal type's history table mirrors the storage table's columns;
         // the capture trigger copies whole rows into it, so it must follow.
         // `sync_history` raises on failure itself.
@@ -300,14 +615,14 @@ fn widen_to_text(gid: i32, type_id: i32, type_name: &str, key: &str, want: &str)
     }
 
     // By (type, column) rather than by name: while a property is being renamed
-    // (spec 012) two names share one column, and both must say `text`.
+    // (spec 012) two names share one column, and both must say the new type.
     Spi::run_with_args(
-        "UPDATE og_catalog.property p SET data_type = 'text'
+        "UPDATE og_catalog.property p SET data_type = $3
            FROM unnest($1::int4[], $2::text[]) AS m(type_id, column_name)
           WHERE p.type_id = m.type_id AND p.column_name = m.column_name",
-        &[done_ids.into(), done_cols.into()],
+        &[done_ids.into(), done_cols.into(), to.into()],
     )
-    .unwrap_or_else(|e| error!("could not record '{key}' as text: {e}"));
+    .unwrap_or_else(|e| error!("could not record '{key}' as {to}: {e}"));
 }
 
 /// Views (plain or materialised) that read column `col` of `table`, as
@@ -356,8 +671,9 @@ fn plan_props(type_id: i32, props: &Value, param: &str) -> PropPlan {
             .collect()
     });
 
-    // Promote anything new to a real column before planning the write.
-    let rows = if declare_new_props(type_id, props, &rows) {
+    // Promote anything new to a real column, and settle type disagreements,
+    // before planning the write.
+    let rows = if reconcile_props(type_id, &[props], &rows) {
         Spi::connect(|client| {
             client
                 .select(

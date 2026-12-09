@@ -46,6 +46,10 @@ $$;
 -- (a) SV-05 — "case B": read the type, then write a value its column cannot hold
 -- ---------------------------------------------------------------------------
 \echo '--- widening after the type view exists ---'
+-- Since D12 a mismatch is refused by default (25_property_types.sql); the
+-- widening these checks exercise is reachable only under the transitional
+-- og.type_mismatch = 'text', and must still be correct there.
+SET og.type_mismatch = 'text';
 SELECT og_create_graph('wp') \g /dev/null
 SELECT og_cypher('wp', 'CREATE (:Item {code: 1})') \g /dev/null
 
@@ -166,6 +170,8 @@ BEGIN
        INTO bad;
     ASSERT bad = 0, 'history holds a value that is neither the old nor the new one';
 END $$;
+
+RESET og.type_mismatch;
 
 -- 'wp' is not dropped: dropping a graph leaves its h_<tid> behind (SV-01), and
 -- neither the integrity checks below nor this file's verdict should depend on

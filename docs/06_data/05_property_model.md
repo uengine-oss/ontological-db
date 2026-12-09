@@ -172,6 +172,11 @@ fn type_accepts(declared: &str, wanted: &str) -> bool {
 
 ### 규칙
 
+> **2026-12-09 (D12)부터 아래 표는 `SET og.type_mismatch = 'text'`(과도기 설정)에서만
+> 유효하다.** 기본값 `error`에서는 `int8 → float8`이 승격(추론 컬럼만)이고, 그 밖의
+> 숫자↔문자열↔불리언 불일치는 `OG_TYPE_MISMATCH`로 거부된다.
+> 규칙 전체는 `docs/02_api/02_data_dml.md` §2, 코드는 `storage::reconcile_props`.
+
 | 현재 컬럼 타입 | 들어온 값이 원하는 타입 | 결과 |
 |---|---|---|
 | `int8` | `int8` | 그대로 |

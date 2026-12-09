@@ -61,19 +61,29 @@ Cypher 애플리케이션은 아무것도 선언하지 않는다 — Neo4j에는
 그건 `og_add_embedding`이 `vector(N)`으로 선언한다. 먼저 jsonb로 선언해 버리면 그
 길이 막힌다([storage/mod.rs:47](../../engine/src/storage/mod.rs#L47) 주석).
 
-**타입 충돌 시 동작**: 나중 값이 컬럼 타입과 맞지 않으면 거부하지 않고 **`text`로
-단방향 확장(widening)** 한다. Neo4j는 노드마다 프로퍼티 타입이 다를 수 있고,
-`text`는 그걸 모두 표현할 수 있는 유일한 컬럼 타입이며, 단방향이라 진동하지 않는다
-([storage/mod.rs:78](../../engine/src/storage/mod.rs#L78) 주석).
+**타입 충돌 시 동작 (D12, 2026-12-09부터)**: 컬럼 타입은 유지된다.
 
-확장 가능한 컬럼 타입은 추론으로 만들어진 것뿐이다:
-`WIDENABLE = ["bool", "int8", "float8"]` ([storage/mod.rs:64](../../engine/src/storage/mod.rs#L64)).
-숫자 간 확장(`float8 ← int8`, `numeric ← int8/float8`)은 확장 없이 그대로 수용된다
-([storage/mod.rs:67](../../engine/src/storage/mod.rs#L67) `type_accepts`).
+| 컬럼 | 들어온 값 | 결과 |
+|---|---|---|
+| `float8`/`numeric`/`int4` 등 숫자 | 정수 | 그대로 저장 |
+| 추론으로 만든 `int8` | 실수 | 컬럼을 `float8`로 **승격** (계열 전체·이력 테이블·뷰 포함, 스키마 버전 증가) |
+| 선언한 `int8`/`int4` | 실수 | **거부** (잘라 저장하지 않음) |
+| 아직 값이 하나도 없는 추론 컬럼 (Neo4j `CREATE CONSTRAINT/INDEX`가 만든 자리) | 아무 값 | 첫 값의 타입으로 컬럼 변경 |
+| 그 밖의 불일치 (숫자↔문자열↔불리언) | | **거부** — `OG_TYPE_MISMATCH: …` 메시지에 타입·프로퍼티·컬럼 타입·값 타입과 `toInteger()`/`toFloat()`/`toString()`/`toBoolean()` 또는 `og_schema_apply(… alter_property_type …)` 안내 |
+| `timestamptz`, `date`, `uuid`, `jsonb`, `vector(N)`, 배열 | 아무 값 | 예전처럼 PostgreSQL 캐스트 |
 
-> **금지**: 명시적으로 `og_add_property(... 'int')`로 선언한 컬럼에
-> 문자열을 쓰면 `text`로 확장되지 **않는다** — `WIDENABLE`에 `int4`가 없다.
-> 캐스트 실패가 `node insert failed: …`로 표면화된다.
+예전 동작(추론 컬럼을 `text`로 단방향 확장)은 `SET og.type_mismatch = 'text'`로만
+남아 있다 — 수집 코드 점검이 끝날 때까지의 **과도기 설정**이다(기본값 `error`).
+`text`로 확장된 컬럼은 `og_schema_apply(graph, '{"kind":"alter_property_type",
+"type":…,"property":…,"to":"float"}')`로 되돌린다. 변환할 수 없는 행이 있으면
+`OG_SCHEMA_VIOLATION`으로 건수·id 표본을 보고하고 아무것도 바꾸지 않는다
+(`og_schema_plan`은 `uncastable`/`uncastable_samples`로 미리 보여 준다).
+
+스키마 변경 권한이 없는 역할: 새 키는 예전처럼 `__ext`로 가고, 타입 불일치는
+(승격이 필요한 경우 포함) 거부된다.
+
+추론인지 선언인지는 `og_catalog.property.inferred`가 기록한다(`true` 추론,
+`false` 선언, `NULL` 플래그 이전에 기록된 것 — `int8 → float8` 승격만 허용).
 
 ---
 

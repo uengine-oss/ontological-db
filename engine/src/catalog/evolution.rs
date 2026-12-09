@@ -937,6 +937,14 @@ fn contract(c: &mut Change) {
                 &[labeling::og_subtypes(tid).into(), col.as_str().into(), to.as_str().into()],
             )
             .expect("property update failed");
+            // Chosen now, so no longer the guess a first write made (D12).
+            if crate::storage::has_inferred_flag() {
+                Spi::run_with_args(
+                    "UPDATE og_catalog.property SET inferred = false WHERE type_id = ANY($1) AND column_name = $2",
+                    &[labeling::og_subtypes(tid).into(), col.as_str().into()],
+                )
+                .expect("property update failed");
+            }
             refresh_alias_views(tid);
         }
         "set_required" => {

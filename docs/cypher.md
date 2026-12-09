@@ -76,6 +76,23 @@ still bind the same relationship.
 Write clauses run over the bindings the read part produced, inside the caller's
 transaction. Adjacency is maintained in both directions in the same transaction.
 
+**Property types.** The first value written to a new property types its column
+(`int8`, `float8`, `bool`, `text`). After that the column keeps its type:
+
+- an integer written to a float column is stored as a float; a float written to
+  an `int8` column that a write created promotes it to `float8`, so `n.v + 1`
+  stays arithmetic for every row;
+- any other disagreement — number, string and boolean in each other's columns,
+  or a float into a column declared as an integer — is refused with
+  `OG_TYPE_MISMATCH`, which names the column type and the fix (`toInteger()`,
+  `toFloat()`, `toString()`, `toBoolean()`, or
+  `og_schema_apply(graph, '{"kind":"alter_property_type",…}')`);
+- a column declared by `CREATE CONSTRAINT`/`CREATE INDEX` before anything was
+  written takes the type of its first value.
+
+`SET og.type_mismatch = 'text'` restores the behaviour before 2026-12-09 (the
+column is widened to `text` for good). It is transitional and will go away.
+
 ### Expressions
 
 ```

@@ -366,6 +366,38 @@ fn local_name(iri: &str) -> String {
     iri.rsplit(['#', '/']).next().unwrap_or(iri).to_string()
 }
 
+/// A literal's lexical form as the JSON value its property's column holds.
+///
+/// The column was declared from the literal's XSD datatype (or by an earlier
+/// literal of the same predicate), and since D12 a string is not silently cast
+/// into a number or boolean column — so `"42"^^xsd:integer` is written as the
+/// number 42. A lexical form the column type cannot read stays a string, and
+/// the write refuses it with the column named.
+fn typed_literal(tid: i32, prop: &str, value: &str) -> Value {
+    let dtype = crate::spiu::one::<String>(
+        "SELECT data_type FROM og_catalog.property WHERE type_id = $1 AND name = $2",
+        &[tid.into(), prop.into()],
+    )
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+    let v = value.trim();
+    match dtype.as_str() {
+        "int2" | "int4" | "int8" => v.parse::<i64>().map(Value::from).unwrap_or_else(|_| json!(value)),
+        "float4" | "float8" | "numeric" => v
+            .parse::<f64>()
+            .ok()
+            .and_then(|f| serde_json::Number::from_f64(f).map(Value::Number))
+            .unwrap_or_else(|| json!(value)),
+        "bool" => match v {
+            "true" | "1" => Value::Bool(true),
+            "false" | "0" => Value::Bool(false),
+            _ => json!(value),
+        },
+        _ => json!(value),
+    }
+}
+
 fn xsd_to_property_type(dt: Option<&str>) -> &'static str {
     match dt.map(local_name).as_deref() {
         Some("integer") | Some("int") | Some("long") => "long",
@@ -566,7 +598,7 @@ pub fn load(graph: &str, document: &str, format: &str) -> Value {
                 let ptype = xsd_to_property_type(datatype.as_deref());
                 ensure_property(graph, &tname, &pname, ptype);
                 let mut payload = serde_json::Map::new();
-                payload.insert(pname.clone(), json!(value));
+                payload.insert(pname.clone(), typed_literal(tid, &pname, value));
                 if let Some(l) = lang {
                     payload.insert(format!("{pname}@lang"), json!(l));
                 }

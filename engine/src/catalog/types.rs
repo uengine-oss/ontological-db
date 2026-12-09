@@ -1000,6 +1000,19 @@ pub fn copy_inherited_properties(parent: i32, child: i32, child_table: &str) {
         )
         .expect("inherited property record failed");
     }
+    // A copy is as inferred as the declaration it copies (D12: only an
+    // inferred column may be retyped by a write). Skipped on a catalog that
+    // has not been migrated to carry the flag.
+    if crate::storage::has_inferred_flag() {
+        Spi::run_with_args(
+            "UPDATE og_catalog.property c SET inferred = true
+              WHERE c.type_id = $2 AND c.inferred IS DISTINCT FROM true
+                AND EXISTS (SELECT 1 FROM og_catalog.property p
+                             WHERE p.type_id = ANY($1) AND p.name = c.name AND p.inferred)",
+            &[labeling::og_supertypes(parent).into(), child.into()],
+        )
+        .expect("inherited property flag failed");
+    }
 }
 
 /// Declare a property. Optional properties are added without rewriting existing

@@ -139,11 +139,63 @@ fn ensure_property(graph: &str, tid: i32, label: &str, prop: &str) {
     .unwrap_or(false);
 
     if !declared {
+        // The column's type is whatever the values already written say — they
+        // sit in `__ext` until now, and `og_add_property` moves them across.
+        // With nothing written yet the type is unknown; the column is declared
+        // `text` and marked inferred, and the first value written takes it over
+        // (`storage::reconcile_props`). Declaring it `text` for good, as this
+        // did before D12, refused `CREATE (:P {id: 1})` after the ordinary
+        // `CREATE CONSTRAINT … REQUIRE p.id IS UNIQUE`.
+        let dtype = existing_value_type(tid, prop);
         Spi::run_with_args(
-            "SELECT og_add_property($1, $2, $3, 'string', false, false)",
-            &[graph.into(), label.into(), prop.into()],
+            "SELECT og_add_property($1, $2, $3, $4, false, false)",
+            &[graph.into(), label.into(), prop.into(), dtype.into()],
         )
         .unwrap_or_else(|e| error!("failed to declare '{label}.{prop}': {e}"));
+        crate::storage::mark_inferred(tid, prop);
+    }
+}
+
+/// The column type the values of `prop` already in `__ext` agree on: `long`,
+/// `float` or `bool` when every value is one, `string` otherwise or when there
+/// are none.
+fn existing_value_type(tid: i32, prop: &str) -> &'static str {
+    let key = crate::cypher::compile::sql_str(prop);
+    let parts: Vec<String> = labeling::og_subtypes(tid)
+        .into_iter()
+        .filter_map(types::storage_table)
+        .map(|t| {
+            format!(
+                "SELECT jsonb_typeof(__ext -> {key}) AS k,
+                        CASE WHEN jsonb_typeof(__ext -> {key}) = 'number'
+                             THEN (__ext ->> {key})::numeric % 1 = 0 END AS whole
+                   FROM {t} WHERE __ext ? {key} AND __ext -> {key} <> 'null'::jsonb"
+            )
+        })
+        .collect();
+    if parts.is_empty() {
+        return "string";
+    }
+    let kinds = crate::spiu::one::<String>(
+        &format!(
+            "SELECT CASE WHEN count(*) = 0 THEN 'none'
+                         WHEN bool_and(k = 'number') AND bool_and(whole) THEN 'long'
+                         WHEN bool_and(k = 'number') THEN 'float'
+                         WHEN bool_and(k = 'boolean') THEN 'bool'
+                         ELSE 'string' END
+               FROM ({}) v",
+            parts.join(" UNION ALL ")
+        ),
+        &[],
+    )
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+    match kinds.as_str() {
+        "long" => "long",
+        "float" => "float",
+        "bool" => "bool",
+        _ => "string",
     }
 }
 

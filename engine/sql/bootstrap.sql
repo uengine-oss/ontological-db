@@ -100,6 +100,12 @@ CREATE TABLE og_catalog.property (
     card_max     int4,                   -- NULL = unbounded
     domain_check text,                   -- CHECK expression fragment
     iri          text,
+    -- D12: true = the column was created by a write (type inferred from the
+    -- first value, or a Neo4j index/constraint placeholder); false = declared on
+    -- purpose. NULL = recorded before the flag existed. Only an inferred column
+    -- is retyped by a write (int8 -> float8, an empty placeholder -> its first
+    -- value's type). Migration: ADD COLUMN inferred bool; SET DEFAULT false.
+    inferred     bool        DEFAULT false,
     UNIQUE (type_id, name)
 );
 CREATE SEQUENCE og_catalog.property_id_seq START 1;
