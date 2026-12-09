@@ -96,6 +96,7 @@ Numbers and the full rule: [`deep-traversal.md`](deep-traversal.md).
 |---|---|
 | `og_cypher(graph, query, params = '{}') → SETOF jsonb` | execute |
 | `og_cypher_json(graph, query, params) → jsonb` | one array, for PostgREST/RPC |
+| `og_cypher(graph, query, params, as_of => …, system_as_of => …)` / same for `og_cypher_json` | execute at a point in time (below) |
 | `og_cypher_sql(graph, query) → text` | the compiled SQL — embed it in your own queries |
 | `og_cypher_explain(graph, query, analyze = false) → jsonb` | compiled SQL plus the PostgreSQL plan |
 | `og_cypher_check(query) → jsonb` | parse only; no database access |
@@ -290,6 +291,18 @@ An update or delete with `og.valid_from` in the future leaves the value that
 holds until then in an open history row, so queries with no instant keep
 seeing it until that date. Not implemented: retention policy, editing past
 valid-time slices.
+
+The same read without touching the session: `og_cypher(graph, query, params,
+as_of => '2024-03-01', system_as_of => '2025-01-01')` (and `og_cypher_json`
+with the same arguments). `as_of` is valid time, `system_as_of` system time;
+NULL on either means "now" on that axis for this call, whatever the session
+has set. The two settings are set for the call only, through PostgreSQL's
+function-level `SET` machinery: they are back as they were after the call,
+also when it fails (inside a PL/pgSQL exception block too). `params` must be
+given (`'{}'`) — `og_cypher(g, q, as_of => …)` does not resolve, because a
+default on `params` or `as_of` would make the existing two- and
+three-argument calls ambiguous. Those still reach `og_cypher(text, text,
+jsonb)` unchanged. Writes, `og.max_rows` and auditing behave as under `SET`.
 
 Over Bolt, `tx_metadata` keys `valid_at`/`validAt`, `system_at`/`systemAt`,
 `valid_from`/`validFrom` and `valid_to`/`validTo` become these settings for

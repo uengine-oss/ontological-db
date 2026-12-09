@@ -158,6 +158,35 @@ fn og_cypher(
     SetOfIterator::new(cap_rows(rows, cap).into_iter().map(JsonB))
 }
 
+/// Execute a Cypher query at a point in time:
+/// `og_cypher(graph, query, params, as_of => …, system_as_of => …)`.
+///
+/// `as_of` is the valid-time instant (what was true in the world then) and
+/// `system_as_of` the system-time one (as the database believed it then) —
+/// the `og.valid_at` / `og.system_at` settings, set for this call only. NULL
+/// on either axis means "now" there, whatever the session has set.
+///
+/// A separate function under the same SQL name, so `og_cypher(text, text,
+/// jsonb)` keeps its declaration in databases that already have it. `params`
+/// has no default here and `as_of` none either: PostgreSQL allows no
+/// parameter without a default after one with a default, and a defaulted
+/// `as_of` would make every existing two- and three-argument call ambiguous.
+/// Two or three arguments therefore always reach the old function.
+#[pg_extern(name = "og_cypher")]
+fn og_cypher_as_of(
+    graph: &str,
+    query: &str,
+    params: JsonB,
+    as_of: Option<pgrx::datum::TimestampWithTimeZone>,
+    system_as_of: default!(Option<pgrx::datum::TimestampWithTimeZone>, "NULL"),
+) -> SetOfIterator<'static, JsonB> {
+    let rows = crate::temporal::with_instant(as_of, system_as_of, || {
+        let cap = max_rows();
+        cap_rows(run_query_capped(graph, query, &params.0, cap), cap)
+    });
+    SetOfIterator::new(rows.into_iter().map(JsonB))
+}
+
 /// `og.max_rows`, the row cap an agent role sets (`og_apply_role`). Unset,
 /// empty, zero or negative means no cap.
 ///

@@ -146,6 +146,18 @@ fn og_cypher_run(
     SetOfIterator::new(std::iter::once(header).chain(rows))
 }
 
+/// `og_cypher_json` at a point in time — see `og_cypher(…, as_of => …)`.
+#[pg_extern(name = "og_cypher_json")]
+fn og_cypher_json_as_of(
+    graph: &str,
+    query: &str,
+    params: JsonB,
+    as_of: Option<pgrx::datum::TimestampWithTimeZone>,
+    system_as_of: default!(Option<pgrx::datum::TimestampWithTimeZone>, "NULL"),
+) -> JsonB {
+    crate::temporal::with_instant(as_of, system_as_of, || og_cypher_json(graph, query, params))
+}
+
 /// Map an existing relational table onto a node type without copying data.
 ///
 /// Creates a view shaped like a generated type table, so the Cypher compiler can
