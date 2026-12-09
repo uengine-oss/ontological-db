@@ -124,6 +124,7 @@ pgrx `#[pg_extern(...)]` 속성이 그대로 `CREATE FUNCTION` 절이 된다.
 | `og_cypher_explain` | `(graph text, query text, analyze bool DEFAULT false) RETURNS jsonb` | 기본값 | 기본값 | [engine/src/cypher/mod.rs:676](../../engine/src/cypher/mod.rs#L676) |
 | `og_cypher_check` | `(query text) RETURNS jsonb` | `IMMUTABLE` | `PARALLEL SAFE` | [engine/src/cypher/mod.rs:699](../../engine/src/cypher/mod.rs#L699) |
 | `og_cypher_columns` | `(query text) RETURNS text[]` | `IMMUTABLE` | `PARALLEL SAFE` | [engine/src/cypher/mod.rs:717](../../engine/src/cypher/mod.rs#L717) |
+| `og_cypher_run` | `(graph text, query text, params jsonb DEFAULT '{}') RETURNS SETOF jsonb` | `VOLATILE` | `PARALLEL UNSAFE` | [engine/src/interop/mod.rs:108](../../engine/src/interop/mod.rs#L108) |
 | `og_cypher_stats` | `() RETURNS jsonb` | `VOLATILE` | `PARALLEL UNSAFE` | [engine/src/cypher/mod.rs:117](../../engine/src/cypher/mod.rs#L117) |
 
 ### 4.4 TypeQL → [04_typeql.md](04_typeql.md)

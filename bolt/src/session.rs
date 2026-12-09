@@ -3,7 +3,7 @@
 
 use crate::packstream::{self as ps, map, string, Value};
 use crate::Config;
-use postgres::{Client, NoTls};
+use postgres::{Client, NoTls, Statement};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -62,6 +62,12 @@ struct Session<'a> {
     /// Settings from the open transaction's `tx_metadata` (spec 014 FR-010,
     /// spec 013 FR-009), re-applied with every RUN inside it.
     tx_meta: Vec<(String, String)>,
+    /// `og_cypher_run`, prepared once per connection when the database has it
+    /// (see `prepare_single_call`). `None` means the four-call path.
+    run_stmt: Option<Statement>,
+    /// Change counters `og_cypher_run` returned with the open result; reported
+    /// by PULL instead of asking `og_cypher_stats()` again.
+    run_stats: Option<serde_json::Value>,
 }
 
 /// The `tx_metadata` keys the gateway understands, and the setting each one
@@ -121,6 +127,8 @@ pub fn serve(mut stream: TcpStream, config: &Config) -> io::Result<()> {
         cursor: 0,
         qtype: "r",
         tx_meta: Vec::new(),
+        run_stmt: None,
+        run_stats: None,
     };
     sess.run(&mut stream)
 }
@@ -228,6 +236,7 @@ impl Session<'_> {
             Failure::client("Neo.ClientError.Security.Unauthorized", pg_message(&e))
         })?;
         self.pg = Some(client);
+        self.prepare_single_call();
 
         Ok(map(vec![
             // Drivers gate features on this string; we are Bolt 4.4, so we say so.
@@ -235,6 +244,29 @@ impl Session<'_> {
             ("connection_id", string(format!("bolt-{}", std::process::id()))),
             ("hints", Value::Map(BTreeMap::new())),
         ]))
+    }
+
+    /// Use the single-call entry point when this database has it.
+    ///
+    /// The engine ships `og_cypher_run` in its `.so` before an existing
+    /// database gets the SQL object (no upgrade script yet), so its presence is
+    /// asked, not assumed — here, once, outside any transaction: a failed
+    /// prepare inside an explicit transaction would abort it. Absent, or
+    /// `OG_BOLT_SINGLE_CALL=0`, the gateway makes the four calls it always made.
+    fn prepare_single_call(&mut self) {
+        self.run_stmt = None;
+        if std::env::var("OG_BOLT_SINGLE_CALL").map_or(false, |v| v == "0") {
+            return;
+        }
+        let Some(pg) = self.pg.as_mut() else { return };
+        let have = pg
+            .query_one("SELECT to_regprocedure('og_cypher_run(text,text,jsonb)') IS NOT NULL", &[])
+            .map(|r| r.get::<_, bool>(0))
+            .unwrap_or(false);
+        if have {
+            self.run_stmt =
+                pg.prepare("SELECT og_cypher_run($1::text, $2::text, $3::text::jsonb)::text").ok();
+        }
     }
 
     fn reset(&mut self) -> Result<Value, Failure> {
@@ -322,6 +354,12 @@ impl Session<'_> {
         // read/write verdict is spec 003's, reached through a second transport
         // rather than reimplemented behind one.
         let (body, plan_only) = split_plan_prefix(&query);
+        self.run_stats = None;
+        if !plan_only {
+            if let Some(stmt) = self.run_stmt.clone() {
+                return self.run_single_call(&stmt, &query, &params_json, &extra);
+            }
+        }
         let write = self.is_write(body)?;
         self.qtype = if write { "w" } else { "r" };
 
@@ -410,6 +448,87 @@ impl Session<'_> {
         ]))
     }
 
+    /// `run_query` in one round trip: `og_cypher_run` answers the parse check,
+    /// the field order, the rows and (for a write) the change counters at once.
+    /// Same transaction handling, same failures as the four-call path.
+    fn run_single_call(
+        &mut self,
+        stmt: &Statement,
+        query: &str,
+        params_json: &str,
+        extra: &Value,
+    ) -> Result<Value, Failure> {
+        let own = if self.in_tx { Vec::new() } else { tx_settings(extra) };
+        let wrap = !own.is_empty();
+        if wrap {
+            self.sql("BEGIN")?;
+            if let Err(f) = self.apply_settings(&own) {
+                let _ = self.sql("ROLLBACK");
+                return Err(f);
+            }
+        }
+        let graph = self.graph.clone();
+        let rows = {
+            let pg = self.client()?;
+            pg.query(stmt, &[&graph, &query, &params_json]).map_err(|e| Failure::from_pg(&e))
+        };
+        let mut rows = match rows {
+            Ok(r) => r.into_iter(),
+            Err(f) => {
+                if wrap {
+                    let _ = self.sql("ROLLBACK");
+                }
+                return Err(f);
+            }
+        };
+        let parse = |raw: Option<String>| -> serde_json::Value {
+            raw.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(serde_json::Value::Null)
+        };
+        let header = parse(rows.next().and_then(|r| r.get::<_, Option<String>>(0)));
+        if header.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            if wrap {
+                let _ = self.sql("ROLLBACK");
+            }
+            let msg = header
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("query did not parse")
+                .to_string();
+            return Err(Failure::client("Neo.ClientError.Statement.SyntaxError", msg));
+        }
+        if wrap {
+            self.sql("COMMIT")?;
+        }
+        let write = header.get("write").and_then(|v| v.as_bool()).unwrap_or(false);
+        self.qtype = if write { "w" } else { "r" };
+        self.run_stats = header.get("stats").filter(|s| !s.is_null()).cloned();
+
+        let mut fields_out: Vec<String> = header
+            .get("columns")
+            .and_then(|c| c.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        let mut records = Vec::with_capacity(rows.len());
+        for row in rows {
+            let json = parse(row.get::<_, Option<String>>(0));
+            if fields_out.is_empty() {
+                if let serde_json::Value::Object(m) = &json {
+                    fields_out = m.keys().cloned().collect();
+                }
+            }
+            records.push(record(&json, &fields_out));
+        }
+        self.fields = fields_out.clone();
+        self.pending = records;
+        self.cursor = 0;
+        self.state = State::Streaming;
+        Ok(map(vec![
+            ("fields", Value::List(fields_out.into_iter().map(Value::String).collect())),
+            ("t_first", Value::Int(0)),
+            ("qid", Value::Int(-1)),
+        ]))
+    }
+
     /// PULL streams up to `n` records then summarises; DISCARD drops them and
     /// summarises. `n = -1` means "all" (FR-012).
     fn pull(
@@ -453,7 +572,11 @@ impl Session<'_> {
             // backend changed, and there is no other window in which that is
             // the right answer.
             if self.qtype == "w" {
-                if let Some(stats) = self.write_stats() {
+                let stats = match self.run_stats.take() {
+                    Some(s) => Some(to_bolt(&s)),
+                    None => self.write_stats(),
+                };
+                if let Some(stats) = stats {
                     meta.push(("stats", stats));
                 }
             }

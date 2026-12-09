@@ -82,6 +82,70 @@ fn og_cypher_json(graph: &str, query: &str, params: default!(JsonB, "'{}'")) -> 
     JsonB(Value::Array(rows))
 }
 
+/// Bolt gateway entry point: one call per RUN instead of four.
+///
+/// The gateway used to ask `og_cypher_check` (parses? writes?),
+/// `og_cypher_columns` (field order), `og_cypher` (rows) and, after a write,
+/// `og_cypher_stats` — four statements, each a Parse and an Execute round trip
+/// from the `postgres` crate. This returns the same four answers from one
+/// statement the gateway prepares once per connection.
+///
+/// The first row is a header, the rows of `og_cypher` follow it unchanged:
+///
+/// ```text
+/// {"ok": true, "write": bool, "columns": [...], "stats": {...} | null}
+/// {"ok": false, "error": "<parse error>"}          -- and no further rows
+/// ```
+///
+/// It is built from the four functions themselves, called through SPI, so
+/// parsing, the read/write verdict, `og.max_rows`, audit, error text and change
+/// counters are exactly theirs. Only a parse error is reported in the header
+/// (the gateway turns it into `Neo.ClientError.Statement.SyntaxError`, as it
+/// did with `og_cypher_check`); every other error is raised, as `og_cypher`
+/// raises it. Parsing still happens three times inside the engine — that is
+/// microseconds; the round trips were the cost. Compiling in the gateway (G1)
+/// is what removes the rest.
+#[pg_extern(volatile, parallel_unsafe)]
+fn og_cypher_run(
+    graph: &str,
+    query: &str,
+    params: default!(JsonB, "'{}'"),
+) -> SetOfIterator<'static, JsonB> {
+    let check = Spi::get_one_with_args::<JsonB>("SELECT og_cypher_check($1)", &[query.into()])
+        .unwrap_or_else(|e| error!("{e}"))
+        .map(|j| j.0)
+        .unwrap_or(Value::Null);
+    if check.get("ok").and_then(Value::as_bool) != Some(true) {
+        let msg = check.get("error").and_then(Value::as_str).unwrap_or("query did not parse");
+        return SetOfIterator::new(std::iter::once(JsonB(json!({ "ok": false, "error": msg }))));
+    }
+    let write = check.get("write").and_then(Value::as_bool).unwrap_or(false);
+    let columns: Vec<String> =
+        Spi::get_one_with_args::<Vec<String>>("SELECT og_cypher_columns($1)", &[query.into()])
+            .unwrap_or_else(|e| error!("{e}"))
+            .unwrap_or_default();
+    // Read-write SPI: a write query's own statements run inside og_cypher, and
+    // they must see this transaction the way a top-level call would.
+    let rows: Vec<JsonB> = Spi::connect_mut(|client| {
+        client
+            .update("SELECT r FROM og_cypher($1, $2, $3) r", None, &[graph.into(), query.into(), params.into()])
+            .unwrap_or_else(|e| error!("{e}"))
+            .filter_map(|r| r.get::<JsonB>(1).ok().flatten())
+            .collect()
+    });
+    let stats = if write {
+        Spi::get_one::<JsonB>("SELECT og_cypher_stats()")
+            .ok()
+            .flatten()
+            .map(|j| j.0)
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let header = JsonB(json!({ "ok": true, "write": write, "columns": columns, "stats": stats }));
+    SetOfIterator::new(std::iter::once(header).chain(rows))
+}
+
 /// Map an existing relational table onto a node type without copying data.
 ///
 /// Creates a view shaped like a generated type table, so the Cypher compiler can

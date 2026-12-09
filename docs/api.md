@@ -99,6 +99,7 @@ Numbers and the full rule: [`deep-traversal.md`](deep-traversal.md).
 | `og_cypher_sql(graph, query) → text` | the compiled SQL — embed it in your own queries |
 | `og_cypher_explain(graph, query, analyze = false) → jsonb` | compiled SQL plus the PostgreSQL plan |
 | `og_cypher_check(query) → jsonb` | parse only; no database access |
+| `og_cypher_run(graph, query, params) → setof jsonb` | the Bolt gateway's single call: first row `{ok, write, columns, stats}` (or `{ok: false, error}` for a parse error, with no rows after it), then `og_cypher`'s rows |
 | `og_cypher_columns(query) → text[]` | result column names in `RETURN` order — jsonb sorts keys, so the row cannot tell you. Parse only. Empty for `RETURN *` |
 
 ---

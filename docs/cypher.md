@@ -10,6 +10,7 @@ SELECT og_cypher_json(graph, query, params);   -- one jsonb array (PostgREST/RPC
 SELECT og_cypher_sql(graph, query);            -- the compiled SQL
 SELECT og_cypher_explain(graph, query, true);  -- compiled SQL + PostgreSQL plan
 SELECT og_cypher_check(query);                 -- parse only
+SELECT og_cypher_run(graph, query, params);    -- Bolt gateway: header {ok, write, columns, stats}, then the rows
 ```
 
 ---
