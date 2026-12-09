@@ -177,6 +177,30 @@ SET ROLE og_t24_reader;
 SELECT pg_temp.expect('P on by ALTER TABLE', pg_temp.names($$MATCH (s:P {name:'a'})-[:K*]->(n) RETURN DISTINCT n.name AS x$$), 'q1');
 RESET ROLE;
 
+\echo '=== RLS switched on between two walks of one statement ==='
+-- The walkers cache which types need a check for the statement. A catalog
+-- change inside the same statement (here: a SECURITY DEFINER helper the
+-- reader calls from one DO block) must be seen by the next walk, which must
+-- then neither return b nor pass through it.
+CREATE FUNCTION pg_temp.p_rls(on_ bool) RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $f$
+BEGIN
+  EXECUTE format('ALTER TABLE %s %s ROW LEVEL SECURITY',
+                 (SELECT storage_table FROM og_catalog.type WHERE name = 'P'
+                     AND graph_id = (SELECT graph_id FROM og_catalog.graph WHERE name = 'w')),
+                 CASE WHEN on_ THEN 'ENABLE' ELSE 'DISABLE' END);
+END $f$;
+GRANT EXECUTE ON FUNCTION pg_temp.p_rls(bool) TO og_t24_reader;
+SELECT pg_temp.p_rls(false);
+SET ROLE og_t24_reader;
+DO $$ BEGIN
+  PERFORM pg_temp.expect('same statement, P off, og__trails', pg_temp.walk('og__trails', 'a'), 'b,c,d,q1');
+  PERFORM pg_temp.expect('same statement, P off, og__reach',  pg_temp.walk('og__reach', 'a'),  'b,c,d,q1');
+  PERFORM pg_temp.p_rls(true);
+  PERFORM pg_temp.expect('same statement, P on, og__trails', pg_temp.walk('og__trails', 'a'), 'q1');
+  PERFORM pg_temp.expect('same statement, P on, og__reach',  pg_temp.walk('og__reach', 'a'),  'q1');
+END $$;
+RESET ROLE;
+
 \echo '=== undirected reachability and the start node (no RLS) ==='
 -- og_reach listed the start node of an undirected walk whenever it had a
 -- neighbour (it saw it again over the edge it had just used); the trails

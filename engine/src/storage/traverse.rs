@@ -504,7 +504,7 @@ enum TypeVis {
 /// The RLS node types and how the current role sees each — looked up once per
 /// statement and role, not once per start node.
 struct Visibility {
-    key: (i64, u64, u32),
+    key: (i64, u64, u32, u32),
     types: HashMap<i32, TypeVis>,
     /// The owner of og_adj, when the current role may read og_adj at all.
     /// See [`adjacency_as_owner`].
@@ -515,12 +515,22 @@ thread_local! {
     static VISIBILITY: RefCell<Option<Visibility>> = const { RefCell::new(None) };
 }
 
-/// Statement and role. A SECURITY DEFINER function running compiled SQL inside
-/// the same statement runs as another role and gets its own answer; RLS
-/// switched on or off between statements is seen by the next one.
-fn vis_key() -> (i64, u64, u32) {
+/// Statement, role and command. A SECURITY DEFINER function running compiled
+/// SQL inside the same statement runs as another role and gets its own
+/// answer. The command id makes a catalog change seen even within one
+/// statement: ALTER TABLE (RLS on, FORCE), CREATE POLICY and GRANT/REVOKE
+/// write the catalog and so advance the command counter, after which the map
+/// is loaded again — a stale map would treat a type that just gained RLS as
+/// having none. Plain reads leave the command id alone, so the map is loaded
+/// once for all the start nodes of a read statement.
+fn vis_key() -> (i64, u64, u32, u32) {
     let (ts, n) = statement_key();
-    (ts, n, u32::from(unsafe { pg_sys::GetUserId() }))
+    (
+        ts,
+        n,
+        u32::from(unsafe { pg_sys::GetUserId() }),
+        unsafe { pg_sys::GetCurrentCommandId(false) },
+    )
 }
 
 fn load_visibility(client: &pgrx::spi::SpiClient<'_>) -> HashMap<i32, TypeVis> {
