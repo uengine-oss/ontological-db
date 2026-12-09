@@ -26,7 +26,7 @@
 
 use pgrx::prelude::*;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -85,14 +85,20 @@ fn og_reach(
     minhop: i32,
     maxhop: i32,
 ) -> TableIterator<'static, (name!(node, i64), name!(depth, i32))> {
-    TableIterator::new(reach(src, etypes, dir, minhop, maxhop, false))
+    TableIterator::new(reach(src, etypes, dir, minhop, maxhop, false, false))
 }
 
-/// [`og_reach`] for a pattern that wrote no upper bound (`*`, `*n..`), where
-/// `maxhop` is `og.max_var_length`. Same answer; when the walk ends with
-/// nodes still unreached one hop beyond `maxhop`, it reports the cut (see
-/// [`report_cut`]). What the Cypher compiler emits for such a pattern; a
-/// database whose extension SQL predates it compiles to `og_reach` instead.
+/// [`og_reach`] as the Cypher compiler emits it. Two differences:
+///
+/// * row-level security is applied inside the walk: a node the calling role
+///   cannot see in its type's table is never entered, emitted or walked
+///   through (checked per level, one query per RLS type, as that role); and
+/// * `capped`: the pattern wrote no upper bound and `maxhop` is
+///   og.max_var_length — when the walk ends with nodes still unreached one
+///   hop beyond, it reports the cut (see [`report_cut`]).
+///
+/// A database whose extension SQL predates it compiles to `og_reach` (no
+/// RLS in the graph) or the recursive CTE (RLS) instead.
 #[allow(non_snake_case)]
 #[pg_extern(stable, parallel_restricted)]
 fn og__reach(
@@ -103,7 +109,7 @@ fn og__reach(
     maxhop: i32,
     capped: bool,
 ) -> TableIterator<'static, (name!(node, i64), name!(depth, i32))> {
-    TableIterator::new(reach(src, etypes, dir, minhop, maxhop, capped))
+    TableIterator::new(reach(src, etypes, dir, minhop, maxhop, capped, true))
 }
 
 fn dir_str(dir: i8) -> &'static str {
@@ -115,6 +121,14 @@ fn dir_str(dir: i8) -> &'static str {
     }
 }
 
+/// One adjacency segment as `reach` reads it: its node, the neighbours, and
+/// (undirected walks only) the edge ids.
+struct Segment {
+    src: i64,
+    nbrs: Vec<i64>,
+    eids: Vec<i64>,
+}
+
 fn reach(
     src: i64,
     etypes: Option<Vec<i32>>,
@@ -122,10 +136,13 @@ fn reach(
     minhop: i32,
     maxhop: i32,
     capped: bool,
+    secure: bool,
 ) -> Vec<(i64, i32)> {
     let dir = dir_str(dir);
+    let undirected = dir == "b";
     let sql = format!(
-        "SELECT a.nbr FROM og_data.og_adj a WHERE a.src = ANY($1::int8[]) AND {}",
+        "SELECT a.src, a.nbr{} FROM og_data.og_adj a WHERE a.src = ANY($1::int8[]) AND {}",
+        if undirected { ", a.eid" } else { "" },
         adj_where(dir, "a", "$2")
     );
 
@@ -138,6 +155,13 @@ fn reach(
     // made that case ten times slower than the same walk written as a plain
     // recursive CTE, which was the measurement that found this.
     Spi::connect(|client| {
+        // Row-level security: only nodes the role can see are entered,
+        // emitted or walked through (see `Visibility`). Nothing to check for a
+        // role that bypasses every policy, or where no node type has RLS.
+        let check = secure && any_check(&client);
+        if check && visible_of(&client, &[src]).is_empty() {
+            return Vec::new();
+        }
         let stmt = client
             .prepare(
                 sql.as_str(),
@@ -147,16 +171,58 @@ fn reach(
                 ],
             )
             .unwrap_or_else(|e| error!("adjacency scan could not be planned: {e}"));
-        let level = |frontier: &Vec<i64>| -> Vec<Vec<Option<i64>>> {
+        // Every node whose segments are read has been checked (the start
+        // node above, the rest by `screen` before they enter a frontier).
+        let read = |frontier: &Vec<i64>| {
             client
                 .select(&stmt, None, &[frontier.clone().into(), etypes.clone().into()])
                 .unwrap_or_else(|e| error!("adjacency scan failed: {e}"))
-                .filter_map(|r| r.get::<Vec<Option<i64>>>(1).ok().flatten())
+        };
+        let level = |frontier: &Vec<i64>| -> Vec<Segment> {
+            let rows = if check { adjacency_as_owner(&client, || read(frontier)) } else { read(frontier) };
+            rows.filter_map(|r| {
+                    Some(Segment {
+                        src: r.get::<i64>(1).ok()??,
+                        nbrs: r.get::<Vec<Option<i64>>>(2).ok()??.into_iter().flatten().collect(),
+                        eids: if undirected {
+                            r.get::<Vec<Option<i64>>>(3).ok()??.into_iter().flatten().collect()
+                        } else {
+                            Vec::new()
+                        },
+                    })
+                })
                 .collect()
         };
 
-        let mut visited: HashSet<i64> = HashSet::with_capacity(1024);
-        visited.insert(src);
+        // Under RLS a level's new nodes are checked together, one query per
+        // RLS type, before any of them is entered. Nodes found invisible are
+        // remembered and never asked about again.
+        let mut hidden: HashSet<i64> = HashSet::new();
+        let screen = |segments: &Vec<Segment>,
+                      visited: &HashMap<i64, i32>,
+                      hidden: &mut HashSet<i64>|
+         -> Option<HashSet<i64>> {
+            if !check {
+                return None;
+            }
+            let fresh: Vec<i64> = segments
+                .iter()
+                .flat_map(|seg| seg.nbrs.iter().copied())
+                .filter(|n| !visited.contains_key(n) && !hidden.contains(n))
+                .collect::<HashSet<i64>>()
+                .into_iter()
+                .collect();
+            let ok = visible_of(&client, &fresh);
+            hidden.extend(fresh.into_iter().filter(|n| !ok.contains(n)));
+            Some(ok)
+        };
+
+        // node -> depth at which it was first reached.
+        let mut visited: HashMap<i64, i32> = HashMap::with_capacity(1024);
+        visited.insert(src, 0);
+        // Undirected only: node -> the first edge of the BFS path that reached
+        // it. See `closes` below.
+        let mut branch: HashMap<i64, i64> = HashMap::new();
         let mut frontier = vec![src];
         let mut out: Vec<(i64, i32)> = Vec::new();
         // The start node is visited at depth 0 so the frontier never re-expands
@@ -167,39 +233,436 @@ fn reach(
         if minhop <= 0 {
             out.push((src, 0));
         }
+        // Undirected: the shortest closed trail through the start node found
+        // so far. Seeing the start node again is not enough there — every
+        // neighbour of it leads straight back over the edge that reached it,
+        // which a trail may not use twice — so it was emitted for any start
+        // node with a neighbour (`MATCH (a)-[*]-(b) RETURN DISTINCT b` listed
+        // `a` itself where the trails said otherwise). A closed trail through
+        // the start exists exactly when an edge joins two BFS branches (paths
+        // leaving the start by different edges), or leads back to the start
+        // by an edge other than the one its branch left by; the shortest one
+        // is the least d(u) + d(v) + 1 over such edges.
+        let mut closes: Option<i32> = None;
 
         for depth in 1..=maxhop {
             if frontier.is_empty() {
                 break;
             }
+            let segments = level(&frontier);
+            let ok = screen(&segments, &visited, &mut hidden);
             let mut next = Vec::new();
-            for seg in level(&frontier) {
-                for nbr in seg.into_iter().flatten() {
-                    if visited.insert(nbr) {
-                        next.push(nbr);
-                        if depth >= minhop {
-                            out.push((nbr, depth));
+            for seg in segments {
+                let du = depth - 1;
+                for (i, &nbr) in seg.nbrs.iter().enumerate() {
+                    if nbr != src && ok.as_ref().is_some_and(|ok| !ok.contains(&nbr)) {
+                        continue;
+                    }
+                    if undirected {
+                        let e = seg.eids.get(i).copied().unwrap_or(0);
+                        let bu = if seg.src == src { e } else { branch.get(&seg.src).copied().unwrap_or(0) };
+                        let cycle = if nbr == src {
+                            // back to the start: only by another edge
+                            (seg.src == src || e != bu).then_some(du + 1)
+                        } else if let Some(&dv) = visited.get(&nbr) {
+                            (branch.get(&nbr).is_some_and(|&bv| bv != bu)).then_some(du + dv + 1)
+                        } else {
+                            None
+                        };
+                        if let Some(c) = cycle {
+                            closes = Some(closes.map_or(c, |b| b.min(c)));
+                        }
+                        if !visited.contains_key(&nbr) {
+                            branch.insert(nbr, bu);
                         }
                     } else if nbr == src && !start_done && depth >= minhop {
                         start_done = true;
                         out.push((src, depth));
+                        continue;
+                    }
+                    if !visited.contains_key(&nbr) {
+                        visited.insert(nbr, depth);
+                        next.push(nbr);
+                        if depth >= minhop {
+                            out.push((nbr, depth));
+                        }
                     }
                 }
             }
             frontier = next;
         }
+        if undirected && !start_done {
+            if let Some(c) = closes.filter(|c| *c >= minhop.max(1) && *c <= maxhop) {
+                out.push((src, c));
+            }
+        }
 
         // Cut at og.max_var_length: is there a node one hop further that the
-        // answer does not already hold? One more adjacency read of the last
-        // frontier, skipped once this statement has reported a cut.
+        // answer does not already hold (and that this role can see)? One more
+        // adjacency read of the last frontier, skipped once this statement
+        // has reported a cut. (Undirected, a closed trail through the start
+        // of exactly maxhop + 1 edges is not looked for.)
         if capped && !frontier.is_empty() && !cut_reported() {
-            let more = level(&frontier).into_iter().any(|seg| {
-                seg.into_iter()
-                    .flatten()
-                    .any(|nbr| !visited.contains(&nbr) || (nbr == src && !start_done))
+            let segments = level(&frontier);
+            let ok = screen(&segments, &visited, &mut hidden);
+            let more = segments.into_iter().any(|seg| {
+                seg.nbrs.into_iter().any(|nbr| {
+                    (nbr == src && !start_done && !undirected)
+                        || (!visited.contains_key(&nbr)
+                            && ok.as_ref().map_or(true, |ok| ok.contains(&nbr)))
+                })
             });
             if more {
                 report_cut(maxhop);
+            }
+        }
+        out
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Trails with row-level security (og__trails)
+// ---------------------------------------------------------------------------
+
+/// Trails from `src` of `minhop`..`maxhop` edges — `og_vlp`'s answer (trail
+/// semantics: no edge twice in one path; the path is the edge ids), walked in
+/// Rust with row-level security applied inside the walk.
+///
+/// What the Cypher compiler emits for a variable-length hop that must
+/// enumerate trails (a path or relationship variable, or a projection that
+/// sees multiplicity) in a graph where some node type has RLS. It replaced a
+/// recursive CTE that checked each node it stepped onto with its own
+/// `EXISTS` on the type table; here each level's new nodes are checked
+/// together, one query per RLS type, run as the calling role so the table's
+/// own policy decides — and a role that bypasses the policies (the owner of
+/// a FORCE'd table does not) pays no check at all.
+///
+/// Level by level: the distinct end nodes of the current trails are read
+/// from og_adj in one query, so a node many trails reach is read once.
+/// `capped`: `maxhop` is og.max_var_length and a trail that could go on is
+/// reported (see [`report_cut`]).
+#[allow(non_snake_case)]
+#[pg_extern(stable, parallel_restricted)]
+fn og__trails(
+    src: i64,
+    etypes: Option<Vec<i32>>,
+    dir: i8,
+    minhop: i32,
+    maxhop: i32,
+    capped: bool,
+) -> TableIterator<'static, (name!(node, i64), name!(depth, i32), name!(path, Vec<i64>))> {
+    TableIterator::new(trails(src, etypes, dir, minhop, maxhop, capped))
+}
+
+fn trails(
+    src: i64,
+    etypes: Option<Vec<i32>>,
+    dir: i8,
+    minhop: i32,
+    maxhop: i32,
+    capped: bool,
+) -> Vec<(i64, i32, Vec<i64>)> {
+    let dir = dir_str(dir);
+    let sql = format!(
+        "SELECT a.src, a.nbr, a.eid FROM og_data.og_adj a WHERE a.src = ANY($1::int8[]) AND {}",
+        adj_where(dir, "a", "$2")
+    );
+    Spi::connect(|client| {
+        let check = any_check(&client);
+        if check && visible_of(&client, &[src]).is_empty() {
+            return Vec::new();
+        }
+        let stmt = client
+            .prepare(
+                sql.as_str(),
+                &[
+                    PgOid::BuiltIn(PgBuiltInOids::INT8ARRAYOID),
+                    PgOid::BuiltIn(PgBuiltInOids::INT4ARRAYOID),
+                ],
+            )
+            .unwrap_or_else(|e| error!("adjacency scan could not be planned: {e}"));
+        // node -> [(neighbour, edge)], for the distinct nodes of a level.
+        let adjacency = |nodes: Vec<i64>| -> HashMap<i64, Vec<(i64, i64)>> {
+            let mut out: HashMap<i64, Vec<(i64, i64)>> = HashMap::with_capacity(nodes.len());
+            // Only nodes already found visible are read: the start node
+            // (checked above) and trail ends that passed `screen`.
+            let read = || {
+                client
+                    .select(&stmt, None, &[nodes.into(), etypes.clone().into()])
+                    .unwrap_or_else(|e| error!("adjacency scan failed: {e}"))
+            };
+            let rows = if check { adjacency_as_owner(&client, read) } else { read() };
+            for r in rows {
+                let (Ok(Some(s)), Ok(Some(nbr)), Ok(Some(eid))) = (
+                    r.get::<i64>(1),
+                    r.get::<Vec<Option<i64>>>(2),
+                    r.get::<Vec<Option<i64>>>(3),
+                ) else {
+                    continue;
+                };
+                let e = out.entry(s).or_default();
+                for (n, id) in nbr.into_iter().zip(eid) {
+                    if let (Some(n), Some(id)) = (n, id) {
+                        e.push((n, id));
+                    }
+                }
+            }
+            out
+        };
+        // Visibility of every node met so far; the start node is visible.
+        let mut seen: HashMap<i64, bool> = HashMap::new();
+        seen.insert(src, true);
+        let screen = |adj: &HashMap<i64, Vec<(i64, i64)>>, seen: &mut HashMap<i64, bool>| {
+            if !check {
+                return;
+            }
+            let fresh: Vec<i64> = adj
+                .values()
+                .flat_map(|v| v.iter().map(|(n, _)| *n))
+                .filter(|n| !seen.contains_key(n))
+                .collect::<HashSet<i64>>()
+                .into_iter()
+                .collect();
+            if fresh.is_empty() {
+                return;
+            }
+            let ok = visible_of(&client, &fresh);
+            for n in fresh {
+                let v = ok.contains(&n);
+                seen.insert(n, v);
+            }
+        };
+        let distinct = |level: &[(i64, Vec<i64>)]| -> Vec<i64> {
+            level.iter().map(|(n, _)| *n).collect::<HashSet<i64>>().into_iter().collect()
+        };
+
+        let mut out: Vec<(i64, i32, Vec<i64>)> = Vec::new();
+        if minhop <= 0 {
+            out.push((src, 0, Vec::new()));
+        }
+        let mut level: Vec<(i64, Vec<i64>)> = vec![(src, Vec::new())];
+        for depth in 1..=maxhop {
+            if level.is_empty() {
+                break;
+            }
+            let adj = adjacency(distinct(&level));
+            screen(&adj, &mut seen);
+            let mut next = Vec::new();
+            for (node, path) in &level {
+                let Some(steps) = adj.get(node) else { continue };
+                for &(nbr, eid) in steps {
+                    if path.contains(&eid) || (check && seen.get(&nbr) != Some(&true)) {
+                        continue;
+                    }
+                    let mut p = Vec::with_capacity(path.len() + 1);
+                    p.extend_from_slice(path);
+                    p.push(eid);
+                    if depth >= minhop {
+                        out.push((nbr, depth, p.clone()));
+                    }
+                    next.push((nbr, p));
+                }
+            }
+            level = next;
+        }
+
+        // Cut at og.max_var_length: could a trail at the cap go on by an edge
+        // not already on it, to a node this role can see?
+        if capped && !level.is_empty() && !cut_reported() {
+            let adj = adjacency(distinct(&level));
+            screen(&adj, &mut seen);
+            let more = level.iter().any(|(node, path)| {
+                adj.get(node).is_some_and(|steps| {
+                    steps.iter().any(|(nbr, eid)| {
+                        !path.contains(eid) && (!check || seen.get(nbr) == Some(&true))
+                    })
+                })
+            });
+            if more {
+                report_cut(maxhop);
+            }
+        }
+        out
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Row-level security inside the walkers
+// ---------------------------------------------------------------------------
+
+/// How the current role sees the nodes of one type whose table has RLS on.
+enum TypeVis {
+    /// The role bypasses the policy (superuser, BYPASSRLS, or the owner of a
+    /// table without FORCE): every row is visible, nothing to ask.
+    All,
+    /// No SELECT on the table: none of it is visible (og__row_visible's rule).
+    Nothing,
+    /// Ask the table, as the role: `SELECT id FROM <table> WHERE id = ANY($1)`.
+    Check(pgrx::spi::OwnedPreparedStatement),
+}
+
+/// The RLS node types and how the current role sees each — looked up once per
+/// statement and role, not once per start node.
+struct Visibility {
+    key: (i64, u64, u32),
+    types: HashMap<i32, TypeVis>,
+    /// The owner of og_adj, when the current role may read og_adj at all.
+    /// See [`adjacency_as_owner`].
+    adj_owner: Option<pg_sys::Oid>,
+}
+
+thread_local! {
+    static VISIBILITY: RefCell<Option<Visibility>> = const { RefCell::new(None) };
+}
+
+/// Statement and role. A SECURITY DEFINER function running compiled SQL inside
+/// the same statement runs as another role and gets its own answer; RLS
+/// switched on or off between statements is seen by the next one.
+fn vis_key() -> (i64, u64, u32) {
+    let (ts, n) = statement_key();
+    (ts, n, u32::from(unsafe { pg_sys::GetUserId() }))
+}
+
+fn load_visibility(client: &pgrx::spi::SpiClient<'_>) -> HashMap<i32, TypeVis> {
+    let rows: Vec<(i32, String, bool, bool)> = client
+        .select(
+            "SELECT t.type_id, t.storage_table, \
+                    has_table_privilege(c.oid, 'SELECT'), row_security_active(c.oid) \
+               FROM og_catalog.type t \
+               JOIN pg_class c ON c.oid = to_regclass(t.storage_table) \
+              WHERE t.storage_table LIKE 'og\\_data.n\\_%' \
+                AND c.relkind = 'r' AND c.relrowsecurity",
+            None,
+            &[],
+        )
+        .unwrap_or_else(|e| error!("row-level security lookup failed: {e}"))
+        .filter_map(|r| {
+            Some((
+                r.get::<i32>(1).ok()??,
+                r.get::<String>(2).ok()??,
+                r.get::<bool>(3).ok()??,
+                r.get::<bool>(4).ok()??,
+            ))
+        })
+        .collect();
+    let mut out = HashMap::new();
+    for (tid, table, can_read, rls_applies) in rows {
+        let v = if !can_read {
+            TypeVis::Nothing
+        } else if !rls_applies {
+            TypeVis::All
+        } else {
+            // The table name comes from the catalog, never from a caller.
+            let stmt = client
+                .prepare(
+                    format!("SELECT id FROM {table} WHERE id = ANY($1::int8[])").as_str(),
+                    &[PgOid::BuiltIn(PgBuiltInOids::INT8ARRAYOID)],
+                )
+                .unwrap_or_else(|e| error!("visibility check on {table} could not be planned: {e}"));
+            TypeVis::Check(stmt.keep())
+        };
+        out.insert(tid, v);
+    }
+    out
+}
+
+fn with_visibility<T>(
+    client: &pgrx::spi::SpiClient<'_>,
+    f: impl FnOnce(&Visibility) -> T,
+) -> T {
+    VISIBILITY.with(|cell| {
+        let key = vis_key();
+        if cell.borrow().as_ref().map(|v| v.key) != Some(key) {
+            let types = load_visibility(client);
+            let adj_owner = client
+                .select(
+                    "SELECT relowner, has_table_privilege(oid, 'SELECT') FROM pg_class \
+                      WHERE oid = 'og_data.og_adj'::regclass",
+                    None,
+                    &[],
+                )
+                .ok()
+                .and_then(|t| t.first().get_two::<pg_sys::Oid, bool>().ok())
+                .and_then(|(o, ok)| if ok == Some(true) { o } else { None });
+            *cell.borrow_mut() = Some(Visibility { key, types, adj_owner });
+        }
+        let b = cell.borrow();
+        f(b.as_ref().expect("loaded above"))
+    })
+}
+
+/// Restores the role an adjacency read switched away from, also when the
+/// read raises an error (the unwinding drop runs before PostgreSQL's abort,
+/// which would restore it too).
+struct RestoreUser(pg_sys::Oid, i32);
+
+impl Drop for RestoreUser {
+    fn drop(&mut self) {
+        unsafe { pg_sys::SetUserIdAndSecContext(self.0, self.1) }
+    }
+}
+
+/// Run an adjacency read as the owner of og_adj, so that og_adj's read policy
+/// is not evaluated — when, and only when, the walker has already checked
+/// every node whose segments it reads.
+///
+/// That policy makes a segment visible exactly when its node is visible
+/// (og__row_visible, a PL/pgSQL call and an EXISTS per segment row). The
+/// walkers read segments only of the start node and of nodes they have
+/// entered, and they enter a node only after `visible_of` found it visible
+/// to the calling role, by the same rule — so the policy would only repeat
+/// that answer, once per segment, and it was the largest part of a reader's
+/// walk. The role switch is local to this one statement (the
+/// SECURITY_LOCAL_USERID_CHANGE that SECURITY DEFINER functions use) and is
+/// taken only if the calling role may read og_adj at all; otherwise the read
+/// runs as the caller and fails or filters as it always did.
+fn adjacency_as_owner<T>(client: &pgrx::spi::SpiClient<'_>, read: impl FnOnce() -> T) -> T {
+    let Some(owner) = with_visibility(client, |v| v.adj_owner) else { return read() };
+    let (mut user, mut ctx) = (pg_sys::Oid::INVALID, 0);
+    unsafe { pg_sys::GetUserIdAndSecContext(&mut user, &mut ctx) };
+    let _restore = RestoreUser(user, ctx);
+    unsafe {
+        pg_sys::SetUserIdAndSecContext(owner, ctx | pg_sys::SECURITY_LOCAL_USERID_CHANGE as i32)
+    };
+    read()
+}
+
+/// Does the current role need any node checked? False for a superuser, or
+/// where no node type has RLS: the walkers then check nothing.
+fn any_check(client: &pgrx::spi::SpiClient<'_>) -> bool {
+    with_visibility(client, |v| v.types.values().any(|t| !matches!(t, TypeVis::All)))
+}
+
+/// Of `ids`, those the current role can see. A node of a type without RLS is
+/// visible; of a type with RLS, exactly when its row is visible in that
+/// type's table to this role — the rule the registry policies apply through
+/// og__row_visible, asked once per type per batch instead of once per node.
+/// Fails closed: a type the role cannot read is invisible, an error is an
+/// error.
+fn visible_of(client: &pgrx::spi::SpiClient<'_>, ids: &[i64]) -> HashSet<i64> {
+    with_visibility(client, |v| {
+        let types = &v.types;
+        let mut out = HashSet::with_capacity(ids.len());
+        let mut ask: HashMap<i32, Vec<i64>> = HashMap::new();
+        for &id in ids {
+            let t = crate::id::id_type(id);
+            match types.get(&t) {
+                None | Some(TypeVis::All) => {
+                    out.insert(id);
+                }
+                Some(TypeVis::Nothing) => {}
+                Some(TypeVis::Check(_)) => ask.entry(t).or_default().push(id),
+            }
+        }
+        for (t, batch) in ask {
+            let Some(TypeVis::Check(stmt)) = types.get(&t) else { continue };
+            let rows = client
+                .select(stmt, None, &[batch.into()])
+                .unwrap_or_else(|e| error!("visibility check failed: {e}"));
+            for r in rows {
+                if let Ok(Some(id)) = r.get::<i64>(1) {
+                    out.insert(id);
+                }
             }
         }
         out

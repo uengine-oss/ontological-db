@@ -948,3 +948,9 @@ GRANT EXECUTE ON FUNCTION og__param_list(jsonb, text) TO PUBLIC;
 -- upgrade that added them (function grants are not replayed).
 GRANT EXECUTE ON FUNCTION og__reach(int8, int4[], "char", int4, int4, bool) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION og__vl_more(int8, int8[], int4[], "char", int4) TO PUBLIC;
+
+-- og__trails: trails (og_vlp's answer) with row-level security applied inside
+-- the walk, for graphs with an RLS node type (D20). Runs as the caller, like
+-- og__reach above.
+ALTER FUNCTION og__trails(int8, int4[], "char", int4, int4, bool) ROWS 100;
+GRANT EXECUTE ON FUNCTION og__trails(int8, int4[], "char", int4, int4, bool) TO PUBLIC;

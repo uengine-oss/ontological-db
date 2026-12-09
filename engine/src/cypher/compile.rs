@@ -142,6 +142,8 @@ pub struct Compiler {
     /// Whether this database has the helpers that report a walk cut at
     /// `og.max_var_length` (`og__vl_more`, `og__reach`); looked up once.
     have_cut_probe: Option<bool>,
+    /// Whether og__trails / og__reach exist; see `have_rls_walkers`.
+    have_rls_walkers: Option<bool>,
 }
 
 /// The joins and predicates of one OPTIONAL MATCH.
@@ -184,6 +186,7 @@ impl Compiler {
             unwind_params: HashMap::new(),
             max_var_length: crate::cypher::max_var_length(),
             have_cut_probe: None,
+            have_rls_walkers: None,
         }
     }
 
@@ -203,6 +206,24 @@ impl Compiler {
         .flatten()
         .unwrap_or(false);
         self.have_cut_probe = Some(b);
+        b
+    }
+
+    /// og__trails and og__reach, the walkers that apply row-level security
+    /// themselves. Without them (SQL older than the library) a graph with RLS
+    /// compiles to the recursive CTE, as before.
+    fn have_rls_walkers(&mut self) -> bool {
+        if let Some(b) = self.have_rls_walkers {
+            return b;
+        }
+        let b = pgrx::spi::Spi::get_one::<bool>(
+            "SELECT to_regprocedure('og__trails(int8,int4[],\"char\",int4,int4,bool)') IS NOT NULL \
+                AND to_regprocedure('og__reach(int8,int4[],\"char\",int4,int4,bool)') IS NOT NULL",
+        )
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+        self.have_rls_walkers = Some(b);
         b
     }
 
@@ -1514,10 +1535,39 @@ impl Compiler {
             // has never been observed. Reachability is an optimisation, and an
             // optimisation that changes the answer is not one.
             // Under row-level security the walk must not pass through a node
-            // the role cannot see. `og_vlp` and `og_reach` walk `og_adj`, which
-            // carries no policy, so the hop is written out here with the
-            // visibility check on every node it steps onto.
-            if let Some(vis) = self.visible("u.nbr", "og_id_type(u.nbr)") {
+            // the role cannot see. og_vlp and og_reach check nothing (og_adj's
+            // read policy hides only the segments *of* a hidden node, so they
+            // would still step onto one). og__trails and og__reach check each
+            // level's new nodes against their type tables, as the calling
+            // role, one query per RLS type; where those helpers are missing
+            // (SQL older than the library) the hop is written out as a
+            // recursive CTE with a visibility check on every node it steps
+            // onto.
+            let reach = rel.var.is_none()
+                && min <= 1
+                && self.reachability_only
+                && prefer_reachability(max);
+            let rls_vis = self.visible("u.nbr", "og_id_type(u.nbr)");
+            if rls_vis.is_some() && self.have_rls_walkers() {
+                let f = if reach { "og__reach" } else { "og__trails" };
+                self.notes.push(format!(
+                    "variable-length hop walked by {f}: row-level security checked per level, \
+                     as the calling role"
+                ));
+                self.from.push(format!(
+                    "{joiner} {f}({from_alias}.id, {etype_pred}, {dir_lit}::\"char\", {min}, {max}, {capped}) {w}{on}"
+                ));
+                self.note_optional_join(&w);
+                self.constrain(format!("{to_alias}.id = {w}.node"));
+                if let Some(v) = &rel.var {
+                    self.binds.insert(
+                        v.clone(),
+                        Bind::Path { hops_expr: format!("to_jsonb({w}.path)") },
+                    );
+                }
+                return Ok(format!("to_jsonb({w}.path)"));
+            }
+            if let Some(vis) = rls_vis {
                 let dir_cond = if rel.dir == Dir::Both {
                     String::new()
                 } else {
@@ -1554,10 +1604,6 @@ impl Compiler {
                 }
                 return Ok(format!("to_jsonb({w}.path)"));
             }
-            let reach = rel.var.is_none()
-                && min <= 1
-                && self.reachability_only
-                && prefer_reachability(max);
             if reach {
                 self.notes.push(format!(
                     "variable-length hop compiled as reachability (og_reach): \

@@ -57,7 +57,10 @@ keeps a cycle from expanding forever. A bound left out follows Cypher: a missing
 lower bound is 1, a missing upper bound is unbounded — capped here at the
 setting `og.max_var_length` (default 8, accepted 1..64; anything else is an
 error when the query runs). `*n` alone means exactly `n`. (Before 2026-12-08 a
-bare `*` was read as exactly one hop.)
+bare `*` was read as exactly one hop.) The start node itself is an answer
+only when a trail leads back to it; before 2026-12-09 an undirected
+reachability query (`MATCH (a)-[*]-(b) RETURN DISTINCT b`) listed `a` whenever
+it had a neighbour.
 
 When a pattern with no upper bound (`*`, `*n..`) was actually cut — a path
 reached the cap and could have gone on by a relationship not already on it —
@@ -315,15 +318,22 @@ A node the role cannot see is gone from every place a query could meet it:
 - a labelled pattern (`(n:Person)`) reads the type's table, so it is not there;
 - an unlabelled pattern and every node a variable-length hop passes through are
   checked against their type's table, so a path through a hidden node is
-  dropped, not returned with that node's properties null;
+  dropped, not returned with that node's properties null. A variable-length
+  hop is walked by `og__trails` (paths) or `og__reach` (reachability), which
+  check each level's new nodes in one query per RLS type, as the calling role;
+  a role that bypasses the policies (a superuser) pays no check. Having
+  checked a node, the walker reads its adjacency as the owner of `og_adj`, so
+  `og_adj`'s policy does not check the same node again per segment;
 - a virtual relationship joins two labelled ends, so the same holds;
 - the shared registries (`og_node`, `og_edge`, `og_adj`, `og_role_player`)
   hide that node's rows, and the edges and adjacency segments that touch it,
   from a direct `SELECT` too.
 
-Graphs with no RLS compile and read exactly as before. With RLS on, a reader's
-deep traversal costs more: on 20,000 nodes / 60,000 edges with 10% hidden, `*`
-over 1..8 hops took 740 ms against 499 ms without the registry check. RLS
+Graphs with no RLS compile and read exactly as before. With RLS on, on 20,000
+nodes / 60,000 edges with 10% hidden, the walk of `*` (1..8 hops, 5,228
+trails for a reader) takes about 20 ms against 45 ms for the recursive CTE
+it replaced (2026-12-09); end to end the query is dominated by reading the
+end nodes' properties (`og_node_json` per row, about 700 ms here). RLS
 switched on or off with plain `ALTER TABLE … ROW LEVEL SECURITY` is noticed too
 (an event trigger), so a plan compiled before the change is not reused.
 
