@@ -29,6 +29,12 @@ thread_local! {
     static CREATED_VIEW: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Mark the SQL being compiled as not cacheable — it names relations that may
+/// not survive this transaction. Same flag a created view sets.
+pub fn mark_uncacheable() {
+    CREATED_VIEW.with(|c| c.set(true));
+}
+
 /// Whether a view was created since the last call, clearing the flag.
 pub fn take_created_view() -> bool {
     CREATED_VIEW.with(|c| c.replace(false))

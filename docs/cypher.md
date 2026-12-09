@@ -52,6 +52,17 @@ p = (a)-[:KNOWS]->(b)        -- path variable
 A label matches the type **and all of its subtypes**. That is resolved once at
 compile time through the interval index, so it costs nothing per row.
 
+An unlabelled node (`(a)`) matches every node stored in the graph's own tables
+— not mapped or virtual types, which register no node ids. It compiles to one
+`UNION ALL` over those tables, each branch projecting only what the query reads:
+the properties it names, the whole node built in the branch when the node is
+returned, nothing beyond the id for `count(n)`. The node reads as
+`og_node_json(id)` does: `_id`, `_type`, the type's non-null declared
+properties, then the `__ext` object on top. (Before 2026-12-09 it scanned
+`og_node` and called `og_node_json` per row: 20,000 nodes took 1.5–2 s, now
+about 0.2 s for `RETURN n` and 2 ms for `RETURN count(n)`;
+400,000 nodes over 20 types: 53 s → 6.6 s and 45 s → 28 ms.)
+
 Variable-length paths never repeat a relationship within one path, which is what
 keeps a cycle from expanding forever. A bound left out follows Cypher: a missing
 lower bound is 1, a missing upper bound is unbounded — capped here at the
@@ -316,14 +327,15 @@ type (and its subtypes); `og_disable_rls(graph, type)` takes it off.
 A node the role cannot see is gone from every place a query could meet it:
 
 - a labelled pattern (`(n:Person)`) reads the type's table, so it is not there;
-- an unlabelled pattern and every node a variable-length hop passes through are
-  checked against their type's table, so a path through a hidden node is
-  dropped, not returned with that node's properties null. A variable-length
-  hop is walked by `og__trails` (paths) or `og__reach` (reachability), which
-  check each level's new nodes in one query per RLS type, as the calling role;
-  a role that bypasses the policies (a superuser) pays no check. Having
-  checked a node, the walker reads its adjacency as the owner of `og_adj`, so
-  `og_adj`'s policy does not check the same node again per segment;
+- an unlabelled pattern reads every type's table too, and every node a
+  variable-length hop passes through is checked against its type's table, so a
+  path through a hidden node is dropped, not returned with that node's
+  properties null. A variable-length hop is walked by `og__trails` (paths) or
+  `og__reach` (reachability), which check each level's new nodes in one query
+  per RLS type, as the calling role; a role that bypasses the policies (a
+  superuser) pays no check. Having checked a node, the walker reads its
+  adjacency as the owner of `og_adj`, so `og_adj`'s policy does not check the
+  same node again per segment;
 - a virtual relationship joins two labelled ends, so the same holds;
 - the shared registries (`og_node`, `og_edge`, `og_adj`, `og_role_player`)
   hide that node's rows, and the edges and adjacency segments that touch it,

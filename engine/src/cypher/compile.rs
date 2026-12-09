@@ -144,6 +144,38 @@ pub struct Compiler {
     have_cut_probe: Option<bool>,
     /// Whether og__trails / og__reach exist; see `have_rls_walkers`.
     have_rls_walkers: Option<bool>,
+    /// Unlabelled node patterns read through [`Compiler::unlabelled_union`]:
+    /// alias → what the query reads of the node. Filled while the query is
+    /// compiled (property reads go through `&self`, hence the cell) and turned
+    /// into SQL when the statement is assembled, because the FROM entry is
+    /// written before the RETURN that decides which columns it needs.
+    unlabelled: std::cell::RefCell<HashMap<String, UnlabelledNeeds>>,
+    /// This graph's stored node types, looked up once per compile.
+    unlabelled_types: Option<Vec<StoredNodeType>>,
+}
+
+/// What a query reads of one unlabelled node binding.
+#[derive(Default, Clone)]
+struct UnlabelledNeeds {
+    /// Property names, in first-use order; the i-th is column `og_p{i}`.
+    props: Vec<String>,
+    /// The whole node as jsonb (column `og_j`).
+    whole: bool,
+    /// `labels(n)` (column `og_l`) — a constant per branch.
+    labels: bool,
+}
+
+/// A node type whose rows live in a table of this database — what `og_node`
+/// holds ids of.
+#[derive(Clone)]
+struct StoredNodeType {
+    tid: i32,
+    name: String,
+    table: String,
+    has_ext: bool,
+    /// (property name, physical column, column is json/jsonb), declared on
+    /// this type and present in its table — exactly what `og_node_json` maps.
+    props: Vec<(String, String, bool)>,
 }
 
 /// The joins and predicates of one OPTIONAL MATCH.
@@ -187,6 +219,8 @@ impl Compiler {
             max_var_length: crate::cypher::max_var_length(),
             have_cut_probe: None,
             have_rls_walkers: None,
+            unlabelled: std::cell::RefCell::new(HashMap::new()),
+            unlabelled_types: None,
         }
     }
 
@@ -289,6 +323,180 @@ impl Compiler {
             })
             .collect();
         Some(format!("(CASE {type_expr} {} ELSE true END)", arms.join(" ")))
+    }
+
+    fn is_unlabelled(&self, alias: &str) -> bool {
+        self.unlabelled.borrow().contains_key(alias)
+    }
+
+    /// The jsonb column carrying property `prop` of an unlabelled binding,
+    /// registering it so the union projects it.
+    fn unlabelled_prop(&self, alias: &str, prop: &str) -> String {
+        let mut m = self.unlabelled.borrow_mut();
+        let needs = m.get_mut(alias).expect("unlabelled binding");
+        let i = match needs.props.iter().position(|p| p == prop) {
+            Some(i) => i,
+            None => {
+                needs.props.push(prop.to_string());
+                needs.props.len() - 1
+            }
+        };
+        format!("{alias}.og_p{i}")
+    }
+
+    /// Node types of this graph stored in tables here — the types `og_node`
+    /// has rows for. A mapped type (a view over a source table) and a virtual
+    /// one (a foreign table) register no node ids, so they never matched an
+    /// unlabelled pattern and are left out here too. Abstract types have no
+    /// table.
+    fn stored_node_types(&mut self) -> Vec<StoredNodeType> {
+        if let Some(v) = &self.unlabelled_types {
+            return v.clone();
+        }
+        let gid = self.gid;
+        let v: Vec<StoredNodeType> = pgrx::spi::Spi::connect(|client| {
+            client
+                .select(
+                    "SELECT t.type_id, t.name, t.storage_table,
+                            EXISTS (SELECT 1 FROM pg_attribute a
+                                     WHERE a.attrelid = c.oid AND a.attname = '__ext'
+                                       AND a.attnum > 0 AND NOT a.attisdropped),
+                            COALESCE((
+                              SELECT jsonb_agg(jsonb_build_array(p.name, p.column_name,
+                                                 a.atttypid IN ('json'::regtype, 'jsonb'::regtype))
+                                               ORDER BY p.name)
+                                FROM og_catalog.property p
+                                JOIN pg_attribute a
+                                  ON a.attrelid = c.oid AND a.attname = p.column_name
+                                 AND a.attnum > 0 AND NOT a.attisdropped
+                               WHERE p.type_id = t.type_id), '[]'::jsonb)
+                       FROM og_catalog.type t
+                       JOIN pg_class c ON c.oid = to_regclass(t.storage_table)
+                      WHERE t.graph_id = $1 AND c.relkind = 'r'
+                        AND (t.storage_table LIKE 'og\\_data.n\\_%'
+                             OR t.storage_table LIKE 'og\\_data.a\\_%')
+                      ORDER BY t.type_id",
+                    None,
+                    &[gid.into()],
+                )
+                .map(|rows| {
+                    rows.filter_map(|r| {
+                        let props = r
+                            .get::<pgrx::JsonB>(5)
+                            .ok()
+                            .flatten()
+                            .and_then(|j| j.0.as_array().cloned())
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(|p| {
+                                Some((
+                                    p.get(0)?.as_str()?.to_string(),
+                                    p.get(1)?.as_str()?.to_string(),
+                                    p.get(2)?.as_bool()?,
+                                ))
+                            })
+                            .collect();
+                        Some(StoredNodeType {
+                            tid: r.get::<i32>(1).ok().flatten()?,
+                            name: r.get::<String>(2).ok().flatten()?,
+                            table: r.get::<String>(3).ok().flatten()?,
+                            has_ext: r.get::<bool>(4).ok().flatten().unwrap_or(false),
+                            props,
+                        })
+                    })
+                    .collect()
+                })
+                // An empty list would be an empty answer that looks like one.
+                .unwrap_or_else(|e| pgrx::error!("could not list the node types of this graph: {e}"))
+        });
+        self.unlabelled_types = Some(v.clone());
+        v
+    }
+
+    /// Replace each unlabelled binding's placeholder with its relation.
+    fn resolve_unlabelled(&mut self, sql: String) -> String {
+        let pending: Vec<(String, UnlabelledNeeds)> = self
+            .unlabelled
+            .borrow()
+            .iter()
+            .filter(|(a, _)| sql.contains(&unlabelled_token(a)))
+            .map(|(a, n)| (a.clone(), n.clone()))
+            .collect();
+        let mut sql = sql;
+        for (alias, needs) in pending {
+            let rel = self.unlabelled_union(&needs);
+            sql = sql.replace(&unlabelled_token(&alias), &rel);
+        }
+        sql
+    }
+
+    /// An unlabelled node pattern as one `UNION ALL` over the graph's stored
+    /// node types, each branch projecting only what the query reads:
+    ///
+    /// ```text
+    /// (SELECT id, 2::int4 AS type_id, <json built from n_2's columns> AS og_j,
+    ///         COALESCE(__ext -> 'name', to_jsonb(p_name)) AS og_p0 FROM og_data.n_2
+    ///  UNION ALL
+    ///  SELECT id, 3::int4, …, COALESCE(__ext -> 'name', to_jsonb(p_name)) FROM og_data.n_3)
+    /// ```
+    ///
+    /// It used to scan `og_node` and call `og_node_json(id)` per row — a
+    /// PL/pgSQL function running a dynamic statement each time, about 75µs a
+    /// row. The branches give the same answer `og_node_json` gave: `_id`,
+    /// `_type`, the type's own declared properties that are not null, then the
+    /// `__ext` object on top. Columns nobody reads are not computed (a
+    /// `count(n)` builds no json at all).
+    ///
+    /// Reading the storage tables as the calling role applies their row-level
+    /// security directly, so the `visible()` probe the `og_node` scan needed is
+    /// not needed here: a hidden row is simply not in its table's branch.
+    fn unlabelled_union(&mut self, needs: &UnlabelledNeeds) -> String {
+        let types = self.stored_node_types();
+        // The listed tables and columns exist as of this transaction. If this
+        // transaction changed the graph's schema and then rolls back, a plan
+        // naming them would outlive them — the schema epoch is a sequence and
+        // does not roll back — so such a plan is not cached.
+        if schema_changed_in_this_transaction(self.gid) {
+            views::mark_uncacheable();
+        }
+        self.notes.push(format!(
+            "unlabelled node pattern read as UNION ALL over {} stored node type(s)",
+            types.len()
+        ));
+        if types.is_empty() {
+            let mut cols = vec!["NULL::int8 AS id".to_string(), "NULL::int4 AS type_id".into()];
+            if needs.whole {
+                cols.push("NULL::jsonb AS og_j".into());
+            }
+            if needs.labels {
+                cols.push("NULL::jsonb AS og_l".into());
+            }
+            for i in 0..needs.props.len() {
+                cols.push(format!("NULL::jsonb AS og_p{i}"));
+            }
+            return format!("(SELECT {} WHERE false)", cols.join(", "));
+        }
+        let branches: Vec<String> = types
+            .iter()
+            .map(|t| {
+                let mut cols = vec!["id".to_string(), format!("{}::int4 AS type_id", t.tid)];
+                if needs.whole {
+                    cols.push(format!("{} AS og_j", stored_node_json(t)));
+                }
+                if needs.labels {
+                    cols.push(format!("{} AS og_l", type_labels_json(t.tid)));
+                }
+                for (i, p) in needs.props.iter().enumerate() {
+                    cols.push(format!("{} AS og_p{i}", stored_node_prop(t, p)));
+                }
+                // No WHERE in a branch: PostgreSQL flattens a UNION ALL into
+                // an append relation only when its branches have none, and
+                // only then does a condition on the outer query (`id(n) = 42`,
+                // a join on the id) reach each table's index.
+                format!("SELECT {} FROM {}", cols.join(", "), t.table)
+            })
+            .collect();
+        format!("({})", branches.join("\n    UNION ALL "))
     }
 
     /// Compile one MATCH / OPTIONAL MATCH clause, including its `WHERE`.
@@ -1089,6 +1297,8 @@ impl Compiler {
 
     fn build_select(&mut self, proj: &Projection) -> CResult<Compiled> {
         let (with, inner, tail, names) = self.build_core(proj)?;
+        let with = self.resolve_unlabelled(with);
+        let inner = self.resolve_unlabelled(inner);
         let json_pairs: Vec<String> = names
             .iter()
             .enumerate()
@@ -1108,6 +1318,8 @@ impl Compiler {
     /// and it cannot join against a blob.
     fn build_tabular(&mut self, proj: &Projection) -> CResult<Compiled> {
         let (with, inner, tail, names) = self.build_core(proj)?;
+        let with = self.resolve_unlabelled(with);
+        let inner = self.resolve_unlabelled(inner);
         // Every column crosses the horizon as jsonb, whatever it was before.
         // The alternative — keeping each column's SQL type — would mean the
         // next segment had to know which of its bindings is a node (jsonb) and
@@ -1265,20 +1477,12 @@ impl Compiler {
             None => {
                 // 상류가 더한 가드 — 미라벨 패턴에도 시간 제약을 건다(spec 013).
                 self.guard_untyped_nodes();
-                // An unlabelled scan still belongs to one graph. `og_node` is shared
-                // across graphs — the graph lives in `type_id` — so without this the
-                // pattern reads every graph's nodes, and `session(database=…)`
-                // stops isolating anything.
-                let vis = self
-                    .visible("_n.id", "_n.type_id")
-                    .map(|p| format!(" AND {p}"))
-                    .unwrap_or_default();
-                format!(
-                    "(SELECT _n.* FROM og_data.og_node _n \
-                      JOIN og_catalog.type _t ON _t.type_id = _n.type_id \
-                      WHERE _t.graph_id = {}{vis})",
-                    self.gid
-                )
+                // The relation is written once the statement is assembled and
+                // it is known what the query reads of the node — see
+                // `unlabelled_union`. One graph's types only, so the pattern
+                // never reads another graph's nodes.
+                self.unlabelled.borrow_mut().insert(alias.clone(), UnlabelledNeeds::default());
+                unlabelled_token(&alias)
             }
         };
 
@@ -1780,6 +1984,11 @@ impl Compiler {
             // Typed view: the property is not declared, so it can only live in
             // the extension payload.
             Some(_) => (format!("({alias}.__ext->>{})", sql_str(prop)), None),
+            // Untyped variable read through the union of its graph's types:
+            // the branch has already put the value in a column of its own.
+            None if self.is_unlabelled(alias) => {
+                (format!("({} #>> '{{}}')", self.unlabelled_prop(alias, prop)), None)
+            }
             // Untyped variable: resolve through the catalog at run time.
             None => (format!("(og_node_json({alias}.id)->>{})", sql_str(prop)), None),
         }
@@ -1802,6 +2011,9 @@ impl Compiler {
                 return format!("to_jsonb({alias}.{col})");
             }
             return format!("({alias}.__ext -> {})", sql_str(prop));
+        }
+        if self.is_unlabelled(alias) {
+            return self.unlabelled_prop(alias, prop);
         }
         format!("(og_node_json({alias}.id) -> {})", sql_str(prop))
     }
@@ -1911,6 +2123,12 @@ impl Compiler {
                        (jsonb_strip_nulls(jsonb_build_object({})) || COALESCE({alias}.__ext,'{{}}'::jsonb)) END)",
                     pairs.join(", ")
                 )
+            }
+            None if self.is_unlabelled(alias) => {
+                if let Some(n) = self.unlabelled.borrow_mut().get_mut(alias) {
+                    n.whole = true;
+                }
+                format!("(CASE WHEN {alias}.id IS NULL THEN NULL ELSE {alias}.og_j END)")
             }
             None => format!(
                 "(CASE WHEN {alias}.id IS NULL THEN NULL ELSE og_node_json({alias}.id) END)"
@@ -2418,6 +2636,14 @@ impl Compiler {
         // Aggregates
         match lname.as_str() {
             "count" => {
+                // `count(n)` counts bound nodes. The id says whether one is bound
+                // (an OPTIONAL MATCH miss leaves it NULL) and, being unique,
+                // counts DISTINCT the same — without building each node's json.
+                if let Some(Expr::Var(v)) = args.first() {
+                    if let Some(Bind::Node { alias, .. }) = self.binds.get(v) {
+                        return Ok(format!("count({d}{alias}.id)"));
+                    }
+                }
                 return Ok(if matches!(args.first(), Some(Expr::Star)) || args.is_empty() {
                     "count(*)".into()
                 } else {
@@ -2512,6 +2738,14 @@ impl Compiler {
                 let Some(Expr::Var(v)) = args.first() else {
                     return Err("labels() expects a pattern variable".into());
                 };
+                // An unlabelled binding's type is a constant in each branch of
+                // its union, and so are its labels: computed here, not per row.
+                if let Some(Bind::Node { alias, tid: None }) = self.binds.get(v) {
+                    if let Some(n) = self.unlabelled.borrow_mut().get_mut(alias) {
+                        n.labels = true;
+                        return Ok(format!("{alias}.og_l"));
+                    }
+                }
                 let tid = self.type_id_sql(v, "labels")?;
                 format!(
                     "to_jsonb(ARRAY(SELECT og_type_name(t) FROM unnest(og_supertypes({tid})) AS t))"
@@ -2710,6 +2944,129 @@ fn strip_join_prefix(entry: &str) -> String {
 
 /// SQL identifier with proper quoting. Cypher names are case-sensitive and may
 /// contain anything a backtick allows, so they are always quoted.
+/// Did the current transaction (or one of its subtransactions) record a schema
+/// change of this graph? Every DDL the engine runs bumps the schema version
+/// with a row in `og_catalog.schema_version`; a row this transaction wrote is
+/// one a rollback takes back. Only the latest rows can be ours.
+fn schema_changed_in_this_transaction(gid: i32) -> bool {
+    let xids: Vec<i64> = pgrx::spi::Spi::connect(|client| {
+        client
+            .select(
+                "SELECT xmin::text::int8 FROM og_catalog.schema_version
+                  WHERE graph_id = $1 ORDER BY version DESC LIMIT 64",
+                None,
+                &[gid.into()],
+            )
+            .map(|rows| rows.filter_map(|r| r.get::<i64>(1).ok().flatten()).collect())
+            .unwrap_or_default()
+    });
+    xids.into_iter().any(|x| unsafe {
+        pgrx::pg_sys::TransactionIdIsCurrentTransactionId(pgrx::pg_sys::TransactionId::from_inner(
+            x as u32,
+        ))
+    })
+}
+
+/// Stand-in for an unlabelled binding's relation until the statement is
+/// assembled (`Compiler::resolve_unlabelled`). A comment, so nothing that
+/// inspects FROM entries for alias references mistakes it for one.
+fn unlabelled_token(alias: &str) -> String {
+    format!("/*og_unlabelled {alias}*/")
+}
+
+/// `labels(n)` for a node of type `tid`, as the per-row expression computes
+/// it: the names of `og_supertypes(tid)`, in that order.
+fn type_labels_json(tid: i32) -> String {
+    let names: Vec<serde_json::Value> = crate::catalog::labeling::og_supertypes(tid)
+        .into_iter()
+        .map(|t| match types::try_type_name(t) {
+            Some(n) => serde_json::Value::String(n),
+            None => serde_json::Value::Null,
+        })
+        .collect();
+    format!("{}::jsonb", sql_str(&serde_json::Value::Array(names).to_string()))
+}
+
+/// `jsonb_build_object` takes at most 100 arguments.
+const JSON_PAIRS_PER_CALL: usize = 50;
+
+/// The whole node, as `og_node_json` builds it, from one branch's columns:
+/// `{_id, _type} || <declared properties that are not null> || <__ext object>`.
+fn stored_node_json(t: &StoredNodeType) -> String {
+    let head = format!("'_id', id, '_type', {}", sql_str(&t.name));
+    let mut parts: Vec<String> = Vec::new();
+    let plain: Vec<&(String, String, bool)> = t.props.iter().filter(|p| !p.2).collect();
+    let json: Vec<&(String, String, bool)> = t.props.iter().filter(|p| p.2).collect();
+    // A scalar or array column has no nested object, so stripping nulls is
+    // stripping exactly the null properties. `_id` and `_type` go first in the
+    // same call — never null, and a property of the same name, later in the
+    // list, still wins over them as it does in og_node_json.
+    for (i, chunk) in plain.chunks(JSON_PAIRS_PER_CALL - 2).enumerate() {
+        let mut pairs: Vec<String> =
+            chunk.iter().map(|(n, c, _)| format!("{}, {c}", sql_str(n))).collect();
+        if i == 0 {
+            pairs.insert(0, head.clone());
+        }
+        parts.push(format!("jsonb_strip_nulls(jsonb_build_object({}))", pairs.join(", ")));
+    }
+    if parts.is_empty() {
+        parts.push(format!("jsonb_build_object({head})"));
+    }
+    // A json value can hold nulls of its own, which jsonb_strip_nulls would
+    // remove too; take out only the properties that are null as a whole.
+    for chunk in json.chunks(JSON_PAIRS_PER_CALL) {
+        let pairs: Vec<String> =
+            chunk.iter().map(|(n, c, _)| format!("{}, {c}", sql_str(n))).collect();
+        let nulls: Vec<String> = chunk
+            .iter()
+            .map(|(n, c, _)| {
+                format!(
+                    "CASE WHEN {c} IS NULL OR jsonb_typeof(to_jsonb({c})) = 'null' THEN {} END",
+                    sql_str(n)
+                )
+            })
+            .collect();
+        parts.push(format!(
+            "(jsonb_build_object({}) - array_remove(ARRAY[{}]::text[], NULL))",
+            pairs.join(", "),
+            nulls.join(", ")
+        ));
+    }
+    if t.has_ext {
+        parts.push(
+            "(CASE WHEN jsonb_typeof(__ext) = 'object' THEN __ext ELSE '{}'::jsonb END)".into(),
+        );
+    }
+    format!("({})", parts.join(" || "))
+}
+
+/// Property `prop` of one branch's node as jsonb, with the precedence
+/// `og_node_json` gives it: `__ext` over the declared column over `_type`.
+fn stored_node_prop(t: &StoredNodeType, prop: &str) -> String {
+    let mut alts: Vec<String> = Vec::new();
+    if t.has_ext {
+        // `->` on a non-object __ext is NULL, as og_node_json ignores one.
+        alts.push(format!("(__ext -> {})", sql_str(prop)));
+    }
+    for (n, c, is_json) in &t.props {
+        if n == prop {
+            alts.push(if *is_json {
+                format!("NULLIF(to_jsonb({c}), 'null'::jsonb)")
+            } else {
+                format!("to_jsonb({c})")
+            });
+        }
+    }
+    if prop == "_type" {
+        alts.push(format!("to_jsonb({}::text)", sql_str(&t.name)));
+    }
+    match alts.len() {
+        0 => "NULL::jsonb".into(),
+        1 => alts.pop().unwrap(),
+        _ => format!("COALESCE({})", alts.join(", ")),
+    }
+}
+
 pub fn quote_ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
