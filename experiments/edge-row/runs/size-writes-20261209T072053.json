@@ -1,0 +1,62 @@
+{
+ "label": "size",
+ "db": "wrsize",
+ "started": "2026-12-09T07:20:16",
+ "machine": {
+  "cpu": "AMD EPYC 7B12",
+  "cores": 8,
+  "pg": "effective_cache_size=524288 fsync=off jit=on max_wal_size=4096 random_page_cost=4 server_version=16.15 shared_buffers=65536 synchronous_commit=on wal_level=minimal work_mem=4096"
+ },
+ "key": 7,
+ "reps": 1,
+ "graph": "20000 nodes, 60000 edges",
+ "writes": [
+  {
+   "experiment": "hub, one statement",
+   "rows": 20000,
+   "load": [
+    [
+     "7.80",
+     "7.49",
+     "7.70"
+    ],
+    [
+     "6.25",
+     "7.13",
+     "7.57"
+    ]
+   ],
+   "runs_ms": {
+    "v1": [
+     36140.606
+    ],
+    "er": [
+     144.435
+    ]
+   },
+   "median_ms": {
+    "v1": 36140.6,
+    "er": 144.4
+   },
+   "growth_bytes_first_rep": {
+    "v1": {
+     "og_data.og_node": 0,
+     "og_data.og_edge": 2711552,
+     "og_data.og_adj": 30744576,
+     "og_data.og_id_alloc": 0,
+     "og_data.n_1": 0,
+     "og_data.e_2": 1900544
+    },
+    "er": {
+     "er.edge": 3874816,
+     "er.n_1": 0
+    }
+   },
+   "growth_mb_median": {
+    "v1": 33.72,
+    "er": 3.7
+   }
+  }
+ ],
+ "finished": "2026-12-09T07:20:53"
+}

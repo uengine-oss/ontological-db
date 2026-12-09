@@ -1,0 +1,1834 @@
+{
+ "reads": [
+  {
+   "dataset": "dense",
+   "query": "1-hop",
+   "cypher": "MATCH (a:P {p_id: 7})-[:K]->(c:P) RETURN c.p_id",
+   "rows": 20,
+   "v1_walk": null,
+   "median_ms_per_run": {
+    "v1_cypher": [
+     2.549,
+     1.327
+    ],
+    "v1_sql": [
+     1.474,
+     0.634
+    ],
+    "er_sql": [
+     0.82,
+     0.639
+    ]
+   },
+   "load_per_run": [
+    [
+     [
+      "8.32",
+      "10.60",
+      "7.82"
+     ],
+     [
+      "8.32",
+      "10.60",
+      "7.82"
+     ]
+    ],
+    [
+     [
+      "7.10",
+      "7.00",
+      "7.95"
+     ],
+     [
+      "7.10",
+      "7.00",
+      "7.95"
+     ]
+    ]
+   ],
+   "runs": [
+    "dense-reads-20261209T063216.json",
+    "dense-reads-20261209T070208.json"
+   ]
+  },
+  {
+   "dataset": "dense",
+   "query": "2-hop",
+   "cypher": "MATCH (a:P {p_id: 7})-[:K]->(:P)-[:K]->(c:P) RETURN c.p_id",
+   "rows": 400,
+   "v1_walk": null,
+   "median_ms_per_run": {
+    "v1_cypher": [
+     12.847,
+     6.768
+    ],
+    "v1_sql": [
+     11.732,
+     6.559
+    ],
+    "v1_sql_noseq": [
+     10.743,
+     6.433
+    ],
+    "er_sql": [
+     7.385,
+     4.534
+    ]
+   },
+   "load_per_run": [
+    [
+     [
+      "8.32",
+      "10.60",
+      "7.82"
+     ],
+     [
+      "8.32",
+      "10.60",
+      "7.82"
+     ]
+    ],
+    [
+     [
+      "7.10",
+      "7.00",
+      "7.95"
+     ],
+     [
+      "7.10",
+      "7.00",
+      "7.95"
+     ]
+    ]
+   ],
+   "runs": [
+    "dense-reads-20261209T063216.json",
+    "dense-reads-20261209T070208.json"
+   ]
+  },
+  {
+   "dataset": "dense",
+   "query": "3-hop",
+   "cypher": "MATCH (a:P {p_id: 7})-[:K]->(:P)-[:K]->(:P)-[:K]->(c:P) RETURN c.p_id",
+   "rows": 7995,
+   "v1_walk": null,
+   "median_ms_per_run": {
+    "v1_cypher": [
+     746.7,
+     206.476
+    ],
+    "v1_sql": [
+     662.048,
+     212.048
+    ],
+    "v1_sql_noseq": [
+     762.132,
+     176.647
+    ],
+    "er_sql": [
+     119.86,
+     35.861
+    ]
+   },
+   "load_per_run": [
+    [
+     [
+      "8.32",
+      "10.60",
+      "7.82"
+     ],
+     [
+      "10.35",
+      "10.93",
+      "7.97"
+     ]
+    ],
+    [
+     [
+      "6.94",
+      "6.97",
+      "7.93"
+     ],
+     [
+      "6.94",
+      "6.97",
+      "7.93"
+     ]
+    ]
+   ],
+   "runs": [
+    "dense-reads-20261209T063216.json",
+    "dense-reads-20261209T070208.json"
+   ]
+  },
+  {
+   "dataset": "dense",
+   "query": "reach 4",
+   "cypher": "MATCH (a:P {p_id: 7})-[:K*1..4]->(b:P) RETURN count(DISTINCT b.p_id) AS n",
+   "rows": 1,
+   "v1_walk": "og_reach",
+   "median_ms_per_run": {
+    "v1_cypher": [
+     526.646,
+     204.669
+    ],
+    "v1_sql": [
+     547.723,
+     162.307
+    ],
+    "er_sql": [
+     445.6,
+     191.459
+    ],
+    "er_cte": [
+     917.633,
+     393.115
+    ]
+   },
+   "load_per_run": [
+    [
+     [
+      "10.88",
+      "11.03",
+      "8.02"
+     ],
+     [
+      "11.55",
+      "11.16",
+      "8.11"
+     ]
+    ],
+    [
+     [
+      "6.86",
+      "6.95",
+      "7.91"
+     ],
+     [
+      "6.88",
+      "6.95",
+      "7.90"
+     ]
+    ]
+   ],
+   "runs": [
+    "dense-reads-20261209T063216.json",
+    "dense-reads-20261209T070208.json"
+   ]
+  },
+  {
+   "dataset": "dense",
+   "query": "reach 6",
+   "cypher": "MATCH (a:P {p_id: 7})-[:K*1..6]->(b:P) RETURN count(DISTINCT b.p_id) AS n",
+   "rows": 1,
+   "v1_walk": "og_reach",
+   "median_ms_per_run": {
+    "v1_cypher": [
+     358.602,
+     235.875
+    ],
+    "v1_sql": [
+     308.221,
+     243.208
+    ],
+    "er_sql": [
+     737.395,
+     731.445
+    ],
+    "er_cte": [
+     1961.107,
+     1996.236
+    ]
+   },
+   "load_per_run": [
+    [
+     [
+      "12.25",
+      "11.33",
+      "8.22"
+     ],
+     [
+      "11.32",
+      "11.18",
+      "8.23"
+     ]
+    ],
+    [
+     [
+      "7.37",
+      "7.05",
+      "7.93"
+     ],
+     [
+      "8.02",
+      "7.23",
+      "7.97"
+     ]
+    ]
+   ],
+   "runs": [
+    "dense-reads-20261209T063216.json",
+    "dense-reads-20261209T070208.json"
+   ]
+  },
+  {
+   "dataset": "dense",
+   "query": "reach 8",
+   "cypher": "MATCH (a:P {p_id: 7})-[:K*1..8]->(b:P) RETURN count(DISTINCT b.p_id) AS n",
+   "rows": 1,
+   "v1_walk": "og_reach",
+   "median_ms_per_run": {
+    "v1_cypher": [
+     439.42,
+     247.14
+    ],
+    "v1_sql": [
+     495.658,
+     269.931
+    ],
+    "er_sql": [
+     1484.913,
+     818.548
+    ],
+    "er_cte": [
+     5014.448,
+     4059.933
+    ]
+   },
+   "load_per_run": [
+    [
+     [
+      "11.12",
+      "11.14",
+      "8.25"
+     ],
+     [
+      "16.28",
+      "12.87",
+      "9.07"
+     ]
+    ],
+    [
+     [
+      "7.86",
+      "7.21",
+      "7.96"
+     ],
+     [
+      "6.77",
+      "7.00",
+      "7.86"
+     ]
+    ]
+   ],
+   "runs": [
+    "dense-reads-20261209T063216.json",
+    "dense-reads-20261209T070208.json"
+   ]
+  },
+  {
+   "dataset": "dense",
+   "query": "trail 3",
+   "cypher": "MATCH p=(a:P {p_id: 7})-[:K*3..3]->(b:P) RETURN p, b.p_id",
+   "rows": 7995,
+   "v1_walk": "og_vlp",
+   "median_ms_per_run": {
+    "v1_cypher": [
+     134.374,
+     106.18
+    ],
+    "v1_sql": [
+     79.284,
+     90.662
+    ],
+    "er_sql": [
+     87.416,
+     96.412
+    ]
+   },
+   "load_per_run": [
+    [
+     [
+      "16.28",
+      "12.87",
+      "9.07"
+     ],
+     [
+      "15.38",
+      "12.74",
+      "9.05"
+     ]
+    ],
+    [
+     [
+      "6.77",
+      "7.00",
+      "7.86"
+     ],
+     [
+      "6.77",
+      "7.00",
+      "7.86"
+     ]
+    ]
+   ],
+   "runs": [
+    "dense-reads-20261209T063216.json",
+    "dense-reads-20261209T070208.json"
+   ]
+  },
+  {
+   "dataset": "dense",
+   "query": "trail 4",
+   "cypher": "MATCH p=(a:P {p_id: 7})-[:K*4..4]->(b:P) RETURN p, b.p_id",
+   "rows": 159873,
+   "v1_walk": "og_vlp",
+   "median_ms_per_run": {
+    "v1_cypher": [
+     2182.05,
+     2625.178
+    ],
+    "v1_sql": [
+     1472.81,
+     3066.757
+    ],
+    "er_sql": [
+     1588.167,
+     3707.306
+    ]
+   },
+   "load_per_run": [
+    [
+     [
+      "15.03",
+      "12.71",
+      "9.06"
+     ],
+     [
+      "9.71",
+      "11.64",
+      "8.87"
+     ]
+    ],
+    [
+     [
+      "6.55",
+      "6.95",
+      "7.84"
+     ],
+     [
+      "7.37",
+      "7.02",
+      "7.80"
+     ]
+    ]
+   ],
+   "runs": [
+    "dense-reads-20261209T063216.json",
+    "dense-reads-20261209T070208.json"
+   ]
+  },
+  {
+   "dataset": "std",
+   "query": "1-hop",
+   "cypher": "MATCH (a:P {p_id: 7})-[:K]->(c:P) RETURN c.p_id",
+   "rows": 3,
+   "v1_walk": null,
+   "median_ms_per_run": {
+    "v1_cypher": [
+     0.974,
+     2.906
+    ],
+    "v1_sql": [
+     0.589,
+     2.053
+    ],
+    "er_sql": [
+     0.52,
+     1.421
+    ]
+   },
+   "load_per_run": [
+    [
+     [
+      "9.71",
+      "11.64",
+      "8.87"
+     ],
+     [
+      "9.71",
+      "11.64",
+      "8.87"
+     ]
+    ],
+    [
+     [
+      "7.37",
+      "7.02",
+      "7.80"
+     ],
+     [
+      "7.37",
+      "7.02",
+      "7.80"
+     ]
+    ]
+   ],
+   "runs": [
+    "std-reads-20261209T063219.json",
+    "std-reads-20261209T070214.json"
+   ]
+  },
+  {
+   "dataset": "std",
+   "query": "2-hop",
+   "cypher": "MATCH (a:P {p_id: 7})-[:K]->(:P)-[:K]->(c:P) RETURN c.p_id",
+   "rows": 9,
+   "v1_walk": null,
+   "median_ms_per_run": {
+    "v1_cypher": [
+     3.534,
+     4.747
+    ],
+    "v1_sql": [
+     2.751,
+     3.717
+    ],
+    "v1_sql_noseq": [
+     2.689,
+     3.446
+    ],
+    "er_sql": [
+     1.744,
+     2.176
+    ]
+   },
+   "load_per_run": [
+    [
+     [
+      "9.71",
+      "11.64",
+      "8.87"
+     ],
+     [
+      "9.71",
+      "11.64",
+      "8.87"
+     ]
+    ],
+    [
+     [
+      "8.14",
+      "7.19",
+      "7.85"
+     ],
+     [
+      "8.14",
+      "7.19",
+      "7.85"
+     ]
+    ]
+   ],
+   "runs": [
+    "std-reads-20261209T063219.json",
+    "std-reads-20261209T070214.json"
+   ]
+  },
+  {
+   "dataset": "std",
+   "query": "3-hop",
+   "cypher": "MATCH (a:P {p_id: 7})-[:K]->(:P)-[:K]->(:P)-[:K]->(c:P) RETURN c.p_id",
+   "rows": 27,
+   "v1_walk": null,
+   "median_ms_per_run": {
+    "v1_cypher": [
+     35.144,
+     66.254
+    ],
+    "v1_sql": [
+     35.874,
+     70.472
+    ],
+    "v1_sql_noseq": [
+     42.43,
+     62.053
+    ],
+    "er_sql": [
+     5.52,
+     6.853
+    ]
+   },
+   "load_per_run": [
+    [
+     [
+      "9.71",
+      "11.64",
+      "8.87"
+     ],
+     [
+      "9.71",
+      "11.64",
+      "8.87"
+     ]
+    ],
+    [
+     [
+      "8.14",
+      "7.19",
+      "7.85"
+     ],
+     [
+      "8.14",
+      "7.19",
+      "7.85"
+     ]
+    ]
+   ],
+   "runs": [
+    "std-reads-20261209T063219.json",
+    "std-reads-20261209T070214.json"
+   ]
+  },
+  {
+   "dataset": "std",
+   "query": "reach 4",
+   "cypher": "MATCH (a:P {p_id: 7})-[:K*1..4]->(b:P) RETURN count(DISTINCT b.p_id) AS n",
+   "rows": 1,
+   "v1_walk": "og_vlp",
+   "median_ms_per_run": {
+    "v1_cypher": [
+     2.428,
+     4.059
+    ],
+    "v1_sql": [
+     1.965,
+     3.881
+    ],
+    "er_sql": [
+     5.854,
+     12.471
+    ],
+    "er_cte": [
+     1.845,
+     2.471
+    ]
+   },
+   "load_per_run": [
+    [
+     [
+      "9.71",
+      "11.64",
+      "8.87"
+     ],
+     [
+      "9.71",
+      "11.64",
+      "8.87"
+     ]
+    ],
+    [
+     [
+      "8.14",
+      "7.19",
+      "7.85"
+     ],
+     [
+      "8.14",
+      "7.19",
+      "7.85"
+     ]
+    ]
+   ],
+   "runs": [
+    "std-reads-20261209T063219.json",
+    "std-reads-20261209T070214.json"
+   ]
+  },
+  {
+   "dataset": "std",
+   "query": "reach 6",
+   "cypher": "MATCH (a:P {p_id: 7})-[:K*1..6]->(b:P) RETURN count(DISTINCT b.p_id) AS n",
+   "rows": 1,
+   "v1_walk": "og_reach",
+   "median_ms_per_run": {
+    "v1_cypher": [
+     7.25,
+     10.82
+    ],
+    "v1_sql": [
+     6.813,
+     10.593
+    ],
+    "er_sql": [
+     8.775,
+     20.148
+    ],
+    "er_cte": [
+     5.554,
+     13.861
+    ]
+   },
+   "load_per_run": [
+    [
+     [
+      "9.71",
+      "11.64",
+      "8.87"
+     ],
+     [
+      "9.71",
+      "11.64",
+      "8.87"
+     ]
+    ],
+    [
+     [
+      "8.14",
+      "7.19",
+      "7.85"
+     ],
+     [
+      "8.14",
+      "7.19",
+      "7.85"
+     ]
+    ]
+   ],
+   "runs": [
+    "std-reads-20261209T063219.json",
+    "std-reads-20261209T070214.json"
+   ]
+  },
+  {
+   "dataset": "std",
+   "query": "reach 8",
+   "cypher": "MATCH (a:P {p_id: 7})-[:K*1..8]->(b:P) RETURN count(DISTINCT b.p_id) AS n",
+   "rows": 1,
+   "v1_walk": "og_reach",
+   "median_ms_per_run": {
+    "v1_cypher": [
+     19.081,
+     34.547
+    ],
+    "v1_sql": [
+     23.241,
+     31.783
+    ],
+    "er_sql": [
+     27.648,
+     49.264
+    ],
+    "er_cte": [
+     30.064,
+     70.663
+    ]
+   },
+   "load_per_run": [
+    [
+     [
+      "9.71",
+      "11.64",
+      "8.87"
+     ],
+     [
+      "9.33",
+      "11.53",
+      "8.85"
+     ]
+    ],
+    [
+     [
+      "8.14",
+      "7.19",
+      "7.85"
+     ],
+     [
+      "8.14",
+      "7.19",
+      "7.85"
+     ]
+    ]
+   ],
+   "runs": [
+    "std-reads-20261209T063219.json",
+    "std-reads-20261209T070214.json"
+   ]
+  },
+  {
+   "dataset": "std",
+   "query": "trail 3",
+   "cypher": "MATCH p=(a:P {p_id: 7})-[:K*3..3]->(b:P) RETURN p, b.p_id",
+   "rows": 27,
+   "v1_walk": "og_vlp",
+   "median_ms_per_run": {
+    "v1_cypher": [
+     1.882,
+     3.349
+    ],
+    "v1_sql": [
+     1.233,
+     2.549
+    ],
+    "er_sql": [
+     1.046,
+     1.713
+    ]
+   },
+   "load_per_run": [
+    [
+     [
+      "9.33",
+      "11.53",
+      "8.85"
+     ],
+     [
+      "9.33",
+      "11.53",
+      "8.85"
+     ]
+    ],
+    [
+     [
+      "8.14",
+      "7.19",
+      "7.85"
+     ],
+     [
+      "8.14",
+      "7.19",
+      "7.85"
+     ]
+    ]
+   ],
+   "runs": [
+    "std-reads-20261209T063219.json",
+    "std-reads-20261209T070214.json"
+   ]
+  },
+  {
+   "dataset": "std",
+   "query": "trail 4",
+   "cypher": "MATCH p=(a:P {p_id: 7})-[:K*4..4]->(b:P) RETURN p, b.p_id",
+   "rows": 81,
+   "v1_walk": "og_vlp",
+   "median_ms_per_run": {
+    "v1_cypher": [
+     2.42,
+     5.173
+    ],
+    "v1_sql": [
+     2.26,
+     3.301
+    ],
+    "er_sql": [
+     1.425,
+     2.851
+    ]
+   },
+   "load_per_run": [
+    [
+     [
+      "9.33",
+      "11.53",
+      "8.85"
+     ],
+     [
+      "9.33",
+      "11.53",
+      "8.85"
+     ]
+    ],
+    [
+     [
+      "8.14",
+      "7.19",
+      "7.85"
+     ],
+     [
+      "8.14",
+      "7.19",
+      "7.85"
+     ]
+    ]
+   ],
+   "runs": [
+    "std-reads-20261209T063219.json",
+    "std-reads-20261209T070214.json"
+   ]
+  },
+  {
+   "dataset": "std",
+   "query": "trail 5",
+   "cypher": "MATCH p=(a:P {p_id: 7})-[:K*5..5]->(b:P) RETURN p, b.p_id",
+   "rows": 243,
+   "v1_walk": "og_vlp",
+   "median_ms_per_run": {
+    "v1_cypher": [
+     5.718,
+     10.773
+    ],
+    "v1_sql": [
+     4.094,
+     6.897
+    ],
+    "er_sql": [
+     3.709,
+     6.941
+    ]
+   },
+   "load_per_run": [
+    [
+     [
+      "9.33",
+      "11.53",
+      "8.85"
+     ],
+     [
+      "9.33",
+      "11.53",
+      "8.85"
+     ]
+    ],
+    [
+     [
+      "8.05",
+      "7.19",
+      "7.84"
+     ],
+     [
+      "8.05",
+      "7.19",
+      "7.84"
+     ]
+    ]
+   ],
+   "runs": [
+    "std-reads-20261209T063219.json",
+    "std-reads-20261209T070214.json"
+   ]
+  }
+ ],
+ "writes": [
+  {
+   "dataset": "size",
+   "experiment": "hub, row by row",
+   "median_ms_per_run": {
+    "v1": [
+     43872.0
+    ],
+    "er": [
+     236.1
+    ]
+   },
+   "growth_mb_median_per_run": {
+    "v1": [
+     33.72
+    ],
+    "er": [
+     3.7
+    ]
+   },
+   "growth_bytes_first_rep": {
+    "v1": {
+     "og_data.og_node": 0,
+     "og_data.og_edge": 2711552,
+     "og_data.og_adj": 30744576,
+     "og_data.og_id_alloc": 0,
+     "og_data.n_1": 0,
+     "og_data.e_2": 1900544
+    },
+    "er": {
+     "er.edge": 3874816,
+     "er.n_1": 0
+    }
+   },
+   "load_per_run": [
+    [
+     [
+      "7.69",
+      "7.35",
+      "7.66"
+     ],
+     [
+      "7.80",
+      "7.49",
+      "7.70"
+     ]
+    ]
+   ],
+   "runs": [
+    "size-writes-20261209T072015.json"
+   ]
+  },
+  {
+   "dataset": "size",
+   "experiment": "hub, one statement",
+   "median_ms_per_run": {
+    "v1": [
+     36140.6
+    ],
+    "er": [
+     144.4
+    ]
+   },
+   "growth_mb_median_per_run": {
+    "v1": [
+     33.72
+    ],
+    "er": [
+     3.7
+    ]
+   },
+   "growth_bytes_first_rep": {
+    "v1": {
+     "og_data.og_node": 0,
+     "og_data.og_edge": 2711552,
+     "og_data.og_adj": 30744576,
+     "og_data.og_id_alloc": 0,
+     "og_data.n_1": 0,
+     "og_data.e_2": 1900544
+    },
+    "er": {
+     "er.edge": 3874816,
+     "er.n_1": 0
+    }
+   },
+   "load_per_run": [
+    [
+     [
+      "7.80",
+      "7.49",
+      "7.70"
+     ],
+     [
+      "6.25",
+      "7.13",
+      "7.57"
+     ]
+    ]
+   ],
+   "runs": [
+    "size-writes-20261209T072053.json"
+   ]
+  },
+  {
+   "dataset": "size",
+   "experiment": "spread, row by row",
+   "median_ms_per_run": {
+    "v1": [
+     32089.8
+    ],
+    "er": [
+     274.1
+    ]
+   },
+   "growth_mb_median_per_run": {
+    "v1": [
+     9.13
+    ],
+    "er": [
+     4.02
+    ]
+   },
+   "growth_bytes_first_rep": {
+    "v1": {
+     "og_data.og_node": 0,
+     "og_data.og_edge": 2580480,
+     "og_data.og_adj": 5226496,
+     "og_data.og_id_alloc": 0,
+     "og_data.n_1": 0,
+     "og_data.e_2": 1769472
+    },
+    "er": {
+     "er.edge": 4210688,
+     "er.n_1": 0
+    }
+   },
+   "load_per_run": [
+    [
+     [
+      "6.25",
+      "7.13",
+      "7.57"
+     ],
+     [
+      "5.16",
+      "6.77",
+      "7.43"
+     ]
+    ]
+   ],
+   "runs": [
+    "size-writes-20261209T072125.json"
+   ]
+  },
+  {
+   "dataset": "size",
+   "experiment": "spread, one statement",
+   "median_ms_per_run": {
+    "v1": [
+     32304.8
+    ],
+    "er": [
+     160.4
+    ]
+   },
+   "growth_mb_median_per_run": {
+    "v1": [
+     9.13
+    ],
+    "er": [
+     4.02
+    ]
+   },
+   "growth_bytes_first_rep": {
+    "v1": {
+     "og_data.og_node": 0,
+     "og_data.og_edge": 2580480,
+     "og_data.og_adj": 5226496,
+     "og_data.og_id_alloc": 0,
+     "og_data.n_1": 0,
+     "og_data.e_2": 1769472
+    },
+    "er": {
+     "er.edge": 4210688,
+     "er.n_1": 0
+    }
+   },
+   "load_per_run": [
+    [
+     [
+      "5.16",
+      "6.77",
+      "7.43"
+     ],
+     [
+      "5.40",
+      "6.69",
+      "7.38"
+     ]
+    ]
+   ],
+   "runs": [
+    "size-writes-20261209T072159.json"
+   ]
+  },
+  {
+   "dataset": "size",
+   "experiment": "nodes, row by row",
+   "median_ms_per_run": {
+    "v1": [
+     13625.8
+    ],
+    "er": [
+     155.9
+    ]
+   },
+   "growth_mb_median_per_run": {
+    "v1": [
+     3.73
+    ],
+    "er": [
+     1.85
+    ]
+   },
+   "growth_bytes_first_rep": {
+    "v1": {
+     "og_data.og_node": 1966080,
+     "og_data.og_edge": 0,
+     "og_data.og_adj": 0,
+     "og_data.og_id_alloc": 0,
+     "og_data.n_1": 1941504,
+     "og_data.e_2": 0
+    },
+    "er": {
+     "er.edge": 0,
+     "er.n_1": 1941504
+    }
+   },
+   "load_per_run": [
+    [
+     [
+      "5.40",
+      "6.69",
+      "7.38"
+     ],
+     [
+      "5.86",
+      "6.72",
+      "7.38"
+     ]
+    ]
+   ],
+   "runs": [
+    "size-writes-20261209T072213.json"
+   ]
+  },
+  {
+   "dataset": "size",
+   "experiment": "nodes, one statement",
+   "median_ms_per_run": {
+    "v1": [
+     12778.1
+    ],
+    "er": [
+     72.5
+    ]
+   },
+   "growth_mb_median_per_run": {
+    "v1": [
+     3.73
+    ],
+    "er": [
+     1.85
+    ]
+   },
+   "growth_bytes_first_rep": {
+    "v1": {
+     "og_data.og_node": 1966080,
+     "og_data.og_edge": 0,
+     "og_data.og_adj": 0,
+     "og_data.og_id_alloc": 0,
+     "og_data.n_1": 1941504,
+     "og_data.e_2": 0
+    },
+    "er": {
+     "er.edge": 0,
+     "er.n_1": 1941504
+    }
+   },
+   "load_per_run": [
+    [
+     [
+      "5.86",
+      "6.72",
+      "7.38"
+     ],
+     [
+      "5.30",
+      "6.56",
+      "7.32"
+     ]
+    ]
+   ],
+   "runs": [
+    "size-writes-20261209T072226.json"
+   ]
+  },
+  {
+   "dataset": "std",
+   "experiment": "hub, row by row",
+   "median_ms_per_run": {
+    "v1": [
+     50773.0,
+     39104.7
+    ],
+    "er": [
+     423.8,
+     233.6
+    ]
+   },
+   "growth_mb_median_per_run": {
+    "v1": [
+     9.48,
+     18.13
+    ],
+    "er": [
+     3.73,
+     3.73
+    ]
+   },
+   "growth_bytes_first_rep": {
+    "v1": {
+     "og_data.og_node": 0,
+     "og_data.og_edge": 2711552,
+     "og_data.og_adj": 30744576,
+     "og_data.og_id_alloc": 0,
+     "og_data.n_1": 0,
+     "og_data.e_2": 1900544
+    },
+    "er": {
+     "er.edge": 3874816,
+     "er.n_1": 0
+    }
+   },
+   "load_per_run": [
+    [
+     [
+      "9.33",
+      "11.53",
+      "8.85"
+     ],
+     [
+      "14.85",
+      "11.90",
+      "9.57"
+     ]
+    ],
+    [
+     [
+      "7.95",
+      "7.20",
+      "7.84"
+     ],
+     [
+      "7.42",
+      "7.17",
+      "7.70"
+     ]
+    ]
+   ],
+   "runs": [
+    "std-writes-20261209T065130.json",
+    "std-writes-20261209T071920.json"
+   ]
+  },
+  {
+   "dataset": "std",
+   "experiment": "hub, one statement",
+   "median_ms_per_run": {
+    "v1": [
+     51894.3,
+     42757.4
+    ],
+    "er": [
+     194.9,
+     212.8
+    ]
+   },
+   "growth_mb_median_per_run": {
+    "v1": [
+     4.36,
+     4.27
+    ],
+    "er": [
+     3.76,
+     3.76
+    ]
+   },
+   "growth_bytes_first_rep": {
+    "v1": {
+     "og_data.og_node": 0,
+     "og_data.og_edge": 2736128,
+     "og_data.og_adj": 32768,
+     "og_data.og_id_alloc": 0,
+     "og_data.n_1": 0,
+     "og_data.e_2": 1941504
+    },
+    "er": {
+     "er.edge": 3940352,
+     "er.n_1": 0
+    }
+   },
+   "load_per_run": [
+    [
+     [
+      "14.85",
+      "11.90",
+      "9.57"
+     ],
+     [
+      "7.99",
+      "10.73",
+      "9.83"
+     ]
+    ],
+    [
+     [
+      "7.42",
+      "7.17",
+      "7.70"
+     ],
+     [
+      "8.02",
+      "7.72",
+      "7.81"
+     ]
+    ]
+   ],
+   "runs": [
+    "std-writes-20261209T065130.json",
+    "std-writes-20261209T071920.json"
+   ]
+  },
+  {
+   "dataset": "std",
+   "experiment": "spread, row by row",
+   "median_ms_per_run": {
+    "v1": [
+     39899.3,
+     39414.0
+    ],
+    "er": [
+     460.8,
+     737.3
+    ]
+   },
+   "growth_mb_median_per_run": {
+    "v1": [
+     4.04,
+     4.18
+    ],
+    "er": [
+     3.64,
+     3.64
+    ]
+   },
+   "growth_bytes_first_rep": {
+    "v1": {
+     "og_data.og_node": 0,
+     "og_data.og_edge": 2424832,
+     "og_data.og_adj": 131072,
+     "og_data.og_id_alloc": 0,
+     "og_data.n_1": 0,
+     "og_data.e_2": 1638400
+    },
+    "er": {
+     "er.edge": 3817472,
+     "er.n_1": 0
+    }
+   },
+   "load_per_run": [
+    [
+     [
+      "7.99",
+      "10.73",
+      "9.83"
+     ],
+     [
+      "8.92",
+      "9.99",
+      "9.72"
+     ]
+    ],
+    [
+     [
+      "8.02",
+      "7.72",
+      "7.81"
+     ],
+     [
+      "10.42",
+      "8.55",
+      "8.10"
+     ]
+    ]
+   ],
+   "runs": [
+    "std-writes-20261209T065130.json",
+    "std-writes-20261209T071920.json"
+   ]
+  },
+  {
+   "dataset": "std",
+   "experiment": "spread, one statement",
+   "median_ms_per_run": {
+    "v1": [
+     34980.6,
+     32838.2
+    ],
+    "er": [
+     335.7,
+     303.1
+    ]
+   },
+   "growth_mb_median_per_run": {
+    "v1": [
+     4.48,
+     4.48
+    ],
+    "er": [
+     4.82,
+     4.82
+    ]
+   },
+   "growth_bytes_first_rep": {
+    "v1": {
+     "og_data.og_node": 0,
+     "og_data.og_edge": 2605056,
+     "og_data.og_adj": 0,
+     "og_data.og_id_alloc": 0,
+     "og_data.n_1": 0,
+     "og_data.e_2": 1826816
+    },
+    "er": {
+     "er.edge": 5439488,
+     "er.n_1": 0
+    }
+   },
+   "load_per_run": [
+    [
+     [
+      "8.92",
+      "9.99",
+      "9.72"
+     ],
+     [
+      "6.95",
+      "9.01",
+      "9.41"
+     ]
+    ],
+    [
+     [
+      "10.42",
+      "8.55",
+      "8.10"
+     ],
+     [
+      "7.72",
+      "7.88",
+      "7.90"
+     ]
+    ]
+   ],
+   "runs": [
+    "std-writes-20261209T065130.json",
+    "std-writes-20261209T071920.json"
+   ]
+  },
+  {
+   "dataset": "std",
+   "experiment": "nodes, row by row",
+   "median_ms_per_run": {
+    "v1": [
+     13801.4,
+     14668.3
+    ],
+    "er": [
+     193.5,
+     162.2
+    ]
+   },
+   "growth_mb_median_per_run": {
+    "v1": [
+     3.78,
+     3.98
+    ],
+    "er": [
+     1.84,
+     1.84
+    ]
+   },
+   "growth_bytes_first_rep": {
+    "v1": {
+     "og_data.og_node": 1966080,
+     "og_data.og_edge": 0,
+     "og_data.og_adj": 0,
+     "og_data.og_id_alloc": 57344,
+     "og_data.n_1": 1941504,
+     "og_data.e_2": 0
+    },
+    "er": {
+     "er.edge": 0,
+     "er.n_1": 1941504
+    }
+   },
+   "load_per_run": [
+    [
+     [
+      "6.95",
+      "9.01",
+      "9.41"
+     ],
+     [
+      "5.60",
+      "8.18",
+      "9.09"
+     ]
+    ],
+    [
+     [
+      "7.72",
+      "7.88",
+      "7.90"
+     ],
+     [
+      "6.44",
+      "7.46",
+      "7.75"
+     ]
+    ]
+   ],
+   "runs": [
+    "std-writes-20261209T065130.json",
+    "std-writes-20261209T071920.json"
+   ]
+  },
+  {
+   "dataset": "std",
+   "experiment": "nodes, one statement",
+   "median_ms_per_run": {
+    "v1": [
+     13568.6,
+     14879.8
+    ],
+    "er": [
+     119.2,
+     107.8
+    ]
+   },
+   "growth_mb_median_per_run": {
+    "v1": [
+     3.49,
+     3.31
+    ],
+    "er": [
+     1.44,
+     1.44
+    ]
+   },
+   "growth_bytes_first_rep": {
+    "v1": {
+     "og_data.og_node": 1974272,
+     "og_data.og_edge": 0,
+     "og_data.og_adj": 0,
+     "og_data.og_id_alloc": 622592,
+     "og_data.n_1": 1499136,
+     "og_data.e_2": 0
+    },
+    "er": {
+     "er.edge": 0,
+     "er.n_1": 1499136
+    }
+   },
+   "load_per_run": [
+    [
+     [
+      "5.60",
+      "8.18",
+      "9.09"
+     ],
+     [
+      "5.40",
+      "7.53",
+      "8.79"
+     ]
+    ],
+    [
+     [
+      "6.44",
+      "7.46",
+      "7.75"
+     ],
+     [
+      "6.31",
+      "7.19",
+      "7.63"
+     ]
+    ]
+   ],
+   "runs": [
+    "std-writes-20261209T065130.json",
+    "std-writes-20261209T071920.json"
+   ]
+  },
+  {
+   "dataset": "std",
+   "experiment": "hub, Cypher UNWIND (v1 only, 1 run)",
+   "v1_ms": [
+    55534.222,
+    33554.364
+   ],
+   "v1_growth_mb": 4.2
+  }
+ ],
+ "roundtrips": [
+  {
+   "label": "legacy",
+   "reps": 1000,
+   "load_start": [
+    "7.61",
+    "7.09",
+    "8.23"
+   ],
+   "read_bolt_records": 1,
+   "read_bolt_summary_has_stats": false,
+   "read": {
+    "sql": 0.242,
+    "cypher": 0.483,
+    "four": 0.871,
+    "og_cypher_run": 0.623,
+    "bolt": 1.978
+   },
+   "write_bolt_records": 0,
+   "write_bolt_summary_has_stats": true,
+   "write": {
+    "cypher": 2.522,
+    "four": 3.313,
+    "og_cypher_run": 2.815,
+    "bolt": 5.49
+   },
+   "load_end": [
+    "7.41",
+    "7.07",
+    "8.19"
+   ]
+  },
+  {
+   "label": "single",
+   "reps": 1000,
+   "load_start": [
+    "7.41",
+    "7.07",
+    "8.19"
+   ],
+   "read_bolt_records": 1,
+   "read_bolt_summary_has_stats": false,
+   "read": {
+    "sql": 0.311,
+    "cypher": 0.627,
+    "four": 1.135,
+    "og_cypher_run": 0.8,
+    "bolt": 1.351
+   },
+   "write_bolt_records": 0,
+   "write_bolt_summary_has_stats": true,
+   "write": {
+    "cypher": 2.589,
+    "four": 3.438,
+    "og_cypher_run": 2.853,
+    "bolt": 3.224
+   },
+   "load_end": [
+    "7.10",
+    "7.02",
+    "8.15"
+   ]
+  },
+  {
+   "label": "legacy",
+   "reps": 1000,
+   "load_start": [
+    "7.10",
+    "7.02",
+    "8.15"
+   ],
+   "read_bolt_records": 1,
+   "read_bolt_summary_has_stats": false,
+   "read": {
+    "sql": 0.247,
+    "cypher": 0.537,
+    "four": 0.923,
+    "og_cypher_run": 0.697,
+    "bolt": 1.949
+   },
+   "write_bolt_records": 0,
+   "write_bolt_summary_has_stats": true,
+   "write": {
+    "cypher": 1.561,
+    "four": 2.155,
+    "og_cypher_run": 1.732,
+    "bolt": 3.912
+   },
+   "load_end": [
+    "6.73",
+    "6.94",
+    "8.11"
+   ]
+  },
+  {
+   "label": "single",
+   "reps": 1000,
+   "load_start": [
+    "6.73",
+    "6.94",
+    "8.11"
+   ],
+   "read_bolt_records": 1,
+   "read_bolt_summary_has_stats": false,
+   "read": {
+    "sql": 0.222,
+    "cypher": 0.453,
+    "four": 0.778,
+    "og_cypher_run": 0.582,
+    "bolt": 0.761
+   },
+   "write_bolt_records": 0,
+   "write_bolt_summary_has_stats": true,
+   "write": {
+    "cypher": 1.617,
+    "four": 2.29,
+    "og_cypher_run": 1.794,
+    "bolt": 2.44
+   },
+   "load_end": [
+    "6.39",
+    "6.86",
+    "8.07"
+   ]
+  },
+  {
+   "label": "legacy",
+   "reps": 1000,
+   "load_start": [
+    "6.39",
+    "6.86",
+    "8.07"
+   ],
+   "read_bolt_records": 1,
+   "read_bolt_summary_has_stats": false,
+   "read": {
+    "sql": 0.212,
+    "cypher": 0.456,
+    "four": 0.762,
+    "og_cypher_run": 0.589,
+    "bolt": 1.362
+   },
+   "write_bolt_records": 0,
+   "write_bolt_summary_has_stats": true,
+   "write": {
+    "cypher": 1.622,
+    "four": 2.225,
+    "og_cypher_run": 1.83,
+    "bolt": 3.631
+   },
+   "load_end": [
+    "5.79",
+    "6.70",
+    "8.00"
+   ]
+  },
+  {
+   "label": "single",
+   "reps": 1000,
+   "load_start": [
+    "5.79",
+    "6.70",
+    "8.00"
+   ],
+   "read_bolt_records": 1,
+   "read_bolt_summary_has_stats": false,
+   "read": {
+    "sql": 0.226,
+    "cypher": 0.435,
+    "four": 0.78,
+    "og_cypher_run": 0.55,
+    "bolt": 0.862
+   },
+   "write_bolt_records": 0,
+   "write_bolt_summary_has_stats": true,
+   "write": {
+    "cypher": 1.777,
+    "four": 2.455,
+    "og_cypher_run": 1.973,
+    "bolt": 2.599
+   },
+   "load_end": [
+    "5.97",
+    "6.68",
+    "7.97"
+   ]
+  }
+ ],
+ "machine": {
+  "cpu": "AMD EPYC 7B12",
+  "cores": 8,
+  "pg": "effective_cache_size=524288 fsync=off jit=on max_wal_size=4096 random_page_cost=4 server_version=16.15 shared_buffers=65536 synchronous_commit=on wal_level=minimal work_mem=4096"
+ },
+ "graphs": {
+  "dense": "50000 nodes, 999784 edges",
+  "size": "20000 nodes, 60000 edges",
+  "std": "20000 nodes, 60000 edges"
+ }
+}

@@ -1,0 +1,355 @@
+{
+ "label": "std",
+ "db": "wr",
+ "started": "2026-12-09T06:32:19",
+ "machine": {
+  "cpu": "AMD EPYC 7B12",
+  "cores": 8,
+  "pg": "effective_cache_size=524288 fsync=off jit=on max_wal_size=4096 random_page_cost=4 server_version=16.15 shared_buffers=65536 synchronous_commit=on wal_level=minimal work_mem=4096"
+ },
+ "key": 7,
+ "reps": 5,
+ "graph": "20000 nodes, 60000 edges",
+ "writes": [
+  {
+   "experiment": "hub, row by row",
+   "rows": 20000,
+   "load": [
+    [
+     "9.33",
+     "11.53",
+     "8.85"
+    ],
+    [
+     "14.85",
+     "11.90",
+     "9.57"
+    ]
+   ],
+   "runs_ms": {
+    "v1": [
+     39561.052,
+     50773.002,
+     46989.984,
+     55543.654,
+     70794.852
+    ],
+    "er": [
+     423.806,
+     696.117,
+     228.039,
+     233.029,
+     969.454
+    ]
+   },
+   "median_ms": {
+    "v1": 50773.0,
+    "er": 423.8
+   },
+   "growth_bytes_first_rep": {
+    "v1": {
+     "og_data.og_node": 0,
+     "og_data.og_edge": 2711552,
+     "og_data.og_adj": 30744576,
+     "og_data.og_id_alloc": 0,
+     "og_data.n_1": 0,
+     "og_data.e_2": 1900544
+    },
+    "er": {
+     "er.edge": 3874816,
+     "er.n_1": 0
+    }
+   },
+   "growth_mb_median": {
+    "v1": 9.48,
+    "er": 3.73
+   }
+  },
+  {
+   "experiment": "hub, one statement",
+   "rows": 20000,
+   "load": [
+    [
+     "14.85",
+     "11.90",
+     "9.57"
+    ],
+    [
+     "7.99",
+     "10.73",
+     "9.83"
+    ]
+   ],
+   "runs_ms": {
+    "v1": [
+     83126.574,
+     52782.526,
+     51894.261,
+     50607.268,
+     42168.876
+    ],
+    "er": [
+     602.529,
+     125.226,
+     371.617,
+     194.917,
+     187.817
+    ]
+   },
+   "median_ms": {
+    "v1": 51894.3,
+    "er": 194.9
+   },
+   "growth_bytes_first_rep": {
+    "v1": {
+     "og_data.og_node": 0,
+     "og_data.og_edge": 2736128,
+     "og_data.og_adj": 32768,
+     "og_data.og_id_alloc": 0,
+     "og_data.n_1": 0,
+     "og_data.e_2": 1941504
+    },
+    "er": {
+     "er.edge": 3940352,
+     "er.n_1": 0
+    }
+   },
+   "growth_mb_median": {
+    "v1": 4.36,
+    "er": 3.76
+   }
+  },
+  {
+   "experiment": "spread, row by row",
+   "rows": 20000,
+   "load": [
+    [
+     "7.99",
+     "10.73",
+     "9.83"
+    ],
+    [
+     "8.92",
+     "9.99",
+     "9.72"
+    ]
+   ],
+   "runs_ms": {
+    "v1": [
+     37427.385,
+     43087.161,
+     44593.146,
+     39899.252,
+     35838.083
+    ],
+    "er": [
+     460.752,
+     1150.049,
+     295.326,
+     458.549,
+     569.68
+    ]
+   },
+   "median_ms": {
+    "v1": 39899.3,
+    "er": 460.8
+   },
+   "growth_bytes_first_rep": {
+    "v1": {
+     "og_data.og_node": 0,
+     "og_data.og_edge": 2424832,
+     "og_data.og_adj": 131072,
+     "og_data.og_id_alloc": 0,
+     "og_data.n_1": 0,
+     "og_data.e_2": 1638400
+    },
+    "er": {
+     "er.edge": 3817472,
+     "er.n_1": 0
+    }
+   },
+   "growth_mb_median": {
+    "v1": 4.04,
+    "er": 3.64
+   }
+  },
+  {
+   "experiment": "spread, one statement",
+   "rows": 20000,
+   "load": [
+    [
+     "8.92",
+     "9.99",
+     "9.72"
+    ],
+    [
+     "6.95",
+     "9.01",
+     "9.41"
+    ]
+   ],
+   "runs_ms": {
+    "v1": [
+     34980.624,
+     48623.488,
+     47873.872,
+     32363.622,
+     31172.536
+    ],
+    "er": [
+     276.198,
+     620.2,
+     304.1,
+     346.04,
+     335.719
+    ]
+   },
+   "median_ms": {
+    "v1": 34980.6,
+    "er": 335.7
+   },
+   "growth_bytes_first_rep": {
+    "v1": {
+     "og_data.og_node": 0,
+     "og_data.og_edge": 2605056,
+     "og_data.og_adj": 0,
+     "og_data.og_id_alloc": 0,
+     "og_data.n_1": 0,
+     "og_data.e_2": 1826816
+    },
+    "er": {
+     "er.edge": 5439488,
+     "er.n_1": 0
+    }
+   },
+   "growth_mb_median": {
+    "v1": 4.48,
+    "er": 4.82
+   }
+  },
+  {
+   "experiment": "nodes, row by row",
+   "rows": 20000,
+   "load": [
+    [
+     "6.95",
+     "9.01",
+     "9.41"
+    ],
+    [
+     "5.60",
+     "8.18",
+     "9.09"
+    ]
+   ],
+   "runs_ms": {
+    "v1": [
+     14181.544,
+     12264.085,
+     13801.409,
+     13637.856,
+     14147.167
+    ],
+    "er": [
+     193.533,
+     176.039,
+     225.718,
+     182.242,
+     227.424
+    ]
+   },
+   "median_ms": {
+    "v1": 13801.4,
+    "er": 193.5
+   },
+   "growth_bytes_first_rep": {
+    "v1": {
+     "og_data.og_node": 1966080,
+     "og_data.og_edge": 0,
+     "og_data.og_adj": 0,
+     "og_data.og_id_alloc": 57344,
+     "og_data.n_1": 1941504,
+     "og_data.e_2": 0
+    },
+    "er": {
+     "er.edge": 0,
+     "er.n_1": 1941504
+    }
+   },
+   "growth_mb_median": {
+    "v1": 3.78,
+    "er": 1.84
+   }
+  },
+  {
+   "experiment": "nodes, one statement",
+   "rows": 20000,
+   "load": [
+    [
+     "5.60",
+     "8.18",
+     "9.09"
+    ],
+    [
+     "5.40",
+     "7.53",
+     "8.79"
+    ]
+   ],
+   "runs_ms": {
+    "v1": [
+     12122.782,
+     13515.583,
+     13568.595,
+     13757.644,
+     16682.075
+    ],
+    "er": [
+     73.48,
+     119.18,
+     127.305,
+     88.09,
+     220.529
+    ]
+   },
+   "median_ms": {
+    "v1": 13568.6,
+    "er": 119.2
+   },
+   "growth_bytes_first_rep": {
+    "v1": {
+     "og_data.og_node": 1974272,
+     "og_data.og_edge": 0,
+     "og_data.og_adj": 0,
+     "og_data.og_id_alloc": 622592,
+     "og_data.n_1": 1499136,
+     "og_data.e_2": 0
+    },
+    "er": {
+     "er.edge": 0,
+     "er.n_1": 1499136
+    }
+   },
+   "growth_mb_median": {
+    "v1": 3.49,
+    "er": 1.44
+   }
+  },
+  {
+   "experiment": "hub, Cypher UNWIND (v1 only, 1 run)",
+   "rows": 20000,
+   "runs_ms": {
+    "v1": [
+     55534.222
+    ]
+   },
+   "growth_mb": 4.2,
+   "load": [
+    "7.53",
+    "7.69",
+    "8.77"
+   ]
+  }
+ ],
+ "finished": "2026-12-09T06:51:30"
+}

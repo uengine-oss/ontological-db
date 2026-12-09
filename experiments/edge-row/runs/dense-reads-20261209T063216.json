@@ -1,0 +1,474 @@
+{
+ "label": "dense",
+ "db": "dense",
+ "started": "2026-12-09T06:28:49",
+ "machine": {
+  "cpu": "AMD EPYC 7B12",
+  "cores": 8,
+  "pg": "effective_cache_size=524288 fsync=off jit=on max_wal_size=4096 random_page_cost=4 server_version=16.15 shared_buffers=65536 synchronous_commit=on wal_level=minimal work_mem=4096"
+ },
+ "key": 7,
+ "reps": 5,
+ "graph": "50000 nodes, 999784 edges",
+ "reads": [
+  {
+   "query": "1-hop",
+   "cypher": "MATCH (a:P {p_id: 7})-[:K]->(c:P) RETURN c.p_id",
+   "rows": 20,
+   "load": [
+    [
+     "8.32",
+     "10.60",
+     "7.82"
+    ],
+    [
+     "8.32",
+     "10.60",
+     "7.82"
+    ]
+   ],
+   "median_ms": {
+    "v1_cypher": 2.549,
+    "v1_sql": 1.474,
+    "er_sql": 0.82
+   },
+   "runs_ms": {
+    "v1_cypher": [
+     2.564,
+     3.14,
+     2.218,
+     2.549,
+     2.49
+    ],
+    "v1_sql": [
+     2.018,
+     1.475,
+     1.281,
+     1.474,
+     1.372
+    ],
+    "er_sql": [
+     1.268,
+     0.84,
+     0.803,
+     0.753,
+     0.82
+    ]
+   },
+   "sql": {
+    "v1_cypher": "SELECT * FROM og_cypher('g', $q$MATCH (a:P {p_id: 7})-[:K]->(c:P) RETURN c.p_id$q$)",
+    "v1_sql": "SELECT jsonb_build_object('c.p_id', t.c0) AS row FROM (\nSELECT to_jsonb(n2.p_p_id) AS c0 FROM og_data.v_1 n1\n  CROSS JOIN LATERAL (SELECT u.nbr, u.eid FROM og_data.og_adj adj3, LATERAL unnest(adj3.nbr, adj3.eid) AS u(nbr, eid) WHERE adj3.src = n1.id AND adj3.dir = 'o'::\"char\" AND adj3.etype = ANY(ARRAY[2]::int4[])) u4\n  CROSS JOIN og_data.v_1 n2\n WHERE n1.p_p_id = 7\n   AND n2.id = u4.nbr\n) t",
+    "er_sql": "SELECT jsonb_build_object('c.p_id', t.c0) AS row FROM (\nSELECT to_jsonb(n1.p_p_id) AS c0 FROM er.n_1 n0\n  JOIN er.edge e1 ON e1.src = n0.id AND e1.type = ANY(ARRAY[2]::int4[])\n  JOIN er.n_1 n1 ON n1.id = e1.dst\n WHERE n0.p_p_id = 7\n) t"
+   }
+  },
+  {
+   "query": "2-hop",
+   "cypher": "MATCH (a:P {p_id: 7})-[:K]->(:P)-[:K]->(c:P) RETURN c.p_id",
+   "rows": 400,
+   "load": [
+    [
+     "8.32",
+     "10.60",
+     "7.82"
+    ],
+    [
+     "8.32",
+     "10.60",
+     "7.82"
+    ]
+   ],
+   "median_ms": {
+    "v1_cypher": 12.847,
+    "v1_sql": 11.732,
+    "er_sql": 7.385,
+    "v1_sql_noseq": 10.743
+   },
+   "runs_ms": {
+    "v1_cypher": [
+     14.464,
+     12.847,
+     11.939,
+     22.2,
+     11.385
+    ],
+    "v1_sql": [
+     9.65,
+     9.854,
+     16.97,
+     12.997,
+     11.732
+    ],
+    "er_sql": [
+     7.385,
+     6.259,
+     17.333,
+     6.904,
+     8.865
+    ],
+    "v1_sql_noseq": [
+     9.474,
+     9.501,
+     23.184,
+     10.914,
+     10.743
+    ]
+   },
+   "sql": {
+    "v1_cypher": "SELECT * FROM og_cypher('g', $q$MATCH (a:P {p_id: 7})-[:K]->(:P)-[:K]->(c:P) RETURN c.p_id$q$)",
+    "v1_sql": "SELECT jsonb_build_object('c.p_id', t.c0) AS row FROM (\nSELECT to_jsonb(n5.p_p_id) AS c0 FROM og_data.v_1 n1\n  CROSS JOIN LATERAL (SELECT u.nbr, u.eid FROM og_data.og_adj adj3, LATERAL unnest(adj3.nbr, adj3.eid) AS u(nbr, eid) WHERE adj3.src = n1.id AND adj3.dir = 'o'::\"char\" AND adj3.etype = ANY(ARRAY[2]::int4[])) u4\n  CROSS JOIN og_data.v_1 n2\n  CROSS JOIN LATERAL (SELECT u.nbr, u.eid FROM og_data.og_adj adj6, LATERAL unnest(adj6.nbr, adj6.eid) AS u(nbr, eid) WHERE adj6.src = n2.id AND adj6.dir = 'o'::\"char\" AND adj6.etype = ANY(ARRAY[2]::int4[])) u7\n  CROSS JOIN og_data.v_1 n5\n WHERE n1.p_p_id = 7\n   AND n2.id = u4.nbr\n   AND n5.id = u7.nbr\n   AND u7.eid <> u4.eid\n) t",
+    "er_sql": "SELECT jsonb_build_object('c.p_id', t.c0) AS row FROM (\nSELECT to_jsonb(n2.p_p_id) AS c0 FROM er.n_1 n0\n  JOIN er.edge e1 ON e1.src = n0.id AND e1.type = ANY(ARRAY[2]::int4[])\n  JOIN er.n_1 n1 ON n1.id = e1.dst\n  JOIN er.edge e2 ON e2.src = n1.id AND e2.type = ANY(ARRAY[2]::int4[])\n  JOIN er.n_1 n2 ON n2.id = e2.dst\n WHERE n0.p_p_id = 7\n   AND e2.id <> e1.id\n) t",
+    "v1_sql_noseq": [
+     "SET enable_seqscan = off",
+     "SELECT jsonb_build_object('c.p_id', t.c0) AS row FROM (\nSELECT to_jsonb(n5.p_p_id) AS c0 FROM og_data.v_1 n1\n  CROSS JOIN LATERAL (SELECT u.nbr, u.eid FROM og_data.og_adj adj3, LATERAL unnest(adj3.nbr, adj3.eid) AS u(nbr, eid) WHERE adj3.src = n1.id AND adj3.dir = 'o'::\"char\" AND adj3.etype = ANY(ARRAY[2]::int4[])) u4\n  CROSS JOIN og_data.v_1 n2\n  CROSS JOIN LATERAL (SELECT u.nbr, u.eid FROM og_data.og_adj adj6, LATERAL unnest(adj6.nbr, adj6.eid) AS u(nbr, eid) WHERE adj6.src = n2.id AND adj6.dir = 'o'::\"char\" AND adj6.etype = ANY(ARRAY[2]::int4[])) u7\n  CROSS JOIN og_data.v_1 n5\n WHERE n1.p_p_id = 7\n   AND n2.id = u4.nbr\n   AND n5.id = u7.nbr\n   AND u7.eid <> u4.eid\n) t",
+     "RESET enable_seqscan"
+    ]
+   }
+  },
+  {
+   "query": "3-hop",
+   "cypher": "MATCH (a:P {p_id: 7})-[:K]->(:P)-[:K]->(:P)-[:K]->(c:P) RETURN c.p_id",
+   "rows": 7995,
+   "load": [
+    [
+     "8.32",
+     "10.60",
+     "7.82"
+    ],
+    [
+     "10.35",
+     "10.93",
+     "7.97"
+    ]
+   ],
+   "median_ms": {
+    "v1_cypher": 746.7,
+    "v1_sql": 662.048,
+    "er_sql": 119.86,
+    "v1_sql_noseq": 762.132
+   },
+   "runs_ms": {
+    "v1_cypher": [
+     580.795,
+     409.91,
+     859.62,
+     746.7,
+     1106.98
+    ],
+    "v1_sql": [
+     363.156,
+     428.966,
+     924.164,
+     662.048,
+     910.293
+    ],
+    "er_sql": [
+     97.76,
+     82.761,
+     187.936,
+     188.14,
+     119.86
+    ],
+    "v1_sql_noseq": [
+     398.464,
+     834.902,
+     762.132,
+     989.029,
+     715.299
+    ]
+   },
+   "sql": {
+    "v1_cypher": "SELECT * FROM og_cypher('g', $q$MATCH (a:P {p_id: 7})-[:K]->(:P)-[:K]->(:P)-[:K]->(c:P) RETURN c.p_id$q$)",
+    "v1_sql": "SELECT jsonb_build_object('c.p_id', t.c0) AS row FROM (\nSELECT to_jsonb(n8.p_p_id) AS c0 FROM og_data.v_1 n1\n  CROSS JOIN LATERAL (SELECT u.nbr, u.eid FROM og_data.og_adj adj3, LATERAL unnest(adj3.nbr, adj3.eid) AS u(nbr, eid) WHERE adj3.src = n1.id AND adj3.dir = 'o'::\"char\" AND adj3.etype = ANY(ARRAY[2]::int4[])) u4\n  CROSS JOIN og_data.v_1 n2\n  CROSS JOIN LATERAL (SELECT u.nbr, u.eid FROM og_data.og_adj adj6, LATERAL unnest(adj6.nbr, adj6.eid) AS u(nbr, eid) WHERE adj6.src = n2.id AND adj6.dir = 'o'::\"char\" AND adj6.etype = ANY(ARRAY[2]::int4[])) u7\n  CROSS JOIN og_data.v_1 n5\n  CROSS JOIN LATERAL (SELECT u.nbr, u.eid FROM og_data.og_adj adj9, LATERAL unnest(adj9.nbr, adj9.eid) AS u(nbr, eid) WHERE adj9.src = n5.id AND adj9.dir = 'o'::\"char\" AND adj9.etype = ANY(ARRAY[2]::int4[])) u10\n  CROSS JOIN og_data.v_1 n8\n WHERE n1.p_p_id = 7\n   AND n2.id = u4.nbr\n   AND n5.id = u7.nbr\n   AND u7.eid <> u4.eid\n   AND n8.id = u10.nbr\n   AND u10.eid <> u4.eid\n   AND u10.eid <> u7.eid\n) t",
+    "er_sql": "SELECT jsonb_build_object('c.p_id', t.c0) AS row FROM (\nSELECT to_jsonb(n3.p_p_id) AS c0 FROM er.n_1 n0\n  JOIN er.edge e1 ON e1.src = n0.id AND e1.type = ANY(ARRAY[2]::int4[])\n  JOIN er.n_1 n1 ON n1.id = e1.dst\n  JOIN er.edge e2 ON e2.src = n1.id AND e2.type = ANY(ARRAY[2]::int4[])\n  JOIN er.n_1 n2 ON n2.id = e2.dst\n  JOIN er.edge e3 ON e3.src = n2.id AND e3.type = ANY(ARRAY[2]::int4[])\n  JOIN er.n_1 n3 ON n3.id = e3.dst\n WHERE n0.p_p_id = 7\n   AND e2.id <> e1.id\n   AND e3.id <> e1.id\n   AND e3.id <> e2.id\n) t",
+    "v1_sql_noseq": [
+     "SET enable_seqscan = off",
+     "SELECT jsonb_build_object('c.p_id', t.c0) AS row FROM (\nSELECT to_jsonb(n8.p_p_id) AS c0 FROM og_data.v_1 n1\n  CROSS JOIN LATERAL (SELECT u.nbr, u.eid FROM og_data.og_adj adj3, LATERAL unnest(adj3.nbr, adj3.eid) AS u(nbr, eid) WHERE adj3.src = n1.id AND adj3.dir = 'o'::\"char\" AND adj3.etype = ANY(ARRAY[2]::int4[])) u4\n  CROSS JOIN og_data.v_1 n2\n  CROSS JOIN LATERAL (SELECT u.nbr, u.eid FROM og_data.og_adj adj6, LATERAL unnest(adj6.nbr, adj6.eid) AS u(nbr, eid) WHERE adj6.src = n2.id AND adj6.dir = 'o'::\"char\" AND adj6.etype = ANY(ARRAY[2]::int4[])) u7\n  CROSS JOIN og_data.v_1 n5\n  CROSS JOIN LATERAL (SELECT u.nbr, u.eid FROM og_data.og_adj adj9, LATERAL unnest(adj9.nbr, adj9.eid) AS u(nbr, eid) WHERE adj9.src = n5.id AND adj9.dir = 'o'::\"char\" AND adj9.etype = ANY(ARRAY[2]::int4[])) u10\n  CROSS JOIN og_data.v_1 n8\n WHERE n1.p_p_id = 7\n   AND n2.id = u4.nbr\n   AND n5.id = u7.nbr\n   AND u7.eid <> u4.eid\n   AND n8.id = u10.nbr\n   AND u10.eid <> u4.eid\n   AND u10.eid <> u7.eid\n) t",
+     "RESET enable_seqscan"
+    ]
+   }
+  },
+  {
+   "query": "reach 4",
+   "cypher": "MATCH (a:P {p_id: 7})-[:K*1..4]->(b:P) RETURN count(DISTINCT b.p_id) AS n",
+   "rows": 1,
+   "load": [
+    [
+     "10.88",
+     "11.03",
+     "8.02"
+    ],
+    [
+     "11.55",
+     "11.16",
+     "8.11"
+    ]
+   ],
+   "median_ms": {
+    "v1_cypher": 526.646,
+    "v1_sql": 547.723,
+    "er_sql": 445.6,
+    "er_cte": 917.633
+   },
+   "runs_ms": {
+    "v1_cypher": [
+     720.322,
+     502.613,
+     474.626,
+     671.574,
+     526.646
+    ],
+    "v1_sql": [
+     1053.49,
+     335.357,
+     531.19,
+     550.007,
+     547.723
+    ],
+    "er_sql": [
+     411.238,
+     445.6,
+     568.596,
+     688.854,
+     358.819
+    ],
+    "er_cte": [
+     917.633,
+     954.188,
+     1400.939,
+     608.309,
+     655.664
+    ]
+   },
+   "sql": {
+    "v1_cypher": "SELECT * FROM og_cypher('g', $q$MATCH (a:P {p_id: 7})-[:K*1..4]->(b:P) RETURN count(DISTINCT b.p_id) AS n$q$)",
+    "v1_sql": "SELECT jsonb_build_object('n', t.c0) AS row FROM (\nSELECT count(DISTINCT n2.p_p_id) AS c0 FROM og_data.v_1 n1\n  CROSS JOIN LATERAL og_reach(n1.id, ARRAY[2]::int4[], 'o'::\"char\", 1, 4) vl3\n  CROSS JOIN og_data.v_1 n2\n WHERE n1.p_p_id = 7\n   AND n2.id = vl3.node\n) t",
+    "er_sql": "SELECT jsonb_build_object('n', t.c0) AS row FROM (\nSELECT count(DISTINCT n2.p_p_id) AS c0 FROM er.n_1 n1\n  CROSS JOIN LATERAL er.reach(n1.id, ARRAY[2]::int4[], 'o'::\"char\", 1, 4) vl3\n  JOIN er.n_1 n2 ON n2.id = vl3.node\n WHERE n1.p_p_id = 7\n) t",
+    "er_cte": "SELECT jsonb_build_object('n', t.c0) AS row FROM (\nSELECT count(DISTINCT n2.p_p_id) AS c0 FROM er.n_1 n1\n  CROSS JOIN LATERAL er.reach_sql(n1.id, ARRAY[2]::int4[], 1, 4) vl3\n  JOIN er.n_1 n2 ON n2.id = vl3.node\n WHERE n1.p_p_id = 7\n) t"
+   },
+   "v1_walk": "og_reach"
+  },
+  {
+   "query": "reach 6",
+   "cypher": "MATCH (a:P {p_id: 7})-[:K*1..6]->(b:P) RETURN count(DISTINCT b.p_id) AS n",
+   "rows": 1,
+   "load": [
+    [
+     "12.25",
+     "11.33",
+     "8.22"
+    ],
+    [
+     "11.32",
+     "11.18",
+     "8.23"
+    ]
+   ],
+   "median_ms": {
+    "v1_cypher": 358.602,
+    "v1_sql": 308.221,
+    "er_sql": 737.395,
+    "er_cte": 1961.107
+   },
+   "runs_ms": {
+    "v1_cypher": [
+     243.004,
+     364.399,
+     358.602,
+     242.113,
+     370.339
+    ],
+    "v1_sql": [
+     254.315,
+     386.539,
+     308.221,
+     262.279,
+     386.134
+    ],
+    "er_sql": [
+     696.516,
+     720.488,
+     1001.418,
+     737.395,
+     1069.516
+    ],
+    "er_cte": [
+     1947.06,
+     1761.821,
+     2610.913,
+     1961.107,
+     2472.082
+    ]
+   },
+   "sql": {
+    "v1_cypher": "SELECT * FROM og_cypher('g', $q$MATCH (a:P {p_id: 7})-[:K*1..6]->(b:P) RETURN count(DISTINCT b.p_id) AS n$q$)",
+    "v1_sql": "SELECT jsonb_build_object('n', t.c0) AS row FROM (\nSELECT count(DISTINCT n2.p_p_id) AS c0 FROM og_data.v_1 n1\n  CROSS JOIN LATERAL og_reach(n1.id, ARRAY[2]::int4[], 'o'::\"char\", 1, 6) vl3\n  CROSS JOIN og_data.v_1 n2\n WHERE n1.p_p_id = 7\n   AND n2.id = vl3.node\n) t",
+    "er_sql": "SELECT jsonb_build_object('n', t.c0) AS row FROM (\nSELECT count(DISTINCT n2.p_p_id) AS c0 FROM er.n_1 n1\n  CROSS JOIN LATERAL er.reach(n1.id, ARRAY[2]::int4[], 'o'::\"char\", 1, 6) vl3\n  JOIN er.n_1 n2 ON n2.id = vl3.node\n WHERE n1.p_p_id = 7\n) t",
+    "er_cte": "SELECT jsonb_build_object('n', t.c0) AS row FROM (\nSELECT count(DISTINCT n2.p_p_id) AS c0 FROM er.n_1 n1\n  CROSS JOIN LATERAL er.reach_sql(n1.id, ARRAY[2]::int4[], 1, 6) vl3\n  JOIN er.n_1 n2 ON n2.id = vl3.node\n WHERE n1.p_p_id = 7\n) t"
+   },
+   "v1_walk": "og_reach"
+  },
+  {
+   "query": "reach 8",
+   "cypher": "MATCH (a:P {p_id: 7})-[:K*1..8]->(b:P) RETURN count(DISTINCT b.p_id) AS n",
+   "rows": 1,
+   "load": [
+    [
+     "11.12",
+     "11.14",
+     "8.25"
+    ],
+    [
+     "16.28",
+     "12.87",
+     "9.07"
+    ]
+   ],
+   "median_ms": {
+    "v1_cypher": 439.42,
+    "v1_sql": 495.658,
+    "er_sql": 1484.913,
+    "er_cte": 5014.448
+   },
+   "runs_ms": {
+    "v1_cypher": [
+     439.42,
+     1294.966,
+     1478.683,
+     219.818,
+     218.1
+    ],
+    "v1_sql": [
+     495.658,
+     884.91,
+     1529.968,
+     237.406,
+     262.624
+    ],
+    "er_sql": [
+     1803.262,
+     1484.913,
+     2814.112,
+     750.118,
+     686.95
+    ],
+    "er_cte": [
+     15906.109,
+     14361.083,
+     5014.448,
+     3546.597,
+     4646.634
+    ]
+   },
+   "sql": {
+    "v1_cypher": "SELECT * FROM og_cypher('g', $q$MATCH (a:P {p_id: 7})-[:K*1..8]->(b:P) RETURN count(DISTINCT b.p_id) AS n$q$)",
+    "v1_sql": "SELECT jsonb_build_object('n', t.c0) AS row FROM (\nSELECT count(DISTINCT n2.p_p_id) AS c0 FROM og_data.v_1 n1\n  CROSS JOIN LATERAL og_reach(n1.id, ARRAY[2]::int4[], 'o'::\"char\", 1, 8) vl3\n  CROSS JOIN og_data.v_1 n2\n WHERE n1.p_p_id = 7\n   AND n2.id = vl3.node\n) t",
+    "er_sql": "SELECT jsonb_build_object('n', t.c0) AS row FROM (\nSELECT count(DISTINCT n2.p_p_id) AS c0 FROM er.n_1 n1\n  CROSS JOIN LATERAL er.reach(n1.id, ARRAY[2]::int4[], 'o'::\"char\", 1, 8) vl3\n  JOIN er.n_1 n2 ON n2.id = vl3.node\n WHERE n1.p_p_id = 7\n) t",
+    "er_cte": "SELECT jsonb_build_object('n', t.c0) AS row FROM (\nSELECT count(DISTINCT n2.p_p_id) AS c0 FROM er.n_1 n1\n  CROSS JOIN LATERAL er.reach_sql(n1.id, ARRAY[2]::int4[], 1, 8) vl3\n  JOIN er.n_1 n2 ON n2.id = vl3.node\n WHERE n1.p_p_id = 7\n) t"
+   },
+   "v1_walk": "og_reach"
+  },
+  {
+   "query": "trail 3",
+   "cypher": "MATCH p=(a:P {p_id: 7})-[:K*3..3]->(b:P) RETURN p, b.p_id",
+   "rows": 7995,
+   "load": [
+    [
+     "16.28",
+     "12.87",
+     "9.07"
+    ],
+    [
+     "15.38",
+     "12.74",
+     "9.05"
+    ]
+   ],
+   "median_ms": {
+    "v1_cypher": 134.374,
+    "v1_sql": 79.284,
+    "er_sql": 87.416
+   },
+   "runs_ms": {
+    "v1_cypher": [
+     134.374,
+     128.221,
+     154.953,
+     114.782,
+     143.442
+    ],
+    "v1_sql": [
+     90.235,
+     79.284,
+     75.808,
+     112.66,
+     73.909
+    ],
+    "er_sql": [
+     87.416,
+     115.963,
+     68.221,
+     111.792,
+     77.804
+    ]
+   },
+   "sql": {
+    "v1_cypher": "SELECT * FROM og_cypher('g', $q$MATCH p=(a:P {p_id: 7})-[:K*3..3]->(b:P) RETURN p, b.p_id$q$)",
+    "v1_sql": "SELECT jsonb_build_object('p', t.c0, 'b.p_id', t.c1) AS row FROM (\nSELECT jsonb_build_array(to_jsonb(vl3.path)) AS c0, to_jsonb(n2.p_p_id) AS c1 FROM og_data.v_1 n1\n  CROSS JOIN LATERAL og_vlp(n1.id, ARRAY[2]::int4[], 'o'::\"char\", 3, 3) vl3\n  CROSS JOIN og_data.v_1 n2\n WHERE n1.p_p_id = 7\n   AND n2.id = vl3.node\n) t",
+    "er_sql": "SELECT jsonb_build_object('p', t.c0, 'b.p_id', t.c1) AS row FROM (\nSELECT jsonb_build_array(to_jsonb(vl3.path)) AS c0, to_jsonb(n2.p_p_id) AS c1 FROM er.n_1 n1\n  CROSS JOIN LATERAL er.trails(n1.id, ARRAY[2]::int4[], 3, 3) vl3\n  JOIN er.n_1 n2 ON n2.id = vl3.node\n WHERE n1.p_p_id = 7\n) t"
+   },
+   "v1_walk": "og_vlp"
+  },
+  {
+   "query": "trail 4",
+   "cypher": "MATCH p=(a:P {p_id: 7})-[:K*4..4]->(b:P) RETURN p, b.p_id",
+   "rows": 159873,
+   "load": [
+    [
+     "15.03",
+     "12.71",
+     "9.06"
+    ],
+    [
+     "9.71",
+     "11.64",
+     "8.87"
+    ]
+   ],
+   "median_ms": {
+    "v1_cypher": 2182.05,
+    "v1_sql": 1472.81,
+    "er_sql": 1588.167
+   },
+   "runs_ms": {
+    "v1_cypher": [
+     2158.951,
+     2518.718,
+     2182.05,
+     2323.563,
+     2044.847
+    ],
+    "v1_sql": [
+     1479.61,
+     1421.384,
+     1451.963,
+     1472.81,
+     1801.629
+    ],
+    "er_sql": [
+     1709.551,
+     1587.473,
+     2089.959,
+     1472.742,
+     1588.167
+    ]
+   },
+   "sql": {
+    "v1_cypher": "SELECT * FROM og_cypher('g', $q$MATCH p=(a:P {p_id: 7})-[:K*4..4]->(b:P) RETURN p, b.p_id$q$)",
+    "v1_sql": "SELECT jsonb_build_object('p', t.c0, 'b.p_id', t.c1) AS row FROM (\nSELECT jsonb_build_array(to_jsonb(vl3.path)) AS c0, to_jsonb(n2.p_p_id) AS c1 FROM og_data.v_1 n1\n  CROSS JOIN LATERAL og_vlp(n1.id, ARRAY[2]::int4[], 'o'::\"char\", 4, 4) vl3\n  CROSS JOIN og_data.v_1 n2\n WHERE n1.p_p_id = 7\n   AND n2.id = vl3.node\n) t",
+    "er_sql": "SELECT jsonb_build_object('p', t.c0, 'b.p_id', t.c1) AS row FROM (\nSELECT jsonb_build_array(to_jsonb(vl3.path)) AS c0, to_jsonb(n2.p_p_id) AS c1 FROM er.n_1 n1\n  CROSS JOIN LATERAL er.trails(n1.id, ARRAY[2]::int4[], 4, 4) vl3\n  JOIN er.n_1 n2 ON n2.id = vl3.node\n WHERE n1.p_p_id = 7\n) t"
+   },
+   "v1_walk": "og_vlp"
+  }
+ ],
+ "finished": "2026-12-09T06:32:16"
+}

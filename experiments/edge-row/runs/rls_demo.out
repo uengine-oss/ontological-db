@@ -1,0 +1,21 @@
+psql:g1/src/experiments/edge-row/rls_demo.sql:57: NOTICE:  policy "og_policy" for relation "og_data.n_1" does not exist, skipping
+start node p_id 7
+1 hop   expected   9116
+1 hop   prototype  9116
+1 hop   v1         9116
+reach<=6 without any policy           1066
+reach<=6 expected                     175
+reach<=6 prototype (visible_only)     175   hidden nodes in it: 0
+reach<=6 prototype (edge policy only) 815
+reach<=6 v1 og_cypher                 183
+PASS prototype: node and edge policies hold for 1 hop and for the walk
+start node p_id 14
+1 hop   expected   6301
+1 hop   prototype  6301
+1 hop   v1         6301,18919
+reach<=6 without any policy           1062
+reach<=6 expected                     77
+reach<=6 prototype (visible_only)     77   hidden nodes in it: 0
+reach<=6 prototype (edge policy only) 468
+reach<=6 v1 og_cypher                 452
+PASS prototype: node and edge policies hold for 1 hop and for the walk
