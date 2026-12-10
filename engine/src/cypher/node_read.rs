@@ -23,6 +23,17 @@
 //! transaction that changed this graph's schema is used only in that
 //! transaction: the version is a sequence and does not roll back, while the
 //! columns it names might.
+//!
+//! The version passed in is only a hint: the functions are callable by
+//! anyone, by hand, with any number. A statement is filed under the version
+//! read from the sequence just before the catalog was read to write it —
+//! never under the argument — so an argument can choose which honestly filed
+//! statement it gets, but cannot make one look fresh for a version it was
+//! not written under (which would leave every later reader in the backend,
+//! of whatever role, with a statement from before the next schema change).
+//! The argument matching a kept statement is the hot path: a hash lookup, no
+//! catalog read. Anything else reads the current version and answers from
+//! the catalog as it is now.
 
 use pgrx::pg_sys;
 use pgrx::prelude::*;
@@ -65,8 +76,9 @@ fn usable(epoch: i64, xid: Option<pg_sys::TransactionId>, want: i64) -> bool {
         }
 }
 
-/// The statement text for (tid, prop), from the catalog as of `epoch`, and
-/// the transaction it is confined to. Runs inside an SPI connection.
+/// The statement text for (tid, prop), from the catalog as it is now —
+/// `epoch` is the schema version read before it — and the transaction it is
+/// confined to. Runs inside an SPI connection.
 fn reader_sql(tid: i32, prop: Option<&str>, epoch: i64) -> (String, Option<pg_sys::TransactionId>) {
     TYPES.with(|cell| {
         let fresh = cell.borrow().get(&tid).is_some_and(|i| usable(i.epoch, i.xid, epoch));
@@ -128,22 +140,32 @@ unsafe fn read(id: i64, tid: i32, prop: Option<String>, epoch: i64) -> Option<pg
     let key = (tid, prop);
     let plan = READERS.with(|cell| {
         let mut m = cell.borrow_mut();
-        let fresh = m.get(&key).is_some_and(|r| usable(r.epoch, r.xid, epoch));
-        if !fresh {
-            if let Some(old) = m.remove(&key) {
-                pg_sys::SPI_freeplan(old.plan);
-            }
-            // One statement per (type, property) a query reads: bounded in
-            // practice, but a caller could name properties without end.
-            if m.len() >= 4096 {
-                for (_, r) in m.drain() {
-                    pg_sys::SPI_freeplan(r.plan);
-                }
-            }
-            let r = prepare_reader(key.0, key.1.as_deref(), epoch);
-            m.insert(key.clone(), r);
+        // Hot path: the compiled SQL's version is the one the kept statement
+        // was written under.
+        if let Some(r) = m.get(&key).filter(|r| usable(r.epoch, r.xid, epoch)) {
+            return r.plan;
         }
-        m.get(&key).expect("inserted above").plan
+        // Otherwise the argument is not trusted: what counts is the version
+        // the catalog is at now, read before the catalog itself so that a
+        // statement is never filed under a later version than it saw.
+        let now = super::schema_epoch();
+        if let Some(r) = m.get(&key).filter(|r| usable(r.epoch, r.xid, now)) {
+            return r.plan;
+        }
+        if let Some(old) = m.remove(&key) {
+            pg_sys::SPI_freeplan(old.plan);
+        }
+        // One statement per (type, property) a query reads: bounded in
+        // practice, but a caller could name properties without end.
+        if m.len() >= 4096 {
+            for (_, r) in m.drain() {
+                pg_sys::SPI_freeplan(r.plan);
+            }
+        }
+        let r = prepare_reader(key.0, key.1.as_deref(), now);
+        let plan = r.plan;
+        m.insert(key.clone(), r);
+        plan
     });
     let mut values = [pg_sys::Datum::from(id)];
     let nulls = [b' ' as std::ffi::c_char];

@@ -96,6 +96,9 @@ GRANT SELECT ON src30 TO og_t30_reader;
 SELECT (r->>'i')::int8 AS ann FROM og_cypher('h', $$MATCH (n:Person {name:'ann'}) RETURN id(n) AS i$$) r \gset
 SELECT (r->>'i')::int8 AS s2 FROM og_cypher('h', $$MATCH (n:Secret {name:'s2'}) RETURN id(n) AS i$$) r \gset
 SELECT (r->>'i')::int8 AS car1 FROM og_cypher('h', $$MATCH (n:Car {model:'m1'}) RETURN id(n) AS i$$) r \gset
+SELECT (r->>'i')::int8 AS s1 FROM og_cypher('h', $$MATCH (n:Secret {name:'s1'}) RETURN id(n) AS i$$) r \gset
+SELECT type_id AS ptid FROM og_catalog.type WHERE name = 'Person' \gset
+SELECT type_id AS stid FROM og_catalog.type WHERE name = 'Secret' \gset
 
 CREATE TABLE t30_q (label text PRIMARY KEY, q text, as_of timestamptz);
 INSERT INTO t30_q VALUES
@@ -177,6 +180,28 @@ SELECT pg_temp.same('reader count', t30_run('MATCH (h:Hub {key: 1})-[:K]->(m) RE
 SELECT pg_temp.same('reader by id', t30_run(format('MATCH (n) WHERE id(n) = %s RETURN n', :s2)), '{}');
 SELECT pg_temp.same('reader traversal', t30_run('MATCH (h:Hub {key: 1})-[:K*]->(m) WHERE m:Secret RETURN DISTINCT m.name AS n'),
     ARRAY['{"n": "s1"}']);
+-- The functions are callable by hand, with any id and type: they answer
+-- what og_node_json(id) answers the same role, or NULL — never a hidden row.
+SELECT last_value AS ep FROM og_catalog.schema_version_seq \gset
+SELECT pg_temp.same('direct: hidden node', ARRAY[
+        coalesce(og__node_json(:s2, :stid, :ep)::text, 'NULL'),
+        coalesce(og__node_prop(:s2, :stid, 'name', :ep)::text, 'NULL'),
+        coalesce(og_node_json(:s2)::text, 'NULL')],
+    ARRAY['NULL', 'NULL', 'NULL']);
+SELECT pg_temp.same('direct: hidden node, another type', ARRAY[
+        coalesce(og__node_json(:s2, :ptid, :ep)::text, 'NULL'),
+        coalesce(og__node_prop(:s2, :ptid, 'name', :ep)::text, 'NULL'),
+        coalesce(og__node_json(:s2, 999999, :ep)::text, 'NULL'),
+        coalesce(og__node_prop(:s2, 999999, 'name', :ep)::text, 'NULL')],
+    ARRAY['NULL', 'NULL', 'NULL', 'NULL']);
+SELECT pg_temp.same('direct: visible node', ARRAY[og__node_json(:s1, :stid, :ep)::text, og__node_prop(:s1, :stid, 'name', :ep)::text],
+    ARRAY[og_node_json(:s1)::text, (og_node_json(:s1) -> 'name')::text]);
+SELECT pg_temp.same('direct: visible node, wrong type', ARRAY[
+        coalesce(og__node_json(:s1, :ptid, :ep)::text, 'NULL'),
+        coalesce(og__node_prop(:s1, :ptid, 'name', :ep)::text, 'NULL'),
+        coalesce(og__node_json(:ann, :stid, :ep)::text, 'NULL'),
+        coalesce(og__node_json(:s1, 999999, :ep)::text, 'NULL')],
+    ARRAY['NULL', 'NULL', 'NULL', og_node_json(:s1)::text]);
 RESET ROLE;
 
 \echo '=== schema changes reach the kept statements ==='
@@ -202,6 +227,31 @@ SELECT pg_temp.same('after rollback', t30_run($q$MATCH (h:Hub {key: 1})-[:K]->(m
            AND id IN (SELECT dst FROM og_data.og_edge WHERE src = (SELECT id FROM og_data."Hub" WHERE p_key = 1))));
 SELECT og_cypher('h', $$MATCH (z:Person {name:'zed'}) DETACH DELETE z$$);
 
+\echo '=== the version passed in is not trusted ==='
+-- og__node_* are callable by anyone with any version. Called by hand with the
+-- version the next schema change will have (or with 0), they must not leave
+-- a statement written from today's catalog filed under that version: after
+-- the change, compiled SQL passes it and would read 'shade' from __ext only
+-- (the column it moved to unseen) — in this backend, for every role.
+-- How far one declaration advances the version, measured on a throwaway:
+SELECT last_value AS v0 FROM og_catalog.schema_version_seq \gset
+SELECT og_add_property('h', 'Person', 'probe', 'string');
+SELECT last_value - :v0 AS step, last_value AS v1 FROM og_catalog.schema_version_seq \gset
+SELECT og__node_prop(:ann, :ptid, 'shade', :v1 + :step) AS spoof1, og__node_json(:ann, :ptid, :v1 + :step) AS spoof2;
+SELECT og__node_prop(:ann, :ptid, 'nick', 0) AS spoof3, og__node_json(:ann, :ptid, 0) AS spoof4;
+SELECT og_add_property('h', 'Person', 'shade', 'string');
+-- (Otherwise the checks below would prove nothing.)
+SELECT pg_temp.same('the declaration lands on the spoofed version',
+    ARRAY[(SELECT last_value FROM og_catalog.schema_version_seq)::text], ARRAY[(:v1 + :step)::text]);
+SELECT og_cypher('h', $$MATCH (h:Hub {key: 1}) CREATE (h)-[:K]->(:Person {name:'sh', shade:'blue'}) RETURN 1$$);
+SELECT pg_temp.same('spoofed version: property', t30_run($q$MATCH (h:Hub {key: 1})-[:K]->(m) WHERE m.name = 'sh' RETURN m.shade AS s, m.nick AS k$q$),
+    ARRAY['{"k": null, "s": "blue"}']);
+SELECT pg_temp.same('spoofed version: whole node', t30_run($q$MATCH (h:Hub {key: 1})-[:K]->(m) WHERE m.name = 'sh' RETURN m$q$),
+    ARRAY(SELECT jsonb_build_object('m', og_node_json(id))::text FROM og_data."Person" WHERE p_name = 'sh'));
+SELECT pg_temp.same('spoofed version: whole node has the column', t30_run($q$MATCH (h:Hub {key: 1})-[:K]->(m) WHERE m.name = 'sh' RETURN m.shade AS s, m {.shade} AS p$q$),
+    ARRAY['{"p": {"shade": "blue"}, "s": "blue"}']);
+SELECT og_cypher('h', $$MATCH (z:Person {name:'sh'}) DETACH DELETE z$$);
+
 \echo '=== privileges: the type table''s own grants decide ==='
 -- No SELECT on the table: reading the node fails as before; counting reads
 -- no property and does not.
@@ -211,6 +261,22 @@ SELECT format('REVOKE SELECT ON %s FROM og_t30_cols', storage_table) FROM og_cat
 SET ROLE og_t30_cols;
 SELECT pg_temp.same('no privilege: whole node', t30_run('MATCH (h:Hub {key: 1})-[:K]->(m) WHERE m:Person RETURN m'), ARRAY['ERROR 42501']);
 SELECT pg_temp.same('no privilege: property', t30_run('MATCH (h:Hub {key: 1})-[:K]->(m) RETURN m.name AS n'), ARRAY['ERROR 42501']);
+DO $$
+DECLARE ep int8 := (SELECT last_value FROM og_catalog.schema_version_seq);
+        ann int8 := (SELECT id FROM og_data.og_node WHERE type_id = (SELECT type_id FROM og_catalog.type WHERE name = 'Person') LIMIT 1);
+        tid int4 := (SELECT type_id FROM og_catalog.type WHERE name = 'Person');
+BEGIN
+    BEGIN
+        PERFORM og__node_json(ann, tid, ep);
+        RAISE EXCEPTION 'og__node_json read a table without SELECT';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+    BEGIN
+        PERFORM og__node_prop(ann, tid, 'name', ep);
+        RAISE EXCEPTION 'og__node_prop read a table without SELECT';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+END $$;
 RESET ROLE;
 -- Column grants: the properties a role may read come back; the others are a
 -- privilege error, never a value. (og_node_json read the whole row, so with

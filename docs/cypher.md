@@ -79,7 +79,11 @@ same expressions as the union's branches, so the answer is the one
 `og_node_json(id)` gives — and kept prepared; `m.name` reads the property's
 column and `__ext`, not the whole row. `epoch` is the schema version the query
 was compiled under: a declared, promoted or renamed property makes the
-statement be written again. They run as the calling role, so the type table's
+statement be written again. The `epoch` passed is only a hint — anyone may
+call the functions by hand with any number — so a statement is filed under
+the schema version read just before the catalog it was written from, never
+under the argument; a version that matches nothing kept is answered from the
+catalog as it is now. They run as the calling role, so the type table's
 privileges and row-level security apply as they did to `og_node_json`; with
 column grants, a property the role may read now comes back where
 `og_node_json` (which read the whole row) failed. `count(m)` reads no
