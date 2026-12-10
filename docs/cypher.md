@@ -138,7 +138,10 @@ the properties (a key property, a uniqueness or node-key constraint) is one
 row per table; otherwise the column's statistics, as the planner reads them
 (a `$parameter` as 1/n_distinct). A type with row-level security uses only
 the unique index — its statistics count rows some roles cannot see, and the
-compiled SQL is shared between roles. Fenced, an anchor of 500 nodes took
+compiled SQL is shared between roles. All this is asked only of a pattern
+that could be fenced (two or more fixed hops from such an anchor), through
+statements kept prepared per connection: a lookup or a single hop compiles
+without it. Fenced, an anchor of 500 nodes took
 3 hops from 0.6 s to 1.9 s; 10 anchors broke even, 20 lost (2026-12-10).
 
 ### Writing

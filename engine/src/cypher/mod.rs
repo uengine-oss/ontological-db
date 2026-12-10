@@ -6,6 +6,7 @@
 //! scan selection and parallelism. Write queries run procedurally over the
 //! bindings the read part produced, inside the caller's transaction.
 
+pub mod anchor;
 pub mod ast;
 pub mod compile;
 pub mod eval;

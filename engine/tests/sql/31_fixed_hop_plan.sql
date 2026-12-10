@@ -103,6 +103,36 @@ SELECT pg_temp.expect('one hop', og_cypher_sql('f', 'MATCH (a:P {p_id: 7})-[:K]-
 -- hashing the last hop wins, so a 4-hop chain is not fenced.
 SELECT pg_temp.expect('4 hops fan out', og_cypher_sql('f', 'MATCH (a:P {p_id: 7})-[:K]->()-[:K]->()-[:K]->()-[:K]->(d) RETURN count(d)') LIKE '%OFFSET 0%', 'false');
 
+\echo '=== a pattern that cannot be fenced asks the statistics nothing ==='
+-- The anchor's rows are estimated only where the answer can change the SQL:
+-- a lookup, one hop, or variable-length hops compile as before, without
+-- reading pg_stats (2.4 ms a compile when they did). Counted as scans of
+-- pg_statistic in this transaction, after a warm-up of each shape (the
+-- catalog caches of the compile's own statements).
+CREATE FUNCTION pg_temp.statreads(q text) RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE b bigint; a bigint; s text;
+BEGIN
+    SELECT coalesce(seq_scan, 0) + coalesce(idx_scan, 0) INTO b FROM pg_stat_xact_sys_tables WHERE relid = 'pg_statistic'::regclass;
+    s := og_cypher_sql('f', q);
+    SELECT coalesce(seq_scan, 0) + coalesce(idx_scan, 0) INTO a FROM pg_stat_xact_sys_tables WHERE relid = 'pg_statistic'::regclass;
+    RETURN a - b;
+END $$;
+BEGIN;
+SELECT pg_temp.statreads('MATCH (a:P {p_id: 1}) RETURN a.p_id AS w1'),
+       pg_temp.statreads('MATCH (a:P {p_id: 1})-[:K]->(c:P) RETURN c.p_id AS w2'),
+       pg_temp.statreads('MATCH (a:P {p_id: 1})-[:K]->(:P)-[:K]->(:P)-[:K]->(c:P) RETURN c.p_id AS w3'),
+       pg_temp.statreads('UNWIND $rows AS r MATCH (a:P {p_id: r.a}), (b:P {p_id: r.b}) RETURN id(a) AS w4'),
+       pg_temp.statreads('MATCH (a:P {p_id: 1})-[:K*1..3]->(c:P) RETURN c.p_id AS w5') \gset warm_
+SELECT pg_temp.expect('lookup reads no statistics', pg_temp.statreads('MATCH (a:P {p_id: 7}) RETURN a.p_id AS s1')::text, '0');
+SELECT pg_temp.expect('two lookups read no statistics', pg_temp.statreads('UNWIND $rows AS r MATCH (a:P {p_id: r.a}), (b:P {p_id: r.b}) RETURN id(a) AS s2')::text, '0');
+SELECT pg_temp.expect('one hop reads no statistics', pg_temp.statreads('MATCH (a:P {p_id: 7})-[:K]->(c:P) RETURN c.p_id AS s3')::text, '0');
+SELECT pg_temp.expect('variable length reads no statistics', pg_temp.statreads('MATCH (a:P {p_id: 7})-[:K*1..3]->(c:P) RETURN c.p_id AS s4')::text, '0');
+SELECT pg_temp.expect('id-pinned chain reads no statistics', pg_temp.statreads(format('MATCH (a)-[:K]->(:P)-[:K]->(:P)-[:K]->(c:P) WHERE id(a) = %s RETURN c.p_id AS s5', og_make_id(0, :tid, 7)))::text, '0');
+-- (and the check sees them when they are read)
+SELECT pg_temp.expect('a fenceable chain reads them', pg_temp.statreads('MATCH (a:P {p_id: 7})-[:K]->(:P)-[:K]->(:P)-[:K]->(c:P) RETURN c.p_id AS s6') > 0, 'true');
+COMMIT;
+SELECT pg_temp.expect('lookup SQL unfenced', og_cypher_sql('f', 'MATCH (a:P {p_id: 7}) RETURN a.p_id') LIKE '%OFFSET 0%', 'false');
+
 \echo '=== same answers as the trail walk and as plain SQL over og_edge ==='
 SELECT pg_temp.expect('3 hops = *3..3', pg_temp.rows('MATCH (a:P {p_id: 7})-[:K]->(:P)-[:K]->(:P)-[:K]->(c:P) RETURN c.p_id AS x'),
                                         pg_temp.rows('MATCH (a:P {p_id: 7})-[:K*3..3]->(c:P) RETURN c.p_id AS x'));
