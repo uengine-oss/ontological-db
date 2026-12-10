@@ -120,9 +120,10 @@ traverses the same relationship twice. That is what stops
 co-actor. The rule is scoped to the clause, so two separate `MATCH` clauses may
 still bind the same relationship.
 
-A chain of fixed hops that starts at a narrow anchor — inline properties
-(`(a:P {id: 7})`), `id(a) = …` in the `WHERE`, or a variable an earlier such
-pattern bound — is driven hop by hop: each hop's adjacency read is written as
+A chain of fixed hops that starts at a narrow anchor — `id(a) = …` in the
+`WHERE`, inline properties (`(a:P {id: 7})`) expected to match at most 10
+rows, or a variable an earlier such pattern bound and expected to number as
+few — is driven hop by hop: each hop's adjacency read is written as
 a subquery the planner cannot pull up (`OFFSET 0`), so it stays an index probe
 per row of the hop before. Pulled up, a 3-hop chain is ten relations, past
 PostgreSQL's `join_collapse_limit`, and the third hop became a scan of all of
@@ -130,8 +131,15 @@ PostgreSQL's `join_collapse_limit`, and the third hop became a scan of all of
 same walk as `*3..3`; 2026-12-10). This applies while the fan-out from one
 anchor (average out-degree from the planner's statistics, to the power of the
 number of hops) stays under 20,000 rows; a longer or wider chain, and any
-chain from a scan (a label alone, a `WHERE` range), is planned as before,
-where a hash join is the right plan.
+chain from a scan (a label alone, a `WHERE` range or equality), is planned as
+before, where a hash join is the right plan. Inline properties are counted
+from the schema and the statistics at compile time: a unique index covered by
+the properties (a key property, a uniqueness or node-key constraint) is one
+row per table; otherwise the column's statistics, as the planner reads them
+(a `$parameter` as 1/n_distinct). A type with row-level security uses only
+the unique index — its statistics count rows some roles cannot see, and the
+compiled SQL is shared between roles. Fenced, an anchor of 500 nodes took
+3 hops from 0.6 s to 1.9 s; 10 anchors broke even, 20 lost (2026-12-10).
 
 ### Writing
 

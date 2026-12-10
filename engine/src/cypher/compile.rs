@@ -77,40 +77,131 @@ fn prefer_reachability(max: u32) -> bool {
     false
 }
 
-/// Is an anchored chain of fixed hops small enough to drive hop by hop?
+/// The most rows an anchor may be expected to have for its hops to be fenced.
 ///
-/// Fencing the hops of an anchored pattern (see `join_rel`) makes each a
-/// nested loop over the previous hop's rows. That is right while those rows
-/// are few — and wrong once the chain fans out: the planner sizes each hop at
-/// unnest's default of 10 rows, and at 160,000 rows (4 hops, degree 20) the
-/// fenced plan probed the last node per row (172 ms) where the unfenced one
-/// hashed it (113 ms). So: fence while degree^hops from a one-row anchor stays
-/// under [`FENCE_ROWS`], the degree being the graph-wide average out-degree
-/// from the planner's statistics (as `prefer_reachability`). Without
-/// statistics, up to three hops — the first chain long enough (10 relations)
-/// to be split by join_collapse_limit.
-fn small_fixed_chain(p: &Pattern) -> bool {
-    const FENCE_ROWS: f64 = 20_000.0;
-    let hops = p
-        .elems
-        .iter()
-        .filter(|e| matches!(e, PatElem::Rel(r) if r.range.is_none()))
-        .count() as i32;
-    if hops < 2 {
-        // One hop is one join; there is nothing to reorder.
-        return false;
-    }
+/// Measured on 50,000 nodes of out-degree 20 (2026-12-10, D26 follow-up),
+/// fenced against unfenced, anchors sharing one indexed value: 2 hops win at
+/// 5 and 10 anchors and lose 1.6× at 50 (29 vs 18 ms); 3 hops win at 5 (114
+/// vs 140 ms), break even at 10 (206 vs 208), lose at 20 (403 vs 328) and 3×
+/// at 500 (1.9 s vs 0.6 s).
+const FENCE_ANCHOR_ROWS: f64 = 10.0;
+
+/// Graph-wide average out-degree from the planner's statistics (as
+/// `prefer_reachability`), None without them.
+fn avg_out_degree() -> Option<f64> {
     let est = crate::spiu::two::<f32, f32>(
         "SELECT (SELECT reltuples FROM pg_class WHERE oid = 'og_data.og_node'::regclass),
                 (SELECT reltuples FROM pg_class WHERE oid = 'og_data.og_edge'::regclass)",
         &[],
     );
     match est {
-        Ok((Some(n), Some(e))) if n > 0.0 && e > 0.0 => {
-            ((e as f64) / (n as f64)).max(1.0).powi(hops) <= FENCE_ROWS
-        }
-        _ => hops <= 3,
+        Ok((Some(n), Some(e))) if n > 0.0 && e > 0.0 => Some(((e as f64) / (n as f64)).max(1.0)),
+        _ => None,
     }
+}
+
+fn fixed_hops(p: &Pattern) -> i32 {
+    p.elems.iter().filter(|e| matches!(e, PatElem::Rel(r) if r.range.is_none())).count() as i32
+}
+
+/// Is a chain of fixed hops from an anchor of `anchor_rows` expected rows
+/// small enough to drive hop by hop?
+///
+/// Fencing the hops of an anchored pattern (see `join_rel`) makes each a
+/// nested loop over the previous hop's rows. That is right while those rows
+/// are few — and wrong once the chain fans out: the planner sizes each hop at
+/// unnest's default of 10 rows, and at 160,000 rows (4 hops, degree 20) the
+/// fenced plan probed the last node per row (172 ms) where the unfenced one
+/// hashed it (113 ms). So: the anchor at most [`FENCE_ANCHOR_ROWS`], and
+/// degree^hops from one anchor row under `FENCE_ROWS`. Without statistics,
+/// up to three hops — the first chain long enough (10 relations) to be split
+/// by join_collapse_limit.
+fn small_fixed_chain(p: &Pattern, anchor_rows: f64, deg: Option<f64>) -> bool {
+    const FENCE_ROWS: f64 = 20_000.0;
+    let hops = fixed_hops(p);
+    if hops < 2 || anchor_rows > FENCE_ANCHOR_ROWS {
+        // One hop is one join; there is nothing to reorder.
+        return false;
+    }
+    match deg {
+        Some(d) => d.powi(hops) <= FENCE_ROWS,
+        None => hops <= 3,
+    }
+}
+
+/// Expected rows of `(a:T {k: v, …})`, summed over the tables under type
+/// `tid`. A table with a unique index whose columns are all among the keys
+/// (a key property, a uniqueness or node-key constraint) holds at most one.
+/// Otherwise its `reltuples` times the selectivity of its most selective
+/// key, as the planner would take it from `pg_stats`: for a parameter,
+/// 1/n_distinct; for a literal, its most-common frequency when it is among
+/// them, else the even share of the rest. None when a table has neither — no statistics,
+/// no key that is a column with statistics — or when it has row-level
+/// security: its statistics count rows some roles cannot see, and compiled
+/// SQL is shared between roles, so its shape must not depend on them (the
+/// unique index is a fact about the schema, not the rows, and still counts).
+fn inline_anchor_rows(tid: i32, props: &[(String, Expr)]) -> Option<f64> {
+    let keys: Vec<String> = props.iter().map(|(k, _)| k.clone()).collect();
+    let vals: Vec<Option<String>> = props
+        .iter()
+        .map(|(_, v)| match v {
+            Expr::Lit(Lit::Int(i)) => Some(i.to_string()),
+            Expr::Lit(Lit::Str(s)) => Some(s.clone()),
+            Expr::Lit(Lit::Float(f)) => Some(f.to_string()),
+            Expr::Lit(Lit::Bool(b)) => Some(if *b { "t" } else { "f" }.to_string()),
+            _ => None,
+        })
+        .collect();
+    crate::spiu::one::<f64>(
+        "WITH ty AS (
+           SELECT t.type_id, c.oid AS rel, c.reltuples::float8 AS n, c.relrowsecurity AS rls,
+                  ns.nspname, c.relname
+             FROM og_catalog.type t
+             JOIN pg_class c ON c.oid = to_regclass(t.storage_table)
+             JOIN pg_namespace ns ON ns.oid = c.relnamespace
+            WHERE t.type_id = ANY(og_subtypes($1)) AND NOT t.is_abstract
+         ), k AS (
+           SELECT ty.type_id, u.val,
+                  (SELECT p.column_name FROM og_catalog.property p
+                    WHERE p.name = u.key AND p.type_id = ANY(og_supertypes(ty.type_id))
+                    LIMIT 1) AS col
+             FROM ty, unnest($2::text[], $3::text[]) AS u(key, val)
+         ), per AS (
+           SELECT ty.n, ty.rls,
+                  EXISTS (SELECT 1 FROM pg_index i
+                           WHERE i.indrelid = ty.rel AND i.indisunique
+                             AND i.indpred IS NULL AND i.indexprs IS NULL
+                             AND NOT EXISTS (
+                                   SELECT 1 FROM unnest(i.indkey::int2[]) AS ix(attnum)
+                                    WHERE NOT EXISTS (
+                                          SELECT 1 FROM k JOIN pg_attribute att
+                                                    ON att.attrelid = ty.rel AND att.attname = k.col
+                                           WHERE k.type_id = ty.type_id AND att.attnum = ix.attnum))) AS uniq,
+                  (SELECT min(CASE
+                                WHEN k.val IS NULL
+                                THEN (1 - s.null_frac)
+                                     / greatest(CASE WHEN s.n_distinct < 0 THEN -s.n_distinct * ty.n ELSE s.n_distinct END, 1)
+                                WHEN k.val = ANY(s.most_common_vals::text::text[])
+                                THEN s.most_common_freqs[array_position(s.most_common_vals::text::text[], k.val)]
+                                ELSE (1 - s.null_frac - coalesce((SELECT sum(f) FROM unnest(s.most_common_freqs) f), 0))
+                                     / greatest(CASE WHEN s.n_distinct < 0 THEN -s.n_distinct * ty.n ELSE s.n_distinct END
+                                                - coalesce(cardinality(s.most_common_freqs), 0), 1)
+                              END)
+                     FROM k JOIN pg_stats s ON s.schemaname = ty.nspname AND s.tablename = ty.relname
+                                           AND s.attname = k.col
+                    WHERE k.type_id = ty.type_id) AS sel
+             FROM ty
+         ), rows AS (
+           SELECT CASE WHEN uniq THEN 1.0
+                       WHEN rls OR n < 0 OR sel IS NULL THEN NULL
+                       ELSE n * sel END AS r
+             FROM per
+         )
+         SELECT CASE WHEN count(*) = 0 OR bool_or(r IS NULL) THEN NULL ELSE sum(r) END::float8 FROM rows",
+        &[tid.into(), keys.into(), vals.into()],
+    )
+    .ok()
+    .flatten()
 }
 
 /// Aggregates whose value does not change when a row is duplicated, provided
@@ -197,9 +288,9 @@ pub struct Compiler {
     /// The schema version to pass `og__node_json` / `og__node_prop`, or None
     /// where this database lacks them; looked up once — see `node_reader`.
     node_reader: std::cell::Cell<Option<Option<i64>>>,
-    /// Node variables bound by a pattern that starts at a narrow anchor —
-    /// see [`Compiler::anchored_start`].
-    anchored_vars: Vec<String>,
+    /// Node variables bound by a pattern that starts at a known anchor, with
+    /// the rows each is expected to number — see [`Compiler::anchor_rows`].
+    anchored_vars: Vec<(String, f64)>,
     /// Set by `compile_pattern` while it joins the hops of an anchored
     /// pattern: each fixed hop is fenced (`OFFSET 0`), see `join_rel`.
     hop_fence: bool,
@@ -1447,8 +1538,9 @@ impl Compiler {
         // this same pattern binds on its way.
         let pre_bound: Vec<String> = self.binds.keys().cloned().collect();
         let outer_fence = self.hop_fence;
-        let anchored = self.anchored_start(p);
-        self.hop_fence = anchored && small_fixed_chain(p);
+        let anchor = self.anchor_rows(p);
+        let deg = if anchor.is_some() { avg_out_degree() } else { None };
+        self.hop_fence = anchor.is_some_and(|a| small_fixed_chain(p, a, deg));
         for (idx, elem) in p.elems.iter().enumerate() {
             match elem {
                 PatElem::Node(np) => {
@@ -1487,12 +1579,21 @@ impl Compiler {
             self.binds.insert(pv.clone(), Bind::Path { hops_expr: expr });
         }
         self.reachability_only = outer_reachability;
-        if anchored {
+        if let Some(a) = anchor {
+            // What each node of the pattern is expected to number, for a
+            // later pattern that starts there.
+            let mut rows = a;
             for e in &p.elems {
-                if let PatElem::Node(NodePat { var: Some(v), .. }) = e {
-                    if !self.anchored_vars.contains(v) {
-                        self.anchored_vars.push(v.clone());
+                match e {
+                    PatElem::Node(NodePat { var: Some(v), .. }) => {
+                        match self.anchored_vars.iter_mut().find(|(n, _)| n == v) {
+                            Some((_, r)) => *r = r.min(rows),
+                            None => self.anchored_vars.push((v.clone(), rows)),
+                        }
                     }
+                    PatElem::Rel(r) if r.range.is_none() => rows *= deg.unwrap_or(f64::INFINITY),
+                    PatElem::Rel(_) => rows = f64::INFINITY,
+                    _ => {}
                 }
             }
         }
@@ -1500,17 +1601,43 @@ impl Compiler {
         Ok(())
     }
 
-    /// Does pattern `p` start — its first node, where the hops are driven
-    /// from — at a narrow anchor: inline properties (`(a:P {id: 7})`), an id
-    /// pinned in the clause's WHERE, or a variable an earlier anchored
-    /// pattern bound? Then its fixed hops are fenced so that each is driven
-    /// from the rows of the one before (D26). A start that is only a label,
-    /// or a filter the WHERE puts on it, is not taken as one: an unanchored
-    /// chain is a scan, and there the hash join the planner picks is right.
-    fn anchored_start(&self, p: &Pattern) -> bool {
-        let Some(PatElem::Node(np)) = p.elems.first() else { return false };
-        let named = |v: &String| self.pinned_vars.contains(v) || self.anchored_vars.contains(v);
-        !np.props.is_empty() || np.var.as_ref().is_some_and(named)
+    /// How many rows pattern `p` is expected to start from — its first node,
+    /// where the hops are driven from — when that is known to be few: an id
+    /// pinned in the clause's WHERE (one), inline properties on a stored
+    /// type, estimated from the statistics (`inline_anchor_rows`), or a
+    /// variable an earlier anchored pattern bound, with what it was expected
+    /// to number there. None when nothing says: a start that is only a label,
+    /// or a filter the WHERE puts on it, is a scan, and there the hash join
+    /// the planner picks is right. Then the fixed hops are fenced when the
+    /// count is small (`small_fixed_chain`, D26).
+    fn anchor_rows(&self, p: &Pattern) -> Option<f64> {
+        let Some(PatElem::Node(np)) = p.elems.first() else { return None };
+        let mut est: Option<f64> = None;
+        let mut take = |x: f64| est = Some(est.map_or(x, |e: f64| e.min(x)));
+        if let Some(v) = &np.var {
+            if self.pinned_vars.contains(v) {
+                take(1.0);
+            }
+            if let Some((_, r)) = self.anchored_vars.iter().find(|(n, _)| n == v) {
+                take(*r);
+            }
+        }
+        if !np.props.is_empty() {
+            let tids: Vec<i32> = if np.labels.is_empty() {
+                match np.var.as_ref().and_then(|v| self.binds.get(v)) {
+                    Some(Bind::Node { tid: Some(t), .. }) => vec![*t],
+                    _ => vec![],
+                }
+            } else {
+                np.labels.iter().filter_map(|l| types::try_type_id(self.gid, l)).collect()
+            };
+            for t in tids {
+                if let Some(r) = inline_anchor_rows(t, &np.props) {
+                    take(r.max(1.0));
+                }
+            }
+        }
+        est
     }
 
     /// Resolve a label set, reporting separately whether it can match at all.

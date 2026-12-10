@@ -62,6 +62,15 @@ SELECT dst, :rid, 'i', 0, count(*)::int4, array_agg(src ORDER BY id), array_agg(
 INSERT INTO og_data.og_id_alloc (type_id, next_id) VALUES (:tid, 6001), (:rid, (SELECT count(*) + 1 FROM e_raw))
   ON CONFLICT (type_id) DO UPDATE SET next_id = EXCLUDED.next_id;
 SELECT og_create_index('f', 'P', 'p_id');
+-- Anchors of known width: grp is shared by 600 nodes (10%), pair by two,
+-- code is unique (the index a uniqueness constraint or key property makes).
+SELECT og_add_property('f', 'P', 'grp', 'int');
+SELECT og_add_property('f', 'P', 'pair', 'int');
+SELECT og_add_property('f', 'P', 'code', 'int');
+SELECT format('UPDATE og_data.n_%s SET p_grp = p_p_id %% 10, p_pair = (p_p_id + 1) / 2, p_code = p_p_id', :tid) \gexec
+SELECT og_create_index('f', 'P', 'grp');
+SELECT og_create_index('f', 'P', 'pair');
+SELECT format('CREATE UNIQUE INDEX uq_t31_code ON og_data.n_%s (p_code)', :tid) \gexec
 ANALYZE;
 SELECT pg_temp.expect('integrity', (SELECT count(*) FROM og_check_integrity())::text, '0');
 
@@ -71,6 +80,20 @@ SELECT pg_temp.expect('unlabelled chain', pg_temp.plan('MATCH (a:P {p_id: 7})-[:
 SELECT pg_temp.expect('anchor bound earlier', pg_temp.plan('MATCH (a:P {p_id: 7}) MATCH (a)-[:K]->(:P)-[:K]->(:P)-[:K]->(c:P) RETURN c.p_id') LIKE '%Seq Scan on og_adj%', 'false');
 SELECT pg_temp.expect('anchor by id', pg_temp.plan(format('MATCH (a)-[:K]->(:P)-[:K]->(:P)-[:K]->(c:P) WHERE id(a) = %s RETURN c.p_id', og_make_id(0, :tid, 7))) LIKE '%Seq Scan on og_adj%', 'false');
 SELECT pg_temp.expect('fenced hops', (SELECT count(*) FROM regexp_matches(og_cypher_sql('f', 'MATCH (a:P {p_id: 7})-[:K]->(:P)-[:K]->(:P)-[:K]->(c:P) RETURN c.p_id'), 'OFFSET 0', 'g'))::text, '3');
+SELECT pg_temp.expect('two-row anchor', (SELECT count(*) FROM regexp_matches(og_cypher_sql('f', 'MATCH (a:P {pair: 4})-[:K]->(:P)-[:K]->(:P)-[:K]->(c:P) RETURN c.p_id'), 'OFFSET 0', 'g'))::text, '3');
+SELECT pg_temp.expect('parameter on a near-unique key', (SELECT count(*) FROM regexp_matches(og_cypher_sql('f', 'MATCH (a:P {p_id: $x})-[:K]->(:P)-[:K]->(:P)-[:K]->(c:P) RETURN c.p_id'), 'OFFSET 0', 'g'))::text, '3');
+SELECT pg_temp.expect('unique key', (SELECT count(*) FROM regexp_matches(og_cypher_sql('f', 'MATCH (a:P {code: 7})-[:K]->(:P)-[:K]->(:P)-[:K]->(c:P) RETURN c.p_id'), 'OFFSET 0', 'g'))::text, '3');
+
+\echo '=== an anchor that matches many rows is a scan: left to the planner ==='
+-- Fenced, a wide anchor's hops run as nested loops over every anchor row: on
+-- 50,000 nodes of degree 20, 500 anchors took 3 hops from 0.6 s to 1.9 s.
+SELECT pg_temp.expect('wide anchor, 3 hops', og_cypher_sql('f', 'MATCH (a:P {grp: 0})-[:K]->(:P)-[:K]->(:P)-[:K]->(c:P) RETURN c.p_id') LIKE '%OFFSET 0%', 'false');
+SELECT pg_temp.expect('wide anchor, 2 hops', og_cypher_sql('f', 'MATCH (a:P {grp: 0})-[:K]->()-[:K]->(c) RETURN count(*)') LIKE '%OFFSET 0%', 'false');
+SELECT pg_temp.expect('wide anchor by parameter', og_cypher_sql('f', 'MATCH (a:P {grp: $g})-[:K]->(:P)-[:K]->(:P)-[:K]->(c:P) RETURN c.p_id') LIKE '%OFFSET 0%', 'false');
+SELECT pg_temp.expect('wide anchor bound earlier', og_cypher_sql('f', 'MATCH (a:P {grp: 0}) MATCH (a)-[:K]->(:P)-[:K]->(:P)-[:K]->(c:P) RETURN c.p_id') LIKE '%OFFSET 0%', 'false');
+SELECT pg_temp.expect('a hop past a narrow anchor', og_cypher_sql('f', 'MATCH (a:P {p_id: 7})-[:K]->(b:P) MATCH (b)-[:K]->(:P)-[:K]->(:P)-[:K]->(c:P) RETURN c.p_id') LIKE '%OFFSET 0%', 'false');
+SELECT pg_temp.expect('wide anchor = *2..2', pg_temp.rows('MATCH (a:P {grp: 0})-[:K]->()-[:K]->(c) RETURN count(*) AS n'),
+                                             pg_temp.rows('MATCH (a:P {grp: 0})-[:K*2..2]->(c) RETURN count(*) AS n'));
 
 \echo '=== a chain from a scan is left to the planner ==='
 SELECT pg_temp.expect('unanchored', og_cypher_sql('f', 'MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P) RETURN count(*)') LIKE '%OFFSET 0%', 'false');
@@ -106,6 +129,11 @@ DO $$ BEGIN
 END $$;
 SELECT og_grant('og_t31_reader', 'read', 'f');
 SELECT og_enable_rls('f', 'P', $$p_p_id % 10 <> 0$$);
+-- The statistics of a table under RLS count rows some roles cannot see, and
+-- compiled SQL is shared between roles: they decide nothing there. A unique
+-- index is the schema's, not the rows', and still does.
+SELECT pg_temp.expect('RLS: statistics unused', og_cypher_sql('f', 'MATCH (a:P {pair: 4})-[:K]->(:P)-[:K]->(:P)-[:K]->(c:P) RETURN c.p_id AS rls') LIKE '%OFFSET 0%', 'false');
+SELECT pg_temp.expect('RLS: unique key', (SELECT count(*) FROM regexp_matches(og_cypher_sql('f', 'MATCH (a:P {code: 7})-[:K]->(:P)-[:K]->(:P)-[:K]->(c:P) RETURN c.p_id AS rls'), 'OFFSET 0', 'g'))::text, '3');
 SET ROLE og_t31_reader;
 SELECT pg_temp.expect('reader 3 hops = *3..3', pg_temp.rows('MATCH (a:P {p_id: 7})-[:K]->(:P)-[:K]->(:P)-[:K]->(c:P) RETURN c.p_id AS x'),
                                                pg_temp.rows('MATCH (a:P {p_id: 7})-[:K*3..3]->(c:P) RETURN c.p_id AS x'));
