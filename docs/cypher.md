@@ -215,6 +215,13 @@ arithmetic    +  -  *  /  %  ^  ||
 conditional   CASE … WHEN … THEN … ELSE … END
 ```
 
+List and map literals, map projections, `RETURN` lists and whole nodes or
+relationships have no length limit (before 2026-12-10, more than 100 list
+elements or 50 keys/columns/properties failed with "cannot pass more than 100
+arguments to a function"). A literal made only of constants is compiled to
+one jsonb constant; `x IN [constants]` against a declared property is SQL's
+`IN`, whatever the length.
+
 ### Functions
 
 | Group | Functions |

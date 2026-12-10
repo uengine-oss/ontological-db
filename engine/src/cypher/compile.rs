@@ -1589,8 +1589,8 @@ impl Compiler {
             .collect();
         Ok(Compiled {
             sql: format!(
-                "{with}SELECT jsonb_build_object({}) AS row FROM (\n{inner}\n) t{tail}",
-                json_pairs.join(", ")
+                "{with}SELECT {} AS row FROM (\n{inner}\n) t{tail}",
+                json_object_sql(&json_pairs)
             ),
             columns: names,
         })
@@ -1682,7 +1682,7 @@ impl Compiler {
             let expr = if hop_exprs.is_empty() {
                 "'[]'::jsonb".to_string()
             } else {
-                format!("jsonb_build_array({})", hop_exprs.join(", "))
+                json_array_sql(&hop_exprs)
             };
             self.binds.insert(pv.clone(), Bind::Path { hops_expr: expr });
         }
@@ -2510,8 +2510,8 @@ impl Compiler {
                 // 아니게 되고, `x IS NULL` 과 `count(x)` 가 틀린 답을 낸다.
                 format!(
                     "(CASE WHEN {alias}.id IS NULL THEN NULL ELSE \
-                       (jsonb_strip_nulls(jsonb_build_object({})) || COALESCE({alias}.__ext,'{{}}'::jsonb)) END)",
-                    pairs.join(", ")
+                       (jsonb_strip_nulls({}) || COALESCE({alias}.__ext,'{{}}'::jsonb)) END)",
+                    json_object_sql(&pairs)
                 )
             }
             None if self.is_unlabelled(alias) => {
@@ -2543,8 +2543,8 @@ impl Compiler {
         // node_json 과 같은 이유 — 미매치 관계는 `{{}}` 가 아니라 NULL 이어야 한다.
         format!(
             "(CASE WHEN {alias}.id IS NULL THEN NULL ELSE \
-               (jsonb_strip_nulls(jsonb_build_object({})) || COALESCE({alias}.__ext,'{{}}'::jsonb)) END)",
-            pairs.join(", ")
+               (jsonb_strip_nulls({}) || COALESCE({alias}.__ext,'{{}}'::jsonb)) END)",
+            json_object_sql(&pairs)
         )
     }
 
@@ -2680,17 +2680,22 @@ impl Compiler {
                     xs.iter().map(|x| self.expr(x, Some(elem))).collect::<CResult<_>>()?;
                 format!("ARRAY[{}]::{ty}", items.join(", "))
             }
+            // A literal made only of constants is one jsonb constant: no
+            // argument limit, and nothing to evaluate per row (D28).
+            Expr::List(_) | Expr::Map(_) if const_json(e).is_some() => {
+                format!("{}::jsonb", sql_str(&const_json(e).unwrap()))
+            }
             Expr::List(xs) => {
                 let items: Vec<String> =
                     xs.iter().map(|x| self.jsonb_arg(x)).collect::<CResult<_>>()?;
-                format!("jsonb_build_array({})", items.join(", "))
+                json_array_sql(&items)
             }
             Expr::Map(kv) => {
                 let mut pairs = Vec::new();
                 for (k, v) in kv {
                     pairs.push(format!("{}, {}", sql_str(k), self.jsonb_arg(v)?));
                 }
-                format!("jsonb_build_object({})", pairs.join(", "))
+                json_object_sql(&pairs)
             }
             // `[x IN xs WHERE p | e]` — a scalar subquery over the unnested
             // list. The binder is an ordinary scalar binding while the body
@@ -2770,7 +2775,7 @@ impl Compiler {
                 let built = if pairs.is_empty() {
                     "'{}'::jsonb".to_string()
                 } else {
-                    format!("jsonb_build_object({})", pairs.join(", "))
+                    json_object_sql(&pairs)
                 };
                 match base {
                     // Explicit entries win over `.*`, as in Cypher.
@@ -3624,7 +3629,111 @@ fn json_key(doc: &str, key: &str, hint: Option<&str>) -> String {
     }
 }
 
+/// PostgreSQL passes a function at most 100 arguments (FUNC_MAX_ARGS), so
+/// one `jsonb_build_array` call takes 100 elements and one
+/// `jsonb_build_object` 50 pairs. Anything longer is built in pieces joined
+/// with `||`: arrays append, and in objects a later key wins, as it does
+/// within one call (D28).
+const FUNC_MAX_ARGS: usize = 100;
+
+/// `jsonb_build_array(items…)`, in pieces when there are more than 100.
+fn json_array_sql(items: &[String]) -> String {
+    if items.len() <= FUNC_MAX_ARGS {
+        return format!("jsonb_build_array({})", items.join(", "));
+    }
+    let parts: Vec<String> = items
+        .chunks(FUNC_MAX_ARGS)
+        .map(|c| format!("jsonb_build_array({})", c.join(", ")))
+        .collect();
+    format!("({})", parts.join(" || "))
+}
+
+/// `jsonb_build_object(pairs…)` — each item is `key, value` — in pieces
+/// when there are more than 50.
+fn json_object_sql(pairs: &[String]) -> String {
+    if pairs.len() <= FUNC_MAX_ARGS / 2 {
+        return format!("jsonb_build_object({})", pairs.join(", "));
+    }
+    let parts: Vec<String> = pairs
+        .chunks(FUNC_MAX_ARGS / 2)
+        .map(|c| format!("jsonb_build_object({})", c.join(", ")))
+        .collect();
+    format!("({})", parts.join(" || "))
+}
+
+/// The JSON text of a list or map literal built only of constants (nested
+/// ones included), as `jsonb_build_array`/`jsonb_build_object` would have
+/// built it; `None` when any element needs evaluating.
+///
+/// A float literal compiles to `{f}::float8` and `to_jsonb` renders that
+/// through float8out, the shortest text that reads back as the same double —
+/// which is what Rust's `{f}` prints too (without an exponent, but jsonb
+/// stores a numeric, so `1e+20` and `100000000000000000000` are the same
+/// value); `1.0` is `1` either way.
+fn const_json(e: &Expr) -> Option<String> {
+    fn float(f: f64) -> Option<String> {
+        f.is_finite().then(|| format!("{f}"))
+    }
+    Some(match e {
+        Expr::Lit(Lit::Int(i)) => i.to_string(),
+        Expr::Lit(Lit::Float(f)) => float(*f)?,
+        Expr::Lit(Lit::Bool(b)) => b.to_string(),
+        Expr::Lit(Lit::Null) => "null".into(),
+        Expr::Lit(Lit::Str(s)) => serde_json::Value::String(s.clone()).to_string(),
+        Expr::Neg(a) => match &**a {
+            Expr::Lit(Lit::Int(i)) => (-(*i as i128)).to_string(),
+            Expr::Lit(Lit::Float(f)) => float(-*f)?,
+            _ => return None,
+        },
+        Expr::List(xs) => {
+            let items: Vec<String> = xs.iter().map(const_json).collect::<Option<_>>()?;
+            format!("[{}]", items.join(","))
+        }
+        Expr::Map(kv) => {
+            let mut pairs = Vec::with_capacity(kv.len());
+            for (k, v) in kv {
+                pairs.push(format!("{}:{}", serde_json::Value::String(k.clone()), const_json(v)?));
+            }
+            format!("{{{}}}", pairs.join(","))
+        }
+        _ => return None,
+    })
+}
+
 pub fn sql_str(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+
+#[cfg(test)]
+mod long_literal_tests {
+    use super::*;
+
+    #[test]
+    fn pieces_of_at_most_100_arguments() {
+        let items: Vec<String> = (0..250).map(|i| i.to_string()).collect();
+        let sql = json_array_sql(&items);
+        assert_eq!(sql.matches("jsonb_build_array(").count(), 3);
+        assert!(sql.starts_with("(jsonb_build_array(0, ") && sql.ends_with(", 249))"));
+        assert_eq!(json_array_sql(&items[..100]), format!("jsonb_build_array({})", items[..100].join(", ")));
+        let pairs: Vec<String> = (0..120).map(|i| format!("'k{i}', {i}")).collect();
+        assert_eq!(json_object_sql(&pairs).matches("jsonb_build_object(").count(), 3);
+        assert_eq!(json_object_sql(&pairs[..50]).matches("jsonb_build_object(").count(), 1);
+    }
+
+    #[test]
+    fn constant_literals() {
+        let q = super::super::parser::parse(
+            "RETURN [1, -2, 1.0, 0.1, 1e20, 'it\\'s', \"q\\\"\", true, null, [1], {a: {b: []}}] AS x",
+        )
+        .unwrap();
+        let Some(Clause::Return(p)) = q.clauses.last() else { panic!() };
+        assert_eq!(
+            const_json(&p.items[0].expr).as_deref(),
+            Some(r#"[1,-2,1,0.1,100000000000000000000,"it's","q\"",true,null,[1],{"a":{"b":[]}}]"#)
+        );
+        let q = super::super::parser::parse("WITH 1 AS z RETURN [1, z] AS x").unwrap();
+        let Some(Clause::Return(p)) = q.clauses.last() else { panic!() };
+        assert_eq!(const_json(&p.items[0].expr), None);
+    }
+}
