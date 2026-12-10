@@ -22,7 +22,7 @@ SELECT og_cypher_run(graph, query, params);    -- Bolt gateway: header {ok, writ
 | Construct | Notes |
 |---|---|
 | `MATCH` | multiple patterns, comma-separated |
-| `OPTIONAL MATCH` | the whole pattern is one left join: it matches, or gives exactly one row of nulls (also as the first clause) |
+| `OPTIONAL MATCH` | the whole pattern, its `WHERE` and inline properties included (also those on variables bound before), is one left join: it matches, or gives exactly one row of nulls (also as the first clause) |
 | `WHERE` | full expression language below |
 | `RETURN` | with `DISTINCT`, aliases, `*` |
 | `ORDER BY` | ascending/descending; may reference a `RETURN` alias |

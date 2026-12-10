@@ -839,12 +839,21 @@ impl Compiler {
         }
 
         for pred in scope.preds {
+            // A predicate naming nothing this clause joined — only variables
+            // bound before it (`WHERE a.x = 7`, `(a {x: 7})`), a parameter, or
+            // nothing (`WHERE false`) — is still part of the optional match:
+            // it goes on the clause's first join, so a row that fails it gets
+            // its one null row instead of being dropped (D29 follow-up). Only
+            // the temporal guard, which is not a match condition, stays in
+            // WHERE.
+            let first = scope.joins.iter().map(|(_, idx)| *idx).min();
             let target = scope
                 .joins
                 .iter()
                 .filter(|(alias, _)| mentions_alias(&pred, alias))
                 .max_by_key(|(_, idx)| *idx)
-                .map(|(_, idx)| *idx);
+                .map(|(_, idx)| *idx)
+                .or(first.filter(|_| !pred.starts_with("og_require_current(")));
             match target {
                 Some(idx) => {
                     let join = &mut self.from[idx];
