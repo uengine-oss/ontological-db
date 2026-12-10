@@ -116,6 +116,19 @@ traverses the same relationship twice. That is what stops
 co-actor. The rule is scoped to the clause, so two separate `MATCH` clauses may
 still bind the same relationship.
 
+A chain of fixed hops that starts at a narrow anchor — inline properties
+(`(a:P {id: 7})`), `id(a) = …` in the `WHERE`, or a variable an earlier such
+pattern bound — is driven hop by hop: each hop's adjacency read is written as
+a subquery the planner cannot pull up (`OFFSET 0`), so it stays an index probe
+per row of the hop before. Pulled up, a 3-hop chain is ten relations, past
+PostgreSQL's `join_collapse_limit`, and the third hop became a scan of all of
+`og_adj` (1M edges, 7,995 rows: 83–88 ms → 24–25 ms, against 26 ms for the
+same walk as `*3..3`; 2026-12-10). This applies while the fan-out from one
+anchor (average out-degree from the planner's statistics, to the power of the
+number of hops) stays under 20,000 rows; a longer or wider chain, and any
+chain from a scan (a label alone, a `WHERE` range), is planned as before,
+where a hash join is the right plan.
+
 ### Writing
 
 | Construct | Notes |

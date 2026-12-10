@@ -77,6 +77,42 @@ fn prefer_reachability(max: u32) -> bool {
     false
 }
 
+/// Is an anchored chain of fixed hops small enough to drive hop by hop?
+///
+/// Fencing the hops of an anchored pattern (see `join_rel`) makes each a
+/// nested loop over the previous hop's rows. That is right while those rows
+/// are few — and wrong once the chain fans out: the planner sizes each hop at
+/// unnest's default of 10 rows, and at 160,000 rows (4 hops, degree 20) the
+/// fenced plan probed the last node per row (172 ms) where the unfenced one
+/// hashed it (113 ms). So: fence while degree^hops from a one-row anchor stays
+/// under [`FENCE_ROWS`], the degree being the graph-wide average out-degree
+/// from the planner's statistics (as `prefer_reachability`). Without
+/// statistics, up to three hops — the first chain long enough (10 relations)
+/// to be split by join_collapse_limit.
+fn small_fixed_chain(p: &Pattern) -> bool {
+    const FENCE_ROWS: f64 = 20_000.0;
+    let hops = p
+        .elems
+        .iter()
+        .filter(|e| matches!(e, PatElem::Rel(r) if r.range.is_none()))
+        .count() as i32;
+    if hops < 2 {
+        // One hop is one join; there is nothing to reorder.
+        return false;
+    }
+    let est = crate::spiu::two::<f32, f32>(
+        "SELECT (SELECT reltuples FROM pg_class WHERE oid = 'og_data.og_node'::regclass),
+                (SELECT reltuples FROM pg_class WHERE oid = 'og_data.og_edge'::regclass)",
+        &[],
+    );
+    match est {
+        Ok((Some(n), Some(e))) if n > 0.0 && e > 0.0 => {
+            ((e as f64) / (n as f64)).max(1.0).powi(hops) <= FENCE_ROWS
+        }
+        _ => hops <= 3,
+    }
+}
+
 /// Aggregates whose value does not change when a row is duplicated, provided
 /// their argument is spelled `DISTINCT`. `min`/`max` need no such qualifier.
 fn blind_expr(e: &Expr) -> bool {
@@ -161,6 +197,12 @@ pub struct Compiler {
     /// The schema version to pass `og__node_json` / `og__node_prop`, or None
     /// where this database lacks them; looked up once — see `node_reader`.
     node_reader: std::cell::Cell<Option<Option<i64>>>,
+    /// Node variables bound by a pattern that starts at a narrow anchor —
+    /// see [`Compiler::anchored_start`].
+    anchored_vars: Vec<String>,
+    /// Set by `compile_pattern` while it joins the hops of an anchored
+    /// pattern: each fixed hop is fenced (`OFFSET 0`), see `join_rel`.
+    hop_fence: bool,
 }
 
 /// What a query reads of one unlabelled node binding.
@@ -233,6 +275,8 @@ impl Compiler {
             pinned_vars: Vec::new(),
             unlabelled_lookup: false,
             node_reader: std::cell::Cell::new(None),
+            anchored_vars: Vec::new(),
+            hop_fence: false,
         }
     }
 
@@ -1402,6 +1446,9 @@ impl Compiler {
         // Variables bound before this pattern: an anchor, as opposed to a node
         // this same pattern binds on its way.
         let pre_bound: Vec<String> = self.binds.keys().cloned().collect();
+        let outer_fence = self.hop_fence;
+        let anchored = self.anchored_start(p);
+        self.hop_fence = anchored && small_fixed_chain(p);
         for (idx, elem) in p.elems.iter().enumerate() {
             match elem {
                 PatElem::Node(np) => {
@@ -1440,7 +1487,30 @@ impl Compiler {
             self.binds.insert(pv.clone(), Bind::Path { hops_expr: expr });
         }
         self.reachability_only = outer_reachability;
+        if anchored {
+            for e in &p.elems {
+                if let PatElem::Node(NodePat { var: Some(v), .. }) = e {
+                    if !self.anchored_vars.contains(v) {
+                        self.anchored_vars.push(v.clone());
+                    }
+                }
+            }
+        }
+        self.hop_fence = outer_fence;
         Ok(())
+    }
+
+    /// Does pattern `p` start — its first node, where the hops are driven
+    /// from — at a narrow anchor: inline properties (`(a:P {id: 7})`), an id
+    /// pinned in the clause's WHERE, or a variable an earlier anchored
+    /// pattern bound? Then its fixed hops are fenced so that each is driven
+    /// from the rows of the one before (D26). A start that is only a label,
+    /// or a filter the WHERE puts on it, is not taken as one: an unanchored
+    /// chain is a scan, and there the hash join the planner picks is right.
+    fn anchored_start(&self, p: &Pattern) -> bool {
+        let Some(PatElem::Node(np)) = p.elems.first() else { return false };
+        let named = |v: &String| self.pinned_vars.contains(v) || self.anchored_vars.contains(v);
+        !np.props.is_empty() || np.var.as_ref().is_some_and(named)
     }
 
     /// Resolve a label set, reporting separately whether it can match at all.
@@ -1916,11 +1986,19 @@ impl Compiler {
             Dir::Both => format!("{a}.dir IN ('o','i')"),
             _ => format!("{a}.dir = {dir_lit}::\"char\""),
         };
+        // From an anchored start, `OFFSET 0` keeps the hop a subquery the
+        // planner cannot pull up: it stays a parameterised scan of the
+        // previous hop's rows (index probe of og_adj, unnest). Pulled up,
+        // each hop is two relations and a node a third; past
+        // join_collapse_limit (8: a 3-hop chain is 10) the planner plans the
+        // pieces apart, and the third hop became a seq scan of all of og_adj
+        // and a hash join (1M edges: 78 ms vs 19 ms, D26).
+        let fence = if self.hop_fence { " OFFSET 0" } else { "" };
         if temporal_rels.is_empty() {
             self.from.push(format!(
                 "{joiner} (SELECT u.nbr, u.eid FROM og_data.og_adj {a}, \
                  LATERAL unnest({a}.nbr, {a}.eid) AS u(nbr, eid) \
-                 WHERE {a}.src = {from_alias}.id AND {dir_pred}{type_pred}) {u}{on}"
+                 WHERE {a}.src = {from_alias}.id AND {dir_pred}{type_pred}{fence}) {u}{on}"
             ));
         } else {
             let tlist = temporal_rels.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
