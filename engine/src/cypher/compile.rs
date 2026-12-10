@@ -710,7 +710,23 @@ impl Compiler {
     /// SET …` is how a Neo4j application writes a batch, and that path builds
     /// its bindings through this compiler rather than re-implementing them.
     pub fn compile_unwind(&mut self, expr: &Expr, alias: &str) -> CResult<()> {
-        let src = self.expr(expr, None)?;
+        // A parameter is read as `$1 ->> 'rows'` — text — and cast back to
+        // jsonb below: the whole list printed and parsed again, once for the
+        // UNWIND and once per `og__param_list` filter. On 60,000 rows that
+        // was 100–200 ms of planning per statement (D30). An array is taken
+        // as jsonb as it is; anything else goes the old way, so a null or
+        // missing parameter still unwinds to nothing, a string holding JSON
+        // is still parsed, and a scalar or a map still fails as before.
+        let src = match expr {
+            Expr::Param(p) => {
+                let k = sql_str(p);
+                format!(
+                    "(CASE jsonb_typeof({PARAM} -> {k}) WHEN 'array' THEN {PARAM} -> {k} \
+                     ELSE ({PARAM} ->> {k})::jsonb END)"
+                )
+            }
+            _ => self.expr(expr, None)?,
+        };
         let a = self.fresh("uw");
         let joiner = if self.from.is_empty() { "" } else { "CROSS JOIN " };
         self.from

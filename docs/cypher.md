@@ -254,6 +254,13 @@ SELECT og_cypher('kb',
 `r.id` is read at the type of `p.id`. (Before 2026-12-08 it was read as text,
 and a bigint property failed with `operator does not exist: bigint = text`.)
 
+A list parameter is used as jsonb as it is: since 2026-12-10 it is no longer
+printed to text and parsed again for the `UNWIND` and for each key filter, which
+on a 60,000-row batch was 100–200 ms of planning per statement. A null or
+missing parameter unwinds to no rows; a string holding a JSON list is still
+parsed; a number or a map is refused ("cannot extract elements from a
+scalar/object") — all as before.
+
 ---
 
 ## The Neo4j surface
