@@ -255,15 +255,14 @@ SELECT pg_temp.same('hop skips hidden', pg_temp.rowsg('u41', $q$MATCH (a {name: 
        ARRAY['{"l": 1, "x": null}', '{"l": null, "x": "w2"}', '{"l": null, "x": "w3"}', '{"l": null, "x": "w4"}', '{"l": null, "x": "w5"}']);
 SELECT pg_temp.battery('u41', $${name: 'w1'}$$, :hidden);
 SELECT pg_temp.path('u41', 'MATCH (p:W1) OPTIONAL MATCH (p)-[:K]->(m) RETURN m.lvl AS l', 'per-id');
--- The hidden neighbour is never bound and never counted (count(m) = 5). Its
--- adjacency entry still yields a row with m null under OPTIONAL MATCH
--- (count(*) = 6) — the base engine answers the same; pinned, not endorsed.
+-- The hidden neighbour is never bound and never counted (count(m) = 5), and
+-- since D29 it no longer leaves a row with m null either (count(*) = 5, was 6).
 SELECT pg_temp.same('optional: the hidden neighbour is not bound or counted',
        pg_temp.rowsg('u41', 'MATCH (p:W1) OPTIONAL MATCH (p)-[:K]->(m) RETURN count(m) AS c, count(*) AS s'),
-       ARRAY['{"c": 5, "s": 6}']);
+       ARRAY['{"c": 5, "s": 5}']);
 SELECT pg_temp.same('optional: no hidden properties',
        pg_temp.rowsg('u41', 'MATCH (p:W1) OPTIONAL MATCH (p)-[:K]->(m) RETURN m.lvl AS l'),
-       ARRAY['{"l": 1}', '{"l": null}', '{"l": null}', '{"l": null}', '{"l": null}', '{"l": null}']);
+       ARRAY['{"l": 1}', '{"l": null}', '{"l": null}', '{"l": null}', '{"l": null}']);
 SELECT pg_temp.same('optional with nothing visible keeps one null row',
        pg_temp.rowsg('u41', 'MATCH (p:W2) OPTIONAL MATCH (p)-[:K]->(m) RETURN p.name AS p, m AS m'),
        ARRAY['{"m": null, "p": "w2"}']);

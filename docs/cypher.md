@@ -22,7 +22,7 @@ SELECT og_cypher_run(graph, query, params);    -- Bolt gateway: header {ok, writ
 | Construct | Notes |
 |---|---|
 | `MATCH` | multiple patterns, comma-separated |
-| `OPTIONAL MATCH` | compiles to `LEFT JOIN LATERAL` |
+| `OPTIONAL MATCH` | the whole pattern is one left join: it matches, or gives exactly one row of nulls (also as the first clause) |
 | `WHERE` | full expression language below |
 | `RETURN` | with `DISTINCT`, aliases, `*` |
 | `ORDER BY` | ascending/descending; may reference a `RETURN` alias |
@@ -414,6 +414,10 @@ A node the role cannot see is gone from every place a query could meet it:
   adjacency as the owner of `og_adj`, so `og_adj`'s policy does not check the
   same node again per segment;
 - a virtual relationship joins two labelled ends, so the same holds;
+- `OPTIONAL MATCH` gives one null row only when nothing visible matches, so a
+  node with 2 visible and 3 hidden neighbours gives 2 rows and one with only
+  hidden neighbours gives 1 — the answers of the graph without those nodes
+  (before 2026-12-10 each hidden neighbour added a row with the end null);
 - the shared registries (`og_node`, `og_edge`, `og_adj`, `og_role_player`)
   hide that node's rows, and the edges and adjacency segments that touch it,
   from a direct `SELECT` too.

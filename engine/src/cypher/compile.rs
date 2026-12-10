@@ -294,6 +294,10 @@ pub struct Compiler {
     /// Set by `compile_pattern` while it joins the hops of an anchored
     /// pattern: each fixed hop is fenced (`OFFSET 0`), see `join_rel`.
     hop_fence: bool,
+    /// Unlabelled nodes read per id through `og_node` (alias → whether that
+    /// read checks row-level security). Joined on an id a hop produced, such
+    /// a node is always there — see [`Compiler::regroup_optional`].
+    id_lookups: HashMap<String, bool>,
 }
 
 /// What a query reads of one unlabelled node binding.
@@ -368,6 +372,7 @@ impl Compiler {
             node_reader: std::cell::Cell::new(None),
             anchored_vars: Vec::new(),
             hop_fence: false,
+            id_lookups: HashMap::new(),
         }
     }
 
@@ -685,6 +690,14 @@ impl Compiler {
         self.begin_match_clause();
         if optional {
             self.optional = Some(OptionalScope::default());
+            // A leading OPTIONAL MATCH has nothing to be optional against: give
+            // it a one-row relation, so the whole pattern is one left join that
+            // yields a single null row when nothing matches (and its anchor's
+            // predicates have an ON to go to).
+            if self.from.is_empty() {
+                let o = self.fresh("opt");
+                self.from.push(format!("(SELECT 1) {o}"));
+            }
         }
         self.pinned_vars = where_.map(id_pinned_vars).unwrap_or_default();
         let result = (|slf: &mut Self| -> CResult<()> {
@@ -868,6 +881,18 @@ impl Compiler {
     /// A LEFT JOIN (B CROSS JOIN LATERAL E) ON (E.dst = A.id)
     /// ```
     ///
+    /// A hop is the same case: `A LEFT JOIN LATERAL adj ON true LEFT JOIN M ON
+    /// (M.id = adj.nbr AND …)` keeps one row per neighbour that `M` rejects —
+    /// another label, a property that does not match, a row the role cannot
+    /// see under RLS — each with `M` null, so `count(*)` counted hidden
+    /// neighbours (D29). Grouped, the hop's LATERAL leads the group and still
+    /// sees the outer row (a LATERAL inside a join tree may refer to anything
+    /// left of the join it is on the right of):
+    ///
+    /// ```text
+    /// A LEFT JOIN (LATERAL adj JOIN M ON (M.id = adj.nbr AND …)) ON true
+    /// ```
+    ///
     /// Returns false when the shape is not one this can rewrite, leaving the
     /// caller's per-join placement in charge.
     fn regroup_optional(&mut self, scope: &OptionalScope) -> bool {
@@ -888,17 +913,14 @@ impl Compiler {
             return false;
         }
 
-        // The group becomes a parenthesised join tree, whose first item must be
-        // a plain relation. A LATERAL cannot lead one.
-        if self.from[start].contains("LATERAL") {
-            return false;
-        }
-
         let group: Vec<&str> = scope.joins.iter().map(|(a, _)| a.as_str()).collect();
         let in_group = |sql: &str| -> bool { group.iter().any(|a| mentions_alias(sql, a)) };
-        // A parenthesised join cannot see the outer query's aliases; only a
-        // LATERAL could, and that would need the group's columns re-exported.
-        if self.from[start..].iter().any(|e| self.mentions_outside(e, &group)) {
+        // Inside the parenthesised join only a LATERAL item can see the outer
+        // query's aliases; an ON clause there cannot.
+        if self.from[start..]
+            .iter()
+            .any(|e| !e.contains("LATERAL") && self.mentions_outside(e, &group))
+        {
             return false;
         }
 
@@ -921,11 +943,48 @@ impl Compiler {
                 inner.push((start, pred.clone()));
             }
         }
-        if boundary.is_empty() {
-            // Uncorrelated to the outer row; the existing placement is fine.
+        // No predicate names the outer row (it is reached through a LATERAL,
+        // or not at all): the boundary is `true`, and the group still has to
+        // be one join, or a row the inner side rejects survives as nulls.
+        let mut boundary = boundary;
+
+        // Trailing nodes that cannot reject a row stay outside the group, as
+        // the left joins they were: an unlabelled node read per id, on the id
+        // a hop produced, is always there — under RLS only when the walk that
+        // produced it checked visibility itself. Fewer relations inside the
+        // group is less for the planner to order, and a single hop to such a
+        // node compiles exactly as before.
+        let mut end = self.from.len();
+        while end - start > 1 {
+            let idx = end - 1;
+            let Some((alias, _)) = scope.joins.iter().find(|(_, i)| *i == idx) else { break };
+            let Some(&checks_rls) = self.id_lookups.get(alias) else { break };
+            let own: Vec<&String> =
+                inner.iter().filter(|(i, _)| *i == idx).map(|(_, p)| p).collect();
+            let src = match own.as_slice() {
+                [p] => p
+                    .strip_prefix(&format!("{alias}.id = "))
+                    .and_then(|r| r.strip_suffix(".nbr").or_else(|| r.strip_suffix(".node"))),
+                _ => None,
+            };
+            let walked = src.and_then(|s| scope.joins.iter().find(|(a, i)| a == s && *i < idx));
+            let ok = match walked {
+                Some((_, si)) => {
+                    !checks_rls
+                        || ["og__trails(", "og__reach(", "WITH RECURSIVE walk("]
+                            .iter()
+                            .any(|f| self.from[*si].contains(f))
+                }
+                None => false,
+            };
+            if !ok || boundary.iter().any(|p| mentions_alias(p, alias)) {
+                break;
+            }
+            end = idx;
+        }
+        if end - start < 2 {
             return false;
         }
-        let mut boundary = boundary;
 
         let mut entries: Vec<String> = self.from[start..].to_vec();
         for (idx, pred) in inner {
@@ -955,6 +1014,7 @@ impl Compiler {
         } else {
             head_raw
         };
+        let after = entries.split_off(end - start);
         let mut body = vec![head];
         for e in &entries[1..] {
             body.push(
@@ -965,13 +1025,41 @@ impl Compiler {
             );
         }
 
+        let on = if boundary.is_empty() { "true".to_string() } else { boundary.join(" AND ") };
         self.from.truncate(start);
-        self.from.push(format!(
-            "LEFT JOIN (\n    {}\n  ) ON ({})",
-            body.join("\n    "),
-            boundary.join(" AND ")
-        ));
+        self.from.push(format!("LEFT JOIN (\n    {}\n  ) ON ({on})", body.join("\n    ")));
+        self.from.extend(after);
         true
+    }
+
+    /// Under OPTIONAL MATCH, a fixed hop to an unlabelled node read per id
+    /// checks the neighbour's visibility itself (the ` AND …` returned, for
+    /// the hop's WHERE) and the node's read drops the same check (D29). The
+    /// node then cannot reject a row, so it stays out of the optional group
+    /// (`regroup_optional`): a smaller join problem for the planner — two
+    /// optional hops under RLS planned in 21.9 ms grouped with the check on
+    /// the nodes, 3.1 ms with it on the hops. Empty when nothing moves.
+    fn move_visibility_to_hop(&mut self, node: &str) -> String {
+        if self.id_lookups.get(node) != Some(&true) {
+            return String::new();
+        }
+        let Some(idx) = self.optional.as_ref().and_then(|s| {
+            s.joins.iter().find(|(a, _)| a == node).map(|(_, i)| *i)
+        }) else {
+            return String::new();
+        };
+        let (Some(at_node), Some(at_hop)) =
+            (self.visible("_n.id", "_n.type_id"), self.visible("u.nbr", "og_id_type(u.nbr)"))
+        else {
+            return String::new();
+        };
+        let needle = format!(" AND {at_node})");
+        if !self.from[idx].contains(&needle) {
+            return String::new();
+        }
+        self.from[idx] = self.from[idx].replacen(&needle, ")", 1);
+        self.id_lookups.insert(node.to_string(), false);
+        format!(" AND {at_hop}")
     }
 
     /// Compile a pattern into `EXISTS (SELECT 1 FROM … WHERE …)`.
@@ -1107,16 +1195,20 @@ impl Compiler {
     /// A join's own scratch aliases (`adj3`, the `unnest` output) are internal
     /// and must not be mistaken for an outer reference.
     fn mentions_outside(&self, sql: &str, group: &[&str]) -> bool {
-        let refs = alias_refs(sql);
-        self.binds.values().any(|b| {
-            let a = match b {
-                Bind::Node { alias, .. } => Some(alias.as_str()),
-                Bind::Rel { alias: Some(alias), .. } => Some(alias.as_str()),
-                _ => None,
-            };
-            match a {
-                Some(a) => !group.contains(&a) && refs.iter().any(|r| r == a),
-                None => false,
+        let outside = |a: &str| !group.contains(&a) && mentions_alias(sql, a);
+        self.binds.values().any(|b| match b {
+            Bind::Node { alias, .. } => outside(alias),
+            Bind::Rel { alias: Some(alias), .. } => outside(alias),
+            // A value bound by an earlier UNWIND, WITH (`w5."x"`) or CALL, or
+            // a hop's edge id: whatever relation its SQL reads is outside too.
+            Bind::Rel { alias: None, id_expr: s, .. }
+            | Bind::Scalar { sql: s }
+            | Bind::Path { hops_expr: s } => {
+                let quoted = s.match_indices(".\"").map(|(i, _)| &s[..i]).filter_map(|h| {
+                    let k = h.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+                    Some(&h[k.map_or(0, |k| k + 1)..]).filter(|a| !a.is_empty())
+                });
+                alias_refs(s).iter().map(|a| a.as_str()).chain(quoted).any(outside)
             }
         })
     }
@@ -1746,6 +1838,7 @@ impl Compiler {
                     .visible("_n.id", "_n.type_id")
                     .map(|p| format!(" AND {p}"))
                     .unwrap_or_default();
+                self.id_lookups.insert(alias.clone(), !vis.is_empty());
                 format!(
                     "(SELECT _n.* FROM og_data.og_node _n \
                       JOIN og_catalog.type _t ON _t.type_id = _n.type_id \
@@ -2138,10 +2231,11 @@ impl Compiler {
         // and a hash join (1M edges: 78 ms vs 19 ms, D26).
         let fence = if self.hop_fence { " OFFSET 0" } else { "" };
         if temporal_rels.is_empty() {
+            let vis_pred = if optional { self.move_visibility_to_hop(to_alias) } else { String::new() };
             self.from.push(format!(
                 "{joiner} (SELECT u.nbr, u.eid FROM og_data.og_adj {a}, \
                  LATERAL unnest({a}.nbr, {a}.eid) AS u(nbr, eid) \
-                 WHERE {a}.src = {from_alias}.id AND {dir_pred}{type_pred}{fence}) {u}{on}"
+                 WHERE {a}.src = {from_alias}.id AND {dir_pred}{type_pred}{vis_pred}{fence}) {u}{on}"
             ));
         } else {
             let tlist = temporal_rels.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
