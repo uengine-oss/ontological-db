@@ -10,6 +10,7 @@ pub mod ast;
 pub mod compile;
 pub mod eval;
 pub mod lexer;
+pub mod node_read;
 pub mod parser;
 pub mod views;
 
@@ -74,7 +75,7 @@ pub fn max_var_length() -> u32 {
 /// version belongs in the key. Reading it costs one lookup of a sequence's
 /// `last_value`, which is O(1) and does not grow with the number of schema
 /// changes the way `max(version)` over the table would.
-fn schema_epoch() -> i64 {
+pub(crate) fn schema_epoch() -> i64 {
     crate::spiu::one::<i64>("SELECT last_value FROM og_catalog.schema_version_seq", &[])
         .ok()
         .flatten()

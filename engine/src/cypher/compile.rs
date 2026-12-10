@@ -158,6 +158,9 @@ pub struct Compiler {
     /// Set by `compile_pattern` for the node it is binding: read it per id
     /// (`og_node` + `og_node_json`), not through the union.
     unlabelled_lookup: bool,
+    /// The schema version to pass `og__node_json` / `og__node_prop`, or None
+    /// where this database lacks them; looked up once — see `node_reader`.
+    node_reader: std::cell::Cell<Option<Option<i64>>>,
 }
 
 /// What a query reads of one unlabelled node binding.
@@ -174,7 +177,7 @@ struct UnlabelledNeeds {
 /// A node type whose rows live in a table of this database — what `og_node`
 /// holds ids of.
 #[derive(Clone)]
-struct StoredNodeType {
+pub(crate) struct StoredNodeType {
     tid: i32,
     name: String,
     table: String,
@@ -229,6 +232,7 @@ impl Compiler {
             unlabelled_types: None,
             pinned_vars: Vec::new(),
             unlabelled_lookup: false,
+            node_reader: std::cell::Cell::new(None),
         }
     }
 
@@ -277,6 +281,29 @@ impl Compiler {
         format!(
             "({w}.depth < {max} OR og__vl_more({w}.node, {w}.path, {etype_pred}, {dir_lit}::\"char\", {max}))"
         )
+    }
+
+    /// A node read per id (`og_node` row → its type's table) goes through
+    /// `og__node_json` / `og__node_prop`, which run a statement prepared once
+    /// per backend and type, instead of `og_node_json`, which plans one per
+    /// call (D31). They take the schema version this SQL is compiled under, so
+    /// a statement written from an older catalog is written again. A database
+    /// whose SQL predates them (the extension keeps its version; only a
+    /// migration adds them) compiles to `og_node_json` as before.
+    fn node_reader(&self) -> Option<i64> {
+        if let Some(v) = self.node_reader.get() {
+            return v;
+        }
+        let have = pgrx::spi::Spi::get_one::<bool>(
+            "SELECT to_regprocedure('og__node_json(int8,int4,int8)') IS NOT NULL \
+                AND to_regprocedure('og__node_prop(int8,int4,text,int8)') IS NOT NULL",
+        )
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+        let v = have.then(super::schema_epoch);
+        self.node_reader.set(Some(v));
+        v
     }
 
     /// Node types of this graph whose storage table has row-level security
@@ -416,62 +443,10 @@ impl Compiler {
         if let Some(v) = &self.unlabelled_types {
             return v.clone();
         }
-        let gid = self.gid;
-        let v: Vec<StoredNodeType> = pgrx::spi::Spi::connect(|client| {
-            client
-                .select(
-                    "SELECT t.type_id, t.name, t.storage_table,
-                            EXISTS (SELECT 1 FROM pg_attribute a
-                                     WHERE a.attrelid = c.oid AND a.attname = '__ext'
-                                       AND a.attnum > 0 AND NOT a.attisdropped),
-                            COALESCE((
-                              SELECT jsonb_agg(jsonb_build_array(p.name, p.column_name,
-                                                 a.atttypid IN ('json'::regtype, 'jsonb'::regtype))
-                                               ORDER BY p.name)
-                                FROM og_catalog.property p
-                                JOIN pg_attribute a
-                                  ON a.attrelid = c.oid AND a.attname = p.column_name
-                                 AND a.attnum > 0 AND NOT a.attisdropped
-                               WHERE p.type_id = t.type_id), '[]'::jsonb)
-                       FROM og_catalog.type t
-                       JOIN pg_class c ON c.oid = to_regclass(t.storage_table)
-                      WHERE t.graph_id = $1 AND c.relkind = 'r'
-                        AND (t.storage_table LIKE 'og\\_data.n\\_%'
-                             OR t.storage_table LIKE 'og\\_data.a\\_%')
-                      ORDER BY t.type_id",
-                    None,
-                    &[gid.into()],
-                )
-                .map(|rows| {
-                    rows.filter_map(|r| {
-                        let props = r
-                            .get::<pgrx::JsonB>(5)
-                            .ok()
-                            .flatten()
-                            .and_then(|j| j.0.as_array().cloned())
-                            .unwrap_or_default()
-                            .into_iter()
-                            .filter_map(|p| {
-                                Some((
-                                    p.get(0)?.as_str()?.to_string(),
-                                    p.get(1)?.as_str()?.to_string(),
-                                    p.get(2)?.as_bool()?,
-                                ))
-                            })
-                            .collect();
-                        Some(StoredNodeType {
-                            tid: r.get::<i32>(1).ok().flatten()?,
-                            name: r.get::<String>(2).ok().flatten()?,
-                            table: r.get::<String>(3).ok().flatten()?,
-                            has_ext: r.get::<bool>(4).ok().flatten().unwrap_or(false),
-                            props,
-                        })
-                    })
-                    .collect()
-                })
-                // An empty list would be an empty answer that looks like one.
-                .unwrap_or_else(|e| pgrx::error!("could not list the node types of this graph: {e}"))
-        });
+        let v: Vec<StoredNodeType> = query_stored_node_types("t.graph_id = $1", self.gid)
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect();
         self.unlabelled_types = Some(v.clone());
         v
     }
@@ -2081,7 +2056,13 @@ impl Compiler {
                 (format!("({} #>> '{{}}')", self.unlabelled_prop(alias, prop)), None)
             }
             // Untyped variable: resolve through the catalog at run time.
-            None => (format!("(og_node_json({alias}.id)->>{})", sql_str(prop)), None),
+            None => match self.node_reader() {
+                Some(e) => (
+                    format!("(og__node_prop({alias}.id, {alias}.type_id, {}, {e}) #>> '{{}}')", sql_str(prop)),
+                    None,
+                ),
+                None => (format!("(og_node_json({alias}.id)->>{})", sql_str(prop)), None),
+            },
         }
     }
 
@@ -2105,6 +2086,9 @@ impl Compiler {
         }
         if self.is_unlabelled(alias) {
             return self.unlabelled_prop(alias, prop);
+        }
+        if let Some(e) = self.node_reader() {
+            return format!("og__node_prop({alias}.id, {alias}.type_id, {}, {e})", sql_str(prop));
         }
         format!("(og_node_json({alias}.id) -> {})", sql_str(prop))
     }
@@ -2221,9 +2205,12 @@ impl Compiler {
                 }
                 format!("(CASE WHEN {alias}.id IS NULL THEN NULL ELSE {alias}.og_j END)")
             }
-            None => format!(
-                "(CASE WHEN {alias}.id IS NULL THEN NULL ELSE og_node_json({alias}.id) END)"
-            ),
+            None => match self.node_reader() {
+                Some(e) => format!("og__node_json({alias}.id, {alias}.type_id, {e})"),
+                None => format!(
+                    "(CASE WHEN {alias}.id IS NULL THEN NULL ELSE og_node_json({alias}.id) END)"
+                ),
+            },
         }
     }
 
@@ -2838,9 +2825,28 @@ impl Compiler {
                     }
                 }
                 let tid = self.type_id_sql(v, "labels")?;
-                format!(
+                let per_row = format!(
                     "to_jsonb(ARRAY(SELECT og_type_name(t) FROM unnest(og_supertypes({tid})) AS t))"
-                )
+                );
+                // A node read per id (reached by a hop, named by id): its
+                // type is one of the graph's stored types, whose labels are
+                // constants here — a CASE on the type id instead of a
+                // catalog walk per row (about 60µs a row, D31). Any other
+                // type id (none expected) still takes the per-row walk.
+                if let Some(Bind::Node { tid: None, .. }) = self.binds.get(v) {
+                    let types = self.stored_node_types();
+                    if !types.is_empty() {
+                        if schema_changed_in_this_transaction(self.gid) {
+                            views::mark_uncacheable();
+                        }
+                        let arms: Vec<String> = types
+                            .iter()
+                            .map(|t| format!("WHEN {} THEN {}", t.tid, type_labels_json(t.tid)))
+                            .collect();
+                        return Ok(format!("(CASE {tid} {} ELSE {per_row} END)", arms.join(" ")));
+                    }
+                }
+                per_row
             }
             "type" => {
                 let Some(Expr::Var(v)) = args.first() else {
@@ -3039,7 +3045,7 @@ fn strip_join_prefix(entry: &str) -> String {
 /// change of this graph? Every DDL the engine runs bumps the schema version
 /// with a row in `og_catalog.schema_version`; a row this transaction wrote is
 /// one a rollback takes back. Only the latest rows can be ours.
-fn schema_changed_in_this_transaction(gid: i32) -> bool {
+pub(crate) fn schema_changed_in_this_transaction(gid: i32) -> bool {
     let xids: Vec<i64> = pgrx::spi::Spi::connect(|client| {
         client
             .select(
@@ -3114,12 +3120,104 @@ fn type_labels_json(tid: i32) -> String {
     format!("{}::jsonb", sql_str(&serde_json::Value::Array(names).to_string()))
 }
 
+/// The stored node types matching `cond` (on `og_catalog.type t`, with `$1`
+/// bound to `arg`), each with its graph: what `og_node_json` reads of them —
+/// the table, whether it has `__ext`, and the declared properties present in
+/// it.
+fn query_stored_node_types(cond: &str, arg: i32) -> Vec<(i32, StoredNodeType)> {
+    let sql = format!(
+        "SELECT t.type_id, t.name, t.storage_table,
+                EXISTS (SELECT 1 FROM pg_attribute a
+                         WHERE a.attrelid = c.oid AND a.attname = '__ext'
+                           AND a.attnum > 0 AND NOT a.attisdropped),
+                COALESCE((
+                  SELECT jsonb_agg(jsonb_build_array(p.name, p.column_name,
+                                     a.atttypid IN ('json'::regtype, 'jsonb'::regtype))
+                                   ORDER BY p.name)
+                    FROM og_catalog.property p
+                    JOIN pg_attribute a
+                      ON a.attrelid = c.oid AND a.attname = p.column_name
+                     AND a.attnum > 0 AND NOT a.attisdropped
+                   WHERE p.type_id = t.type_id), '[]'::jsonb),
+                t.graph_id
+           FROM og_catalog.type t
+           JOIN pg_class c ON c.oid = to_regclass(t.storage_table)
+          WHERE {cond} AND c.relkind = 'r'
+            AND (t.storage_table LIKE 'og\\_data.n\\_%'
+                 OR t.storage_table LIKE 'og\\_data.a\\_%')
+          ORDER BY t.type_id"
+    );
+    pgrx::spi::Spi::connect(|client| {
+        client
+            .select(&sql, None, &[arg.into()])
+            .map(|rows| {
+                rows.filter_map(|r| {
+                    let props = r
+                        .get::<pgrx::JsonB>(5)
+                        .ok()
+                        .flatten()
+                        .and_then(|j| j.0.as_array().cloned())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|p| {
+                            Some((
+                                p.get(0)?.as_str()?.to_string(),
+                                p.get(1)?.as_str()?.to_string(),
+                                p.get(2)?.as_bool()?,
+                            ))
+                        })
+                        .collect();
+                    Some((
+                        r.get::<i32>(6).ok().flatten()?,
+                        StoredNodeType {
+                            tid: r.get::<i32>(1).ok().flatten()?,
+                            name: r.get::<String>(2).ok().flatten()?,
+                            table: r.get::<String>(3).ok().flatten()?,
+                            has_ext: r.get::<bool>(4).ok().flatten().unwrap_or(false),
+                            props,
+                        },
+                    ))
+                })
+                .collect()
+            })
+            // An empty list would be an empty answer that looks like one.
+            .unwrap_or_else(|e| pgrx::error!("could not list the node types of this graph: {e}"))
+    })
+}
+
+/// The stored node types of the graph type `tid` belongs to, with that
+/// graph — see [`query_stored_node_types`].
+pub(crate) fn stored_node_types_beside(tid: i32) -> Vec<(i32, StoredNodeType)> {
+    query_stored_node_types(
+        "t.graph_id = (SELECT graph_id FROM og_catalog.type WHERE type_id = $1)",
+        tid,
+    )
+}
+
+impl StoredNodeType {
+    pub(crate) fn tid(&self) -> i32 {
+        self.tid
+    }
+}
+
+/// The statement `og__node_json` / `og__node_prop` run for one node of type
+/// `t`, `$1` being its id: the whole node as `og_node_json` builds it, or one
+/// property of it as `og_node_json(id) -> prop` gives it. The same
+/// expressions the unlabelled scan's branches use.
+pub(crate) fn stored_node_read_sql(t: &StoredNodeType, prop: Option<&str>) -> String {
+    let what = match prop {
+        None => stored_node_json(t),
+        Some(p) => stored_node_prop(t, p),
+    };
+    format!("SELECT {what} FROM {} WHERE id = $1", t.table)
+}
+
 /// `jsonb_build_object` takes at most 100 arguments.
 const JSON_PAIRS_PER_CALL: usize = 50;
 
 /// The whole node, as `og_node_json` builds it, from one branch's columns:
 /// `{_id, _type} || <declared properties that are not null> || <__ext object>`.
-fn stored_node_json(t: &StoredNodeType) -> String {
+pub(crate) fn stored_node_json(t: &StoredNodeType) -> String {
     let head = format!("'_id', id, '_type', {}", sql_str(&t.name));
     let mut parts: Vec<String> = Vec::new();
     let plain: Vec<&(String, String, bool)> = t.props.iter().filter(|p| !p.2).collect();
@@ -3169,7 +3267,7 @@ fn stored_node_json(t: &StoredNodeType) -> String {
 
 /// Property `prop` of one branch's node as jsonb, with the precedence
 /// `og_node_json` gives it: `__ext` over the declared column over `_type`.
-fn stored_node_prop(t: &StoredNodeType, prop: &str) -> String {
+pub(crate) fn stored_node_prop(t: &StoredNodeType, prop: &str) -> String {
     let mut alts: Vec<String> = Vec::new();
     if t.has_ext {
         // `->` on a non-object __ext is NULL, as og_node_json ignores one.

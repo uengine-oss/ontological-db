@@ -67,10 +67,27 @@ That union is for a node that is *scanned*. An unlabelled node named by id
 (`id(n) = …`, `elementId(n) = …`, `id(n) IN […]` in the same `MATCH`'s
 `WHERE`, or `{_id: …}`), or reached from another node of its pattern that is
 labelled, filtered, bound earlier or named by id (`(a:P {k: 1})-[:K]->(m)`,
-also over `*1..n`), is read per id as before: `og_node`, then `og_node_json`
-for the properties. For a few rows the union only costs planning a branch per
-type; measured on 20–300 types it made a 5-row hop 10–130× slower, so these
-shapes keep the old plan at every type count.
+also over `*1..n`), is read per id: `og_node`, then its type's table for the
+properties. For a few rows the union only costs planning a branch per type;
+measured on 20–300 types it made a 5-row hop 10–130× slower, so these shapes
+keep the per-id plan at every type count.
+
+The per-id read goes through `og__node_json(id, type_id, epoch)` (the whole
+node) and `og__node_prop(id, type_id, prop, epoch)` (one property). Each runs a
+statement written once per connection and node type from the catalog — the
+same expressions as the union's branches, so the answer is the one
+`og_node_json(id)` gives — and kept prepared; `m.name` reads the property's
+column and `__ext`, not the whole row. `epoch` is the schema version the query
+was compiled under: a declared, promoted or renamed property makes the
+statement be written again. They run as the calling role, so the type table's
+privileges and row-level security apply as they did to `og_node_json`; with
+column grants, a property the role may read now comes back where
+`og_node_json` (which read the whole row) failed. `count(m)` reads no
+property, and `labels(m)` is a constant per type (a `CASE` on the type id),
+not a catalog walk per row. (Before 2026-12-10 each row called `og_node_json`, PL/pgSQL that
+plans a statement per call: 3,000 rows reached by one hop took about 90–115 ms
+here, now 17–33 ms.) A database whose SQL
+predates the two functions compiles to `og_node_json` as before.
 
 Variable-length paths never repeat a relationship within one path, which is what
 keeps a cycle from expanding forever. A bound left out follows Cypher: a missing
@@ -353,8 +370,9 @@ A node the role cannot see is gone from every place a query could meet it:
 Graphs with no RLS compile and read exactly as before. With RLS on, on 20,000
 nodes / 60,000 edges with 10% hidden, the walk of `*` (1..8 hops, 5,228
 trails for a reader) takes about 20 ms against 45 ms for the recursive CTE
-it replaced (2026-12-09); end to end the query is dominated by reading the
-end nodes' properties (`og_node_json` per row, about 700 ms here). RLS
+it replaced (2026-12-09). The end nodes' properties are read through
+`og__node_prop` / `og__node_json` (see unlabelled nodes above): end to end
+the reader's `*` query went from about 250 ms to 70 ms on 2026-12-10. RLS
 switched on or off with plain `ALTER TABLE … ROW LEVEL SECURITY` is noticed too
 (an event trigger), so a plan compiled before the change is not reused.
 

@@ -954,3 +954,17 @@ GRANT EXECUTE ON FUNCTION og__vl_more(int8, int8[], int4[], "char", int4) TO PUB
 -- og__reach above.
 ALTER FUNCTION og__trails(int8, int4[], "char", int4, int4, bool) ROWS 100;
 GRANT EXECUTE ON FUNCTION og__trails(int8, int4[], "char", int4, int4, bool) TO PUBLIC;
+
+-- og__node_json / og__node_prop: `og_node_json(id)` and `og_node_json(id) -> prop`
+-- for a node of a known type (the type_id of its og_node row), from a statement
+-- prepared once per backend and type (D31; cypher/node_read.rs). The Cypher
+-- compiler uses them for unlabelled nodes reached by a hop or named by id. They
+-- run as the caller — the type table's own privileges and row-level security
+-- decide what they return, as they do for og_node_json — so they are open to
+-- all. `epoch` is the schema version the calling SQL was compiled under.
+CREATE FUNCTION og__node_json(id int8, type_id int4, epoch int8) RETURNS jsonb
+LANGUAGE c STABLE STRICT AS 'MODULE_PATHNAME', 'og__node_json';
+CREATE FUNCTION og__node_prop(id int8, type_id int4, prop text, epoch int8) RETURNS jsonb
+LANGUAGE c STABLE STRICT AS 'MODULE_PATHNAME', 'og__node_prop';
+GRANT EXECUTE ON FUNCTION og__node_json(int8, int4, int8) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION og__node_prop(int8, int4, text, int8) TO PUBLIC;
