@@ -276,6 +276,13 @@ pub fn resolve_or_create_label_set(gid: i32, graph: &str, labels: &[String], kin
     if labels.is_empty() {
         error!("CREATE requires a label per new node");
     }
+    // Every label already exists and sits on one chain, widest first: nothing
+    // to create or adopt, so no catalog lock (D27). Taking it here on every
+    // write serialised all Cypher writes to a graph until commit, whether or
+    // not they changed its schema.
+    if let Some(t) = existing_label_chain(gid, labels) {
+        return t;
+    }
     // Hold the graph's catalog lock across the whole look-then-create loop.
     // Taking it only inside `create_type_inner` would still let two writers of
     // the *same* new label both read "absent" here, and the loser would fail
@@ -314,6 +321,21 @@ pub fn resolve_or_create_label_set(gid: i32, graph: &str, labels: &[String], kin
         ),
         Err(e) => error!("{e}"),
     }
+}
+
+/// The type a label list names when every label exists and each one is a
+/// subtype of all the labels before it — the case in which
+/// `resolve_or_create_label_set` would create nothing and adopt nothing.
+fn existing_label_chain(gid: i32, labels: &[String]) -> Option<i32> {
+    let mut ids: Vec<i32> = Vec::with_capacity(labels.len());
+    for name in labels {
+        let t = try_type_id(gid, name)?;
+        if !ids.iter().all(|p| *p == t || labeling::og_is_subtype(t, *p)) {
+            return None;
+        }
+        ids.push(t);
+    }
+    ids.last().copied()
 }
 
 /// Place an already-declared type under `parents`, if that is safe.
@@ -850,6 +872,23 @@ pub fn create_type_inner(
         })
         .collect();
 
+    // The new type joins the union views of its ancestors. Lock them (and
+    // their build locks) before any DDL, all at once (D27); a root type
+    // touches no existing view at all.
+    let ancestor_tids: Vec<i32> = {
+        let mut v: Vec<i32> = Vec::new();
+        for pid in &parent_ids {
+            for a in labeling::og_supertypes(*pid) {
+                if !v.contains(&a) {
+                    v.push(a);
+                }
+            }
+        }
+        v
+    };
+    let ancestor_views = crate::cypher::views::affected_views(&ancestor_tids);
+    crate::catalog::schema_lock::lock_all_or_nothing(&crate::cypher::views::view_needs(&ancestor_views));
+
     let tid = crate::spiu::one_mut::<i32>(
         "INSERT INTO og_catalog.type (type_id, graph_id, name, kind, is_abstract)
          VALUES (nextval('og_catalog.type_id_seq')::int4, $1, $2, $3::text::\"char\", $4)
@@ -909,7 +948,9 @@ pub fn create_type_inner(
     )
     .expect("id alloc init failed");
 
-    labeling::relabel_graph(gid);
+    // Only the ancestors' views change; the graph's other views stay where
+    // readers are using them (D27).
+    labeling::relabel_graph_keep_views(gid);
 
     // Settings declared on an ancestor reach a subtype created later: the
     // labels above are what make the ancestry visible, so this comes after.
@@ -925,6 +966,7 @@ pub fn create_type_inner(
         inherit_history_capture(graph, tid);
         crate::security::replay_write_grants(tid);
     }
+    crate::cypher::views::refresh_views(&ancestor_views);
     tid
 }
 
@@ -1027,9 +1069,60 @@ fn og_add_property(
     is_key: default!(bool, false),
 ) {
     let gid = graph_id(graph);
+    // The look and the change are one step per graph (D27): two sessions
+    // adding the same property both saw it absent and the loser failed on
+    // `property_type_id_name_key`.
+    labeling::lock_graph_catalog(gid);
     let tid = type_id(gid, type_name);
     let dtype = map_data_type(data_type);
     let col = column_name(prop);
+
+    // Declaring what is already declared, exactly as it is, changes nothing —
+    // so a second session declaring the same property is not an error.
+    if let Some((dt, req, key)) = Spi::connect(|client| {
+        client
+            .select(
+                "SELECT data_type, coalesce(required, false), coalesce(is_key, false)
+                   FROM og_catalog.property WHERE type_id = $1 AND name = $2",
+                Some(1),
+                &[tid.into(), prop.into()],
+            )
+            .ok()
+            .and_then(|mut r| r.next())
+            .and_then(|r| Some((r.get::<String>(1).ok()??, r.get::<bool>(2).ok()??, r.get::<bool>(3).ok()??)))
+    }) {
+        if dt == dtype && req == required && key == is_key {
+            return;
+        }
+        error!(
+            "property '{prop}' already exists on '{type_name}' as {dt}{}{}; \
+             it cannot be declared again as {dtype}{}{}",
+            if req { " required" } else { "" },
+            if key { " key" } else { "" },
+            if required { " required" } else { "" },
+            if is_key { " key" } else { "" },
+        );
+    }
+
+    // Every relation this change alters or rebuilds, locked all at once before
+    // the first DDL statement (D27): the type tables of the type and its
+    // subtypes, their history tables and alias views, and the union views of
+    // every type above them.
+    let subs = labeling::og_subtypes(tid);
+    let views = crate::cypher::views::affected_views(&subs);
+    let mut needs = crate::cypher::views::view_needs(&views);
+    for sub in &subs {
+        if let Some(sub_name) = try_type_name(*sub) {
+            needs.push(crate::catalog::schema_lock::Need::Relation(alias_view_name(&sub_name)));
+        }
+        if let Some(table) = storage_table(*sub) {
+            if let Some(h) = crate::temporal::history_table(&table) {
+                needs.push(crate::catalog::schema_lock::Need::Relation(h));
+            }
+            needs.push(crate::catalog::schema_lock::Need::Relation(table));
+        }
+    }
+    crate::catalog::schema_lock::lock_all_or_nothing(&needs);
 
     if required {
         // Relation instances live in og_edge, not og_node; counting only nodes
@@ -1112,7 +1205,10 @@ fn og_add_property(
         // A grant on "every property" of a type covers this column too.
         crate::security::replay_write_grants(sub);
     }
-    labeling::bump_schema_version(gid, &format!("add property {type_name}.{prop}"));
+    // Rebuild the views that select the new column in place rather than
+    // dropping every view of the graph (D27).
+    labeling::record_schema_version(gid, &format!("add property {type_name}.{prop}"));
+    crate::cypher::views::refresh_views(&views);
 }
 
 /// Create a secondary index on a declared property (spec 001 FR-016).

@@ -34,6 +34,31 @@ pub fn alloc_id(type_id: i32) -> i64 {
     id::make_id(0, type_id, local)
 }
 
+/// Take the insert lock on a type table before allocating ids for it (D27).
+///
+/// Id allocation holds a row lock on the type's `og_id_alloc` row until commit,
+/// and the insert that follows needs `ROW EXCLUSIVE` on the table. A write
+/// that grows the type's schema holds `ACCESS EXCLUSIVE` on the table first and
+/// allocates afterwards — the opposite order — so a plain write that had just
+/// allocated waited for the table while the grower waited for the row:
+/// "deadlock detected". Taking the table lock first puts every writer in the
+/// same order. The insert would take the same lock a moment later anyway.
+pub fn lock_table_for_insert(table: &str) {
+    let (schema, rel) = table.split_once('.').unwrap_or(("og_data", table));
+    let schema = std::ffi::CString::new(schema).expect("table name");
+    let rel = std::ffi::CString::new(rel).expect("table name");
+    unsafe {
+        let rv = pgrx::pg_sys::makeRangeVar(schema.as_ptr() as *mut _, rel.as_ptr() as *mut _, -1);
+        pgrx::pg_sys::RangeVarGetRelidExtended(
+            rv,
+            pgrx::pg_sys::RowExclusiveLock as pgrx::pg_sys::LOCKMODE,
+            0,
+            None,
+            std::ptr::null_mut(),
+        );
+    }
+}
+
 /// Allocate `n` consecutive local ids in one statement (a bulk write, D18).
 /// The same ids `n` calls of `alloc_id` would hand out, in the same order.
 pub fn alloc_ids(type_id: i32, n: usize) -> Vec<i64> {
@@ -350,6 +375,26 @@ fn reconcile_props(type_id: i32, payloads: &[&Value], existing: &[(String, Strin
         return false;
     };
 
+    // The schema has to grow (or a column change type). Decide under the
+    // graph's catalog lock, from the catalog as it is once the lock is held
+    // (D27): another session may have added the same column a moment ago, and
+    // adding it again failed on `property_type_id_name_key`. The caller reads
+    // the property rows again whenever this returns true, so it plans against
+    // the same catalog.
+    labeling::lock_graph_catalog(gid);
+    let fresh = property_rows(type_id);
+    let existing: &[(String, String, String)] = &fresh;
+    let clean = wants.iter().all(|(key, kw)| {
+        kw.conflict.is_none()
+            && match existing.iter().find(|(n, _, _)| n == key) {
+                None => false,
+                Some((_, _, dt)) => type_accepts(dt, kw.want),
+            }
+    });
+    if clean {
+        return true;
+    }
+
     let mut mode_cache: Option<MismatchMode> = None;
     let mut mode = move || *mode_cache.get_or_insert_with(mismatch_mode);
     let mut schema_cache: Option<bool> = None;
@@ -434,7 +479,7 @@ fn reconcile_props(type_id: i32, payloads: &[&Value], existing: &[(String, Strin
         }
     }
 
-    let mut changed = false;
+    let mut changed = true;
     let mut retyped: Vec<String> = Vec::new();
     for step in steps {
         match step {
@@ -463,8 +508,8 @@ fn reconcile_props(type_id: i32, payloads: &[&Value], existing: &[(String, Strin
         // and it is per backend: SQL another session compiled against the old
         // column type stays cached until the version moves. `og_add_property`
         // bumps for the branch above; a column's type changing is no less a
-        // schema change.
-        labeling::bump_schema_version(gid, &retyped.join(", "));
+        // schema change. `retype_family` has rebuilt the views it touched.
+        labeling::record_schema_version(gid, &retyped.join(", "));
     }
     changed
 }
@@ -578,9 +623,32 @@ fn retype_family(gid: i32, type_id: i32, type_name: &str, key: &str, from: &[&st
     // `v_<tid>` / `ve_<tid>` select this column, and PostgreSQL refuses to
     // alter the type of a column a view depends on — so once anyone had read
     // the type, this write failed and took the whole transaction with it (the
-    // PDF's "case B"). The graph's views, not the type's: a subtype's table is
-    // a branch of every ancestor's union view. They are rebuilt lazily.
-    crate::cypher::views::drop_views_for_graph(gid);
+    // PDF's "case B"). The views of every type above a family member: a
+    // subtype's table is a branch of every ancestor's union view.
+    //
+    // D27: everything this change alters is locked at once before the first
+    // DDL statement (views, tables, history tables, alias views), and the views
+    // dropped here are built again before the write commits, so a reader never
+    // finds them missing. Dropping the whole graph's views instead deadlocked
+    // with readers holding a view of an unrelated type.
+    let _ = gid;
+    let member_ids: Vec<i32> = members.iter().map(|m| m.0).collect();
+    let views = crate::cypher::views::affected_views(&member_ids);
+    let mut needs = crate::cypher::views::view_needs(&views);
+    for (_, _, _, table, name) in &members {
+        needs.push(crate::catalog::schema_lock::Need::Relation(format!(
+            "og_data.\"{}\"",
+            name.replace('"', "\"\"")
+        )));
+        if let Some(table) = table {
+            if let Some(h) = crate::temporal::history_table(table) {
+                needs.push(crate::catalog::schema_lock::Need::Relation(h));
+            }
+            needs.push(crate::catalog::schema_lock::Need::Relation(table.clone()));
+        }
+    }
+    crate::catalog::schema_lock::lock_all_or_nothing(&needs);
+    let dropped = crate::cypher::views::drop_views(&views);
 
     let mut done_ids: Vec<i32> = Vec::new();
     let mut done_cols: Vec<String> = Vec::new();
@@ -644,6 +712,7 @@ fn retype_family(gid: i32, type_id: i32, type_name: &str, key: &str, from: &[&st
         &[done_ids.into(), done_cols.into(), to.into()],
     )
     .unwrap_or_else(|e| error!("could not record '{key}' as {to}: {e}"));
+    crate::cypher::views::refresh_dropped(&dropped);
 }
 
 /// Views (plain or materialised) that read column `col` of `table`, as
@@ -797,6 +866,7 @@ pub fn create_node_inner(_gid: i32, tid: i32, type_name: &str, props: Value) -> 
         vals.push(ext);
     }
     crate::security::check_write(tid, &table, crate::security::WriteOp::Create, &cols);
+    lock_table_for_insert(&table);
     let nid = alloc_id(tid);
 
     Spi::run_with_args(
@@ -850,6 +920,7 @@ pub fn create_nodes_bulk(tid: i32, type_name: &str, payloads: Vec<Value>) -> Vec
         vals.push(ext);
     }
     crate::security::check_write(tid, &table, crate::security::WriteOp::Create, &cols);
+    lock_table_for_insert(&table);
     let ids = alloc_ids(tid, payloads.len());
 
     Spi::run_with_args(
@@ -1103,6 +1174,7 @@ pub fn create_edge_inner(
         vals.push(ext);
     }
     crate::security::check_write(tid, &table, crate::security::WriteOp::Create, &cols);
+    lock_table_for_insert(&table);
     let eid = alloc_id(tid);
 
     Spi::run_with_args(
@@ -1174,6 +1246,7 @@ pub fn create_edges_bulk(tid: i32, rel_type: &str, src: Vec<i64>, dst: Vec<i64>,
         vals.push(ext);
     }
     crate::security::check_write(tid, &table, crate::security::WriteOp::Create, &cols);
+    lock_table_for_insert(&table);
     let ids = alloc_ids(tid, payloads.len());
 
     Spi::run_with_args(

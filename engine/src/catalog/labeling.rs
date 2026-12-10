@@ -140,13 +140,30 @@ fn assign(
 /// is the fallback path — [`insert_between`] handles the common case without
 /// touching existing labels.
 pub fn relabel_graph(graph_id: i32) {
+    if relabel_labels(graph_id) {
+        bump_schema_version(graph_id, "relabel");
+    }
+}
+
+/// [`relabel_graph`] for a change that rebuilds the union views it affects
+/// itself (a new type: its ancestors' views, D27) — records the schema version
+/// but leaves the graph's other views in place, so readers using them are not
+/// in the way.
+pub fn relabel_graph_keep_views(graph_id: i32) {
+    if relabel_labels(graph_id) {
+        record_schema_version(graph_id, "relabel");
+    }
+}
+
+/// Rewrite the labels; false when the graph has no types.
+fn relabel_labels(graph_id: i32) -> bool {
     // Before reading the DAG: the read has to be inside the same critical
     // section as the write, or two callers relabel from the same stale picture.
     lock_graph_catalog(graph_id);
 
     let dag = load_dag(graph_id);
     if dag.is_empty() {
-        return;
+        return false;
     }
 
     // Roots = types with no parent inside this graph.
@@ -194,8 +211,7 @@ pub fn relabel_graph(graph_id: i32) {
         )
         .expect("failed to insert label");
     }
-
-    bump_schema_version(graph_id, "relabel");
+    true
 }
 
 pub fn bump_schema_version(graph_id: i32, description: &str) {
@@ -203,6 +219,14 @@ pub fn bump_schema_version(graph_id: i32, description: &str) {
     // change invalidates them (spec 003 / cypher::views) — but only this
     // graph's, since an inheritance chain never leaves its graph.
     crate::cypher::views::drop_views_for_graph(graph_id);
+    record_schema_version(graph_id, description);
+}
+
+/// Record a schema version without dropping the graph's union views. For the
+/// schema-growth paths (D27), which rebuild exactly the views they change in
+/// place (`views::refresh_views`) instead of dropping every view of the graph
+/// under the readers using them.
+pub fn record_schema_version(graph_id: i32, description: &str) {
     // The whole catalog of the graph as it stands after this change, so "what
     // structure was this written under?" has an answer (spec 012 FR-009).
     Spi::run_with_args(

@@ -3,4 +3,5 @@
 pub mod evolution;
 pub mod labeling;
 pub mod privileges;
+pub mod schema_lock;
 pub mod types;

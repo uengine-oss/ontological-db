@@ -183,6 +183,25 @@ and a failing row still fails the whole statement.
 `SET og.type_mismatch = 'text'` restores the behaviour before 2026-12-09 (the
 column is widened to `text` for good). It is transitional and will go away.
 
+**Concurrent writes and schema growth.** A write that adds a label, a
+relationship type or a property column, or promotes a column to `float8`,
+changes the schema inside the writer's transaction. Such writes to one graph
+are serialised by a per-graph lock, taken before the statement's read part when
+the query shows it may grow the schema, and each decides again once it holds
+the lock — so sessions introducing the same new label, type or property at once
+all succeed and it is created once. Writes into existing labels and properties
+take no such lock. (Writes that create nodes or relationships of the *same*
+type still queue on that type's id allocation until commit, as before.) The
+union views a change affects — the changed type's and its ancestors' — are
+rebuilt in place before the write commits (`CREATE OR REPLACE VIEW` when only
+columns were added, so objects depending on them survive); other views are not
+touched, and readers running meanwhile wait for the change or read the view's
+body inline, never failing with "relation does not exist". A promotion
+(`int8` → `float8`) still has to drop and rebuild the views over the column, and
+a user view built on one of them goes with it. `og_add_property` with exactly
+the declaration that already exists does nothing; a different declaration of
+the same name is refused.
+
 ### Expressions
 
 ```

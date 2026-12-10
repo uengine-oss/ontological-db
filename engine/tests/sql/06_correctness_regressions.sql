@@ -215,10 +215,12 @@ BEGIN
         RAISE EXCEPTION '% was dropped by a schema change in another graph', v;
     END IF;
 
-    -- A new label in the SAME graph must still invalidate it.
+    -- A new, unrelated label in the SAME graph leaves it alone too (D27: only
+    -- the views a change makes stale are touched, and those are rebuilt in
+    -- place — see 34_concurrent_schema_growth.sql).
     PERFORM og_cypher('reg', 'CREATE (:BrandNewHere {name:"z"})');
-    IF to_regclass(v) IS NOT NULL THEN
-        RAISE EXCEPTION '% survived a schema change in its own graph', v;
+    IF to_regclass(v) IS NULL THEN
+        RAISE EXCEPTION '% was dropped by an unrelated schema change in its own graph', v;
     END IF;
 
     PERFORM og_drop_graph('reg_other');

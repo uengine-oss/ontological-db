@@ -121,6 +121,19 @@ pub(crate) fn compile_cached(graph: &str, query: &str) -> Result<(String, Vec<St
     if views::take_created_view() {
         return Ok(out);
     }
+    // The schema version moves when a change *starts* (a sequence), not when
+    // it commits. SQL compiled while a change of this graph is in flight — in
+    // another session, or in this transaction — describes the catalog before
+    // it, and cached under the new version it would stay wrong after the
+    // change commits: a label created a moment ago matching nothing, a new
+    // property read as null (D27). Use it, do not keep it.
+    let in_flight = crate::spiu::one::<i32>("SELECT graph_id FROM og_catalog.graph WHERE name = $1", &[graph.into()])
+        .ok()
+        .flatten()
+        .is_some_and(crate::catalog::schema_lock::schema_change_in_flight);
+    if in_flight {
+        return Ok(out);
+    }
     PLAN_CACHE.with(|cache| {
         let mut m = cache.borrow_mut();
         if m.len() > 512 {
@@ -320,6 +333,17 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
     }
 
     let gid = crate::catalog::types::graph_id(graph);
+
+    // A write that may grow the schema takes the graph's catalog lock *before*
+    // its read part (D27). The read part locks the views and tables it reads
+    // until commit; growing a type it read needs `ACCESS EXCLUSIVE` on them.
+    // Taking the catalog lock only then, two such writers each held what the
+    // other needed — one waiting for the catalog lock, the other for the
+    // table: "deadlock detected". Writes that cannot grow the schema take no
+    // lock and do not wait for one another.
+    if write_may_grow_schema(gid, q, params) {
+        crate::catalog::labeling::lock_graph_catalog(gid);
+    }
 
     // 1. Evaluate the read part (if any) to produce bindings.
     //
@@ -617,6 +641,157 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
         }
     }
     out
+}
+
+/// Could this write add a label, a relationship type or a property column, or
+/// change a column's type? Decided from the query and the catalog before
+/// anything runs (see `run_write`). Erring towards yes only costs
+/// serialisation; a no that turns out wrong falls back to taking the catalog
+/// lock where the schema actually grows, as every write did before.
+///
+/// Yes when a CREATE/MERGE names a label or relationship type that does not
+/// exist, or writes a key its type does not declare; when SET writes a key the
+/// variable's type does not declare (any type of the graph, when the variable
+/// has no label); when a float literal goes into an `int8` column. Keys of a
+/// `SET n += $map` parameter are read from the parameter.
+fn write_may_grow_schema(gid: i32, q: &Query, params: &Value) -> bool {
+    use crate::catalog::types::try_type_id;
+    let mut props: HashMap<i32, Vec<(String, String)>> = HashMap::new();
+    let mut declared = |tid: i32| -> Vec<(String, String)> {
+        props
+            .entry(tid)
+            .or_insert_with(|| {
+                Spi::connect(|client| {
+                    client
+                        .select(
+                            "SELECT name, data_type FROM og_catalog.property WHERE type_id = $1",
+                            None,
+                            &[tid.into()],
+                        )
+                        .map(|t| {
+                            t.filter_map(|r| Some((r.get::<String>(1).ok()??, r.get::<String>(2).ok()??)))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+            })
+            .clone()
+    };
+    // label (most specific) each variable is written or matched under
+    let mut var_type: HashMap<String, Option<i32>> = HashMap::new();
+    let type_of = |labels: &[String]| -> Result<Option<i32>, ()> {
+        let mut last = None;
+        for l in labels {
+            match try_type_id(gid, l) {
+                Some(t) => last = Some(t),
+                None => return Err(()),
+            }
+        }
+        Ok(last)
+    };
+    let keys_grow = |tid: i32, keys: &[(String, Expr)], declared: &mut dyn FnMut(i32) -> Vec<(String, String)>| -> bool {
+        let d = declared(tid);
+        keys.iter().any(|(k, v)| match d.iter().find(|(n, _)| n == k) {
+            None => true,
+            Some((_, dt)) => dt == "int8" && matches!(v, Expr::Lit(Lit::Float(_))),
+        })
+    };
+    let mut patterns: Vec<(&Pattern, bool)> = Vec::new();
+    let mut sets: Vec<&SetOp> = Vec::new();
+    for c in &q.clauses {
+        match c {
+            Clause::Match { patterns: ps, .. } => patterns.extend(ps.iter().map(|p| (p, false))),
+            Clause::Create(ps) => patterns.extend(ps.iter().map(|p| (p, true))),
+            Clause::Merge { pattern, on_create, on_match } => {
+                patterns.push((pattern, true));
+                sets.extend(on_create.iter().chain(on_match.iter()));
+            }
+            Clause::Set(items) => sets.extend(items.iter()),
+            _ => {}
+        }
+    }
+    for (p, writes) in &patterns {
+        for e in &p.elems {
+            match e {
+                PatElem::Node(np) => {
+                    let bound_ref = np.labels.is_empty()
+                        && np.var.as_ref().is_some_and(|v| var_type.contains_key(v));
+                    if bound_ref {
+                        continue;
+                    }
+                    let t = match type_of(&np.labels) {
+                        Ok(t) => t,
+                        Err(()) if *writes => return true,
+                        Err(()) => None,
+                    };
+                    if let Some(v) = &np.var {
+                        var_type.entry(v.clone()).or_insert(t);
+                    }
+                    if *writes {
+                        if let Some(t) = t {
+                            if keys_grow(t, &np.props, &mut declared) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                PatElem::Rel(rp) => {
+                    let t = match type_of(&rp.types[..rp.types.len().min(1)]) {
+                        Ok(t) => t,
+                        Err(()) if *writes => return true,
+                        Err(()) => None,
+                    };
+                    if let Some(v) = &rp.var {
+                        var_type.entry(v.clone()).or_insert(t);
+                    }
+                    if *writes {
+                        if let Some(t) = t {
+                            if keys_grow(t, &rp.props, &mut declared) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for op in sets {
+        let (var, keys): (&String, Vec<(String, Expr)>) = match op {
+            SetOp::Prop { var, prop, value } => (var, vec![(prop.clone(), value.clone())]),
+            SetOp::Map { var, value, .. } => match value {
+                Expr::Map(items) => (var, items.clone()),
+                Expr::Param(name) => match params.get(name) {
+                    Some(Value::Object(m)) => (var, m.keys().map(|k| (k.clone(), Expr::Lit(Lit::Null))).collect()),
+                    _ => continue,
+                },
+                _ => continue,
+            },
+            SetOp::Label { .. } => continue,
+        };
+        match var_type.get(var).copied().flatten() {
+            Some(t) => {
+                if keys_grow(t, &keys, &mut declared) {
+                    return true;
+                }
+            }
+            None => {
+                // No label to go by: a key no type of the graph declares.
+                let known = crate::spiu::one::<bool>(
+                    "SELECT bool_and(EXISTS (SELECT 1 FROM og_catalog.property p JOIN og_catalog.type t USING (type_id)
+                                              WHERE t.graph_id = $1 AND p.name = k))
+                       FROM unnest($2::text[]) k",
+                    &[gid.into(), keys.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>().into()],
+                )
+                .ok()
+                .flatten()
+                .unwrap_or(false);
+                if !known {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Fold a projection containing aggregates over the rows a write produced.
