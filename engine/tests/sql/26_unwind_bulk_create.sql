@@ -171,13 +171,24 @@ SELECT pg_temp.expect('RETURN the edge',
          'UNWIND $rows AS r MATCH (a:R {k: r.a}), (b:R {k: r.b}) CREATE (a)-[e:RW {w: r.w}]->(b) RETURN e.w AS w',
          '{"rows":[{"a":1,"b":2,"w":5},{"a":2,"b":3,"w":6}]}') r), '5,6');
 -- OPTIONAL MATCH can bind null: not covered, so it behaves exactly as with
--- og.bulk_write = off.
+-- og.bulk_write = off. (Since D32 a row whose OPTIONAL MATCH found nothing
+-- reaches the CREATE and a null endpoint is an error, as in Cypher — it used
+-- to be dropped — so the rows here all match; the null case is checked
+-- below.)
 SELECT og_create_graph(g), og_cypher(g, 'UNWIND [1, 2] AS k CREATE (:R {k: k})')
   FROM (VALUES ('opt1'), ('opt2')) v(g) \g /dev/null
 SELECT og_cypher('opt1', 'UNWIND $rows AS r OPTIONAL MATCH (a:R {k: r.a}) CREATE (a)-[:RO]->(:R {k: 0})',
-                 '{"rows":[{"a":1},{"a":9},{"a":2}]}') \g /dev/null
+                 '{"rows":[{"a":1},{"a":2},{"a":1}]}') \g /dev/null
 SELECT pg_temp.per_row('opt2', 'UNWIND $rows AS r OPTIONAL MATCH (a:R {k: r.a}) CREATE (a)-[:RO]->(:R {k: 0})',
-                       '[{"a":1},{"a":9},{"a":2}]');
+                       '[{"a":1},{"a":2},{"a":1}]');
+DO $$
+BEGIN
+  PERFORM og_cypher('opt1', 'UNWIND $rows AS r OPTIONAL MATCH (a:R {k: r.a}) CREATE (a)-[:RO]->(:R {k: 0})',
+                    '{"rows":[{"a":1},{"a":9},{"a":2}]}');
+  RAISE EXCEPTION 'a missing OPTIONAL MATCH endpoint was not refused';
+EXCEPTION WHEN others THEN
+  IF SQLERRM NOT LIKE '%null%' THEN RAISE; END IF;
+END $$;
 SELECT pg_temp.expect('OPTIONAL MATCH as per-row',
        (SELECT string_agg(r::text, ',' ORDER BY r::text) FROM og_cypher('opt1', 'MATCH (n) OPTIONAL MATCH (n)-[e]->(m) RETURN n.k AS a, type(e) AS t, m.k AS b') r),
        (SELECT string_agg(r::text, ',' ORDER BY r::text) FROM og_cypher('opt2', 'MATCH (n) OPTIONAL MATCH (n)-[e]->(m) RETURN n.k AS a, type(e) AS t, m.k AS b') r));

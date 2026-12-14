@@ -22,7 +22,7 @@ SELECT og_cypher_run(graph, query, params);    -- Bolt gateway: header {ok, writ
 | Construct | Notes |
 |---|---|
 | `MATCH` | multiple patterns, comma-separated |
-| `OPTIONAL MATCH` | the whole pattern, its `WHERE` and inline properties included (also those on variables bound before), is one left join: it matches, or gives exactly one row of nulls (also as the first clause) |
+| `OPTIONAL MATCH` | the whole pattern, its `WHERE` and inline properties included (also those on variables bound before), is one left join: it matches, or gives exactly one row of nulls (also as the first clause, and in the read part of a write statement). A clause that names only variables bound before it (`OPTIONAL MATCH (a) WHERE a.x = 1`, `OPTIONAL MATCH (a:Q)`) binds nothing new and keeps every row as it is |
 | `WHERE` | full expression language below |
 | `RETURN` | with `DISTINCT`, aliases, `*` |
 | `ORDER BY` | ascending/descending; may reference a `RETURN` alias |
@@ -156,6 +156,10 @@ without it. Fenced, an anchor of 500 nodes took
 
 Write clauses run over the bindings the read part produced, inside the caller's
 transaction. Adjacency is maintained in both directions in the same transaction.
+A row whose `OPTIONAL MATCH` found nothing reaches the write clauses with that
+variable null: `SET`/`REMOVE` on it and `DELETE` of it do nothing, while
+`CREATE` or `MERGE` with it as an endpoint is an error (before 2026-12-14 such
+a row was dropped, as under `MATCH`).
 
 **Bulk creation.** `UNWIND $rows AS r CREATE (n:L {…})` and
 `UNWIND $rows AS r MATCH (a …), (b …) CREATE (a)-[:T {…}]->(b)` are written

@@ -370,6 +370,18 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
         let mut c = compile::Compiler::new(graph);
         for clause in &read_clauses {
             match clause {
+                // OPTIONAL MATCH goes through the read path's clause compiler:
+                // its patterns and WHERE then form one left join, so a row
+                // with no match continues with nulls (D32, E28). Compiled
+                // pattern by pattern as below, the clause had no optional
+                // scope and its WHERE landed in the statement's WHERE — it
+                // dropped the row, as MATCH does. Plain MATCH compiles as it
+                // always has.
+                Clause::Match { patterns, optional: true, where_ } => {
+                    if let Err(e) = c.compile_match(patterns, true, where_.as_ref()) {
+                        error!("cypher error: {e}");
+                    }
+                }
                 Clause::Match { patterns, optional, where_ } => {
                     c.begin_match_clause();
                     for p in patterns {
@@ -1038,6 +1050,13 @@ fn create_pattern(graph: &str, gid: i32, p: &Pattern, env: &mut eval::Env, param
             PatElem::Node(np) => {
                 let id = match np.var.as_ref().and_then(|v| env.get(v)) {
                     Some(v) if v.get("_id").is_some() => v["_id"].as_i64().unwrap(),
+                    // Bound, but to null — an OPTIONAL MATCH that matched
+                    // nothing (D32). Creating a fresh node in its place would
+                    // invent the endpoint; Cypher refuses the row.
+                    Some(Value::Null) => error!(
+                        "cannot CREATE with node '{}': it is null (an OPTIONAL MATCH found nothing)",
+                        np.var.as_deref().unwrap_or_default()
+                    ),
                     _ => {
                         let tid = crate::catalog::types::resolve_or_create_label_set(
                             gid,
@@ -1165,6 +1184,19 @@ fn merge_pattern(
     // Try to find it first, with the pattern's inline properties as the key.
     // The key has to be resolved against `env` before compiling — see
     // `freeze_pattern_props`.
+    // A variable bound to null (an OPTIONAL MATCH that found nothing, D32)
+    // would match any node below and be created afresh otherwise.
+    for el in &p.elems {
+        let var = match el {
+            PatElem::Node(n) => n.var.as_deref(),
+            PatElem::Rel(r) => r.var.as_deref(),
+        };
+        if let Some(v) = var {
+            if matches!(env.get(v), Some(Value::Null)) {
+                error!("cannot MERGE with '{v}': it is null (an OPTIONAL MATCH found nothing)");
+            }
+        }
+    }
     let frozen = freeze_pattern_props(p, env, params);
     let p = &frozen;
     let mut c = compile::Compiler::new(graph);

@@ -764,6 +764,17 @@ impl Compiler {
         if self.regroup_optional(&scope) {
             return;
         }
+        // The clause joined nothing — it names only variables bound before it
+        // (`OPTIONAL MATCH (a) WHERE a.x = 7`, `OPTIONAL MATCH (a:Q)`). It
+        // binds no new variable either, so matched or not it yields the row
+        // as it is: its conditions decide nothing and are dropped (D32, E29).
+        // In WHERE they dropped the row. The temporal guard is no match
+        // condition and stays.
+        if scope.joins.is_empty() {
+            self.wheres
+                .extend(scope.preds.into_iter().filter(|p| p.starts_with("og_require_current(")));
+            return;
+        }
 
         for pred in scope.preds {
             // A predicate naming nothing this clause joined — only variables
