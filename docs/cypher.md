@@ -203,7 +203,12 @@ between a write clause and a reading clause, a query cannot end with a reading
 clause, `RETURN` must be the last clause, and a schema command cannot follow a
 write. A `CALL` before the first write clause (`CALL db.labels() YIELD label
 CREATE …`) runs the same way. (Before 2026-12-14 these clauses were skipped
-without an error, so their variables were null.)
+without an error, so their variables were null.) Only the variables the
+reading clauses name go to that SQL; the others stay with their row, and only
+the variables a later clause names come back. Its SQL is kept like a read
+query's (per graph, clauses and schema version), so the import shape above
+takes no longer as one statement than as two (`CREATE` the nodes, then `MATCH`
+both ends and `CREATE` the relationships).
 
 **Bulk creation.** `UNWIND $rows AS r CREATE (n:L {…})` and
 `UNWIND $rows AS r MATCH (a …), (b …) CREATE (a)-[:T {…}]->(b)` are written

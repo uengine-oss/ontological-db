@@ -317,6 +317,11 @@ fn run_read(graph: &str, query: &str, params: &Value, cap: Option<usize>) -> Vec
 /// rewritten rows invisible to it, so a read waiting on a promotion returned
 /// an empty type, and a write waiting on one matched nothing and wrote nothing.
 fn exec_json(sql: &str, params: &Value) -> Vec<Value> {
+    exec_json_owned(sql, params.clone())
+}
+
+/// [`exec_json`] taking the parameters, so a large one is not copied.
+fn exec_json_owned(sql: &str, params: Value) -> Vec<Value> {
     Spi::connect(|client| {
         let stmt = client
             .prepare(sql, &[pgrx::PgOid::BuiltIn(pgrx::PgBuiltInOids::JSONBOID)])
@@ -326,7 +331,7 @@ fn exec_json(sql: &str, params: &Value) -> Vec<Value> {
             unsafe { pg_sys::PushActiveSnapshot(pg_sys::GetTransactionSnapshot()) };
         }
         let table = client
-            .select(&stmt, None, &[JsonB(params.clone()).into()])
+            .select(&stmt, None, &[JsonB(params).into()])
             .unwrap_or_else(|e| error!("cypher execution failed: {e}\n--- compiled SQL ---\n{sql}"));
         let rows: Vec<Value> = table.filter_map(|r| r.get::<JsonB>(1).ok().flatten().map(|j| j.0)).collect();
         if fresh {
@@ -698,6 +703,17 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
                     // `WITH a, b.x AS y WHERE …` row by row: the row continues
                     // with the projected variables, or not at all.
                     Clause::With { proj, where_ } => {
+                        // `WITH n, r` that passes on exactly the row's
+                        // variables leaves it as it is (D44: a copy per row).
+                        let same = where_.is_none()
+                            && env.len() == proj.items.len()
+                            && proj.items.iter().all(|i| {
+                                matches!(&i.expr, Expr::Var(v) if i.alias.as_deref().unwrap_or(v) == v && env.contains_key(v))
+                            })
+                            && env.keys().all(|k| proj.items.iter().any(|i| matches!(&i.expr, Expr::Var(v) if v == k)));
+                        if same {
+                            continue;
+                        }
                         let next: eval::Env = match project::Projector::project_row(proj, &env, params) {
                             Ok(m) => m.into_iter().collect(),
                             Err(e) => error!("{e}"),
@@ -820,9 +836,11 @@ fn clause_name(c: &Clause) -> &'static str {
 /// `UNWIND`, `CALL` and the `WITH`s among them — over the rows the clauses
 /// before produced (D42).
 ///
-/// The rows go to the read compiler as a parameter, `UNWIND $__og_rows`, and
-/// each variable in scope comes out of it under its own name, as a value
-/// carried through `WITH` does in a read query. A node variable the clauses
+/// The rows go to the read compiler as a parameter, `UNWIND $__og_rows`
+/// numbered by its position, and each variable in scope the clauses name
+/// comes out of it under its own name, as a value carried through `WITH` does
+/// in a read query (one that they do not name stays here, and is put back on
+/// the rows by their number). A node variable the clauses
 /// use in a pattern is then looked up by its id, like any node carried
 /// through a `WITH`; so the read is the read path's own SQL: the same
 /// row-level security, the same `OPTIONAL MATCH`, `WHERE` and `WITH`. A
@@ -843,7 +861,6 @@ fn read_after_write(
         return rows;
     }
     const ROWS: &str = "__og_rows";
-    const ROW: &str = "__og_r";
     const ORD: &str = "__og_i";
     let mut names: Vec<String> = Vec::new();
     for env in &rows {
@@ -854,18 +871,32 @@ fn read_after_write(
         }
     }
     names.sort();
+    let named: String = clauses.iter().map(|c| format!("{c:?}")).collect();
+    // A variable the clauses do not name passes through them unchanged when
+    // they only match and unwind (no WITH or CALL to end its scope): it stays
+    // here and is put back on every row its row produced, instead of going to
+    // SQL and back as JSON (D44: in `UNWIND $rows AS r CREATE (n …) WITH n, r
+    // MATCH (m {k: r.u}) CREATE (n)-[:R]->(m)` that was `n` on 20,000 rows).
+    let simple = clauses.iter().all(|c| matches!(c, Clause::Match { .. } | Clause::Unwind { .. }));
+    let (passed, sent): (Vec<String>, Vec<String>) =
+        names.into_iter().partition(|k| simple && !named.contains(&format!("{k:?}")));
+    // What is sent comes back from SQL (or is not needed after): taken out of
+    // the rows, not copied; the rows keep what passes through.
+    let mut rows = rows;
     let payload: Vec<Value> = rows
-        .into_iter()
-        .enumerate()
-        .map(|(i, env)| {
-            let mut m: Map<String, Value> = env.into_iter().collect();
-            m.insert(ORD.into(), json!(i));
-            Value::Object(m)
+        .iter_mut()
+        .map(|env| {
+            // One variable goes as itself, more as a map of them; the SQL
+            // numbers the rows (`compile_after_write`).
+            match sent.as_slice() {
+                [] => Value::Null,
+                [k] => env.remove(k).unwrap_or(Value::Null),
+                _ => Value::Object(sent.iter().filter_map(|k| env.remove(k).map(|v| (k.clone(), v))).collect()),
+            }
         })
         .collect();
     // The query's own parameters, those the clauses name: an import's
     // `$rows` is already in the rows, as `r`, and need not travel twice.
-    let named: String = clauses.iter().map(|c| format!("{c:?}")).collect();
     let mut p: Map<String, Value> = match params {
         Value::Object(m) => m
             .iter()
@@ -876,28 +907,113 @@ fn read_after_write(
     };
     p.insert(ROWS.into(), Value::Array(payload));
 
+    // The SQL depends on the graph, the clauses, the variables sent and what
+    // the clauses after use; it is kept like a read query's (`compile_cached`,
+    // same key parts and the same reasons not to keep it). D44: compiling it
+    // was a fixed 0.2 ms of every such statement.
+    let later: String = rest.iter().map(|c| format!("{c:?}")).collect();
+    let key = (graph.to_string(), format!("{named}\u{1}{}\u{1}{later}", sent.join(",")), schema_epoch(), max_var_length());
+    let hit = RAW_CACHE.with(|c| c.borrow().get(&key).cloned());
+    let (sql, slim, ordered) = match hit {
+        Some(v) => v,
+        None => {
+            views::take_created_view();
+            let v = compile_after_write(graph, clauses, rest, &sent);
+            let in_flight = views::take_created_view()
+                || crate::spiu::one::<i32>("SELECT graph_id FROM og_catalog.graph WHERE name = $1", &[graph.into()])
+                    .ok()
+                    .flatten()
+                    .is_some_and(crate::catalog::schema_lock::schema_change_in_flight);
+            if !in_flight {
+                RAW_CACHE.with(|cache| {
+                    let mut m = cache.borrow_mut();
+                    if m.len() > 512 {
+                        m.clear();
+                    }
+                    m.insert(key, v.clone());
+                });
+            }
+            v
+        }
+    };
+    let mut out = exec_json_owned(&sql, Value::Object(p));
+    // Back in input order (sorted here: in SQL the key is a jsonb value and
+    // the sort of 20,000 rows went to disk).
+    if ordered {
+        out.sort_by_key(|r| r.get(ORD).and_then(Value::as_u64).unwrap_or(u64::MAX));
+    }
+    out.into_iter()
+        .map(|row| match row {
+            Value::Object(m) => {
+                let mut env: eval::Env = HashMap::with_capacity(m.len() + passed.len());
+                if !passed.is_empty() {
+                    let from = m.get(ORD).and_then(Value::as_u64).and_then(|i| rows.get(i as usize));
+                    let from = from.unwrap_or_else(|| error!("reading after a write: a row lost its origin"));
+                    for k in &passed {
+                        if let Some(v) = from.get(k) {
+                            env.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                for (k, v) in m {
+                    if k.starts_with("__og_") {
+                        continue;
+                    }
+                    // An OPTIONAL MATCH that found nothing: null, not {_id: null}.
+                    let v = if slim.contains(&k) && !v.is_null() { json!({ "_id": v }) } else { v };
+                    env.insert(k, v);
+                }
+                env
+            }
+            _ => HashMap::new(),
+        })
+        .collect()
+}
+
+thread_local! {
+    /// `read_after_write`'s compiled SQL, with the variables it returns as ids
+    /// and whether its rows come back in input order. Key: (graph, clauses,
+    /// variables sent, clauses after, schema epoch, og.max_var_length).
+    static RAW_CACHE: RefCell<HashMap<(String, String, i64, u32), (String, Vec<String>, bool)>> =
+        RefCell::new(HashMap::new());
+}
+
+/// The SQL of `read_after_write`: `UNWIND $__og_rows`, each sent variable out
+/// of it under its own name, the clauses, and every variable bound after them
+/// that a later clause names (a node only read by id comes out as its id).
+fn compile_after_write(graph: &str, clauses: &[&Clause], rest: &[&Clause], sent: &[String]) -> (String, Vec<String>, bool) {
+    const ROWS: &str = "__og_rows";
+    const ROW: &str = "__og_r";
+    const ORD: &str = "__og_i";
     let mut c = compile::Compiler::new(graph);
     let carry = Clause::With {
         proj: Projection {
-            items: std::iter::once(ORD.to_string())
-                .chain(names)
-                .map(|k| ReturnItem { expr: Expr::Prop(Box::new(Expr::Var(ROW.into())), k.clone()), alias: Some(k) })
+            items: std::iter::once(ReturnItem { expr: Expr::Var(ORD.into()), alias: Some(ORD.into()) })
+                .chain(sent.iter().map(|k| {
+                    let expr = match sent {
+                        [_] => Expr::Var(ROW.into()),
+                        _ => Expr::Prop(Box::new(Expr::Var(ROW.into())), k.clone()),
+                    };
+                    ReturnItem { expr, alias: Some(k.clone()) }
+                }))
                 .collect(),
             ..Default::default()
         },
         where_: None,
     };
     // A node the clauses after the read use only by its id (`… MATCH (m …)
-    // CREATE (n)-[:R]->(m)`) comes out as its id, not as JSON built for it.
+    // CREATE (n)-[:R]->(m)`) comes out as its id, not as JSON built for it; a
+    // variable no later clause names (`r` there) does not come out at all.
     let mut slim: Vec<String> = Vec::new();
-    let (compiled, ordered) = (|| -> Result<(compile::Compiled, bool), String> {
-        c.compile_unwind(&Expr::Param(ROWS.into()), ROW)?;
+    (|| -> Result<(String, Vec<String>, bool), String> {
+        c.compile_unwind_numbered(&Expr::Param(ROWS.into()), ROW, ORD)?;
         c.compile_read_clause(&carry)?;
         for cl in clauses {
             c.compile_read_clause(cl)?;
         }
         let vars = c.bound_vars();
         let ordered = vars.iter().any(|v| v == ORD) && !clauses.iter().any(|c| matches!(c, Clause::With { .. }));
+        let vars: Vec<String> = vars.into_iter().filter(|v| v == ORD || clauses_name(rest, v)).collect();
         for v in &vars {
             if matches!(c.binding(v), Some(compile::Bind::Node { .. })) && !clauses_read(rest, v) {
                 slim.push(v.clone());
@@ -917,29 +1033,19 @@ fn read_after_write(
                 .collect(),
             ..Default::default()
         };
-        c.build_select_pub(&proj).map(|sql| (sql, ordered))
+        c.build_select_pub(&proj).map(|compiled| (compiled.sql, slim.clone(), ordered))
     })()
-    .unwrap_or_else(|e| error!("cypher error: {e}"));
-    let mut out = exec_json(&compiled.sql, &Value::Object(p));
-    // Back in input order (sorted here: in SQL the key is a jsonb value and
-    // the sort of 20,000 rows went to disk).
-    if ordered {
-        out.sort_by_key(|r| r.get(ORD).and_then(Value::as_u64).unwrap_or(u64::MAX));
-    }
-    out.into_iter()
-        .map(|row| match row {
-            Value::Object(m) => m
-                .into_iter()
-                .filter(|(k, _)| !k.starts_with("__og_"))
-                .map(|(k, v)| {
-                    // An OPTIONAL MATCH that found nothing: null, not {_id: null}.
-                    let v = if slim.contains(&k) && !v.is_null() { json!({ "_id": v }) } else { v };
-                    (k, v)
-                })
-                .collect(),
-            _ => HashMap::new(),
-        })
-        .collect()
+    .unwrap_or_else(|e| error!("cypher error: {e}"))
+}
+
+/// Could `clauses` name `var` at all — or every variable, through `*`?
+/// Conservative, from the debug form (any quoted `"var"` counts).
+fn clauses_name(clauses: &[&Clause], var: &str) -> bool {
+    let q = format!("{var:?}");
+    clauses.iter().any(|c| match c {
+        Clause::Return(p) | Clause::With { proj: p, .. } if p.items.iter().any(|i| matches!(i.expr, Expr::Star)) => true,
+        _ => format!("{c:?}").contains(&q),
+    })
 }
 
 /// An expression's value on the write path: a Cypher type error is raised

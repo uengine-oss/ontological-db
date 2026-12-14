@@ -743,6 +743,26 @@ impl Compiler {
         Ok(())
     }
 
+    /// `compile_unwind`, with `ord` bound to each element's position (from 0)
+    /// in the list: the write path's read after a write numbers its rows so
+    /// (D44) rather than sending a number inside every element.
+    pub fn compile_unwind_numbered(&mut self, expr: &Expr, alias: &str, ord: &str) -> CResult<()> {
+        self.compile_unwind(expr, alias)?;
+        let a = match self.binds.get(alias) {
+            Some(Bind::Scalar { sql }) => sql.trim_end_matches(".v").to_string(),
+            _ => return Err("UNWIND did not bind its alias".into()),
+        };
+        let last = self.from.last_mut().ok_or("UNWIND added no source")?;
+        let plain = format!(" AS {a}(v)");
+        if !last.ends_with(&plain) {
+            return Err("UNWIND source has an unexpected form".into());
+        }
+        last.truncate(last.len() - plain.len());
+        last.push_str(&format!(" WITH ORDINALITY AS {a}(v, o)"));
+        self.binds.insert(ord.to_string(), Bind::Scalar { sql: format!("to_jsonb({a}.o - 1)") });
+        Ok(())
+    }
+
     /// `col = r.key` where r comes from `UNWIND $param AS r`: the same match
     /// restated as `col = ANY(<every r.key>::type[])`. It is implied by the
     /// join, so it changes no result; what it adds is a filter on the column
