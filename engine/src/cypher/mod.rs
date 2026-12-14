@@ -858,12 +858,18 @@ fn read_after_write(
             Value::Object(m)
         })
         .collect();
-    let mut p = match params {
-        Value::Object(m) => m.clone(),
+    // The query's own parameters, those the clauses name: an import's
+    // `$rows` is already in the rows, as `r`, and need not travel twice.
+    let named: String = clauses.iter().map(|c| format!("{c:?}")).collect();
+    let mut p: Map<String, Value> = match params {
+        Value::Object(m) => m
+            .iter()
+            .filter(|(k, _)| named.contains(&format!("Param({k:?})")))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
         _ => Map::new(),
     };
     p.insert(ROWS.into(), Value::Array(payload));
-    let p = Value::Object(p);
 
     let mut c = compile::Compiler::new(graph);
     let carry = Clause::With {
@@ -879,7 +885,7 @@ fn read_after_write(
     // A node the clauses after the read use only by its id (`… MATCH (m …)
     // CREATE (n)-[:R]->(m)`) comes out as its id, not as JSON built for it.
     let mut slim: Vec<String> = Vec::new();
-    let compiled = (|| -> Result<compile::Compiled, String> {
+    let (compiled, ordered) = (|| -> Result<(compile::Compiled, bool), String> {
         c.compile_unwind(&Expr::Param(ROWS.into()), ROW)?;
         c.compile_read_clause(&carry)?;
         for cl in clauses {
@@ -904,14 +910,18 @@ fn read_after_write(
                     ReturnItem { expr, alias: Some(v) }
                 })
                 .collect(),
-            order: if ordered { vec![OrderItem { expr: Expr::Var(ORD.into()), desc: false }] } else { Vec::new() },
             ..Default::default()
         };
-        c.build_select_pub(&proj)
+        c.build_select_pub(&proj).map(|sql| (sql, ordered))
     })()
     .unwrap_or_else(|e| error!("cypher error: {e}"));
-    exec_json(&compiled.sql, &p)
-        .into_iter()
+    let mut out = exec_json(&compiled.sql, &Value::Object(p));
+    // Back in input order (sorted here: in SQL the key is a jsonb value and
+    // the sort of 20,000 rows went to disk).
+    if ordered {
+        out.sort_by_key(|r| r.get(ORD).and_then(Value::as_u64).unwrap_or(u64::MAX));
+    }
+    out.into_iter()
         .map(|row| match row {
             Value::Object(m) => m
                 .into_iter()
