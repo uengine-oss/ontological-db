@@ -1336,7 +1336,7 @@ fn bulk_create(
                 let payloads: Vec<Value> = envs.iter().map(|env| props_json(&np.props, env, params)).collect();
                 let ids = crate::storage::create_nodes_bulk(tid, label, payloads);
                 if let Some(v) = &np.var {
-                    bind_bulk(envs, v, &ids, clauses_read(rest, v), "og_node_json");
+                    bind_bulk(envs, v, &ids, clauses_read(rest, v), Some(tid));
                 }
             }
             Step::Edge(a, r, b) => {
@@ -1355,7 +1355,7 @@ fn bulk_create(
                 let payloads: Vec<Value> = envs.iter().map(|env| props_json(&r.props, env, params)).collect();
                 let ids = crate::storage::create_edges_bulk(tid, &r.types[0], src, dst, payloads);
                 if let Some(v) = &r.var {
-                    bind_bulk(envs, v, &ids, clauses_read(rest, v), "og_edge_json");
+                    bind_bulk(envs, v, &ids, clauses_read(rest, v), None);
                 }
             }
         }
@@ -1429,6 +1429,15 @@ fn clauses_read(clauses: &[&Clause], var: &str) -> bool {
                     return false;
                 }
             }
+            // `RETURN count(*)` reads no variable; `RETURN *` reads them all.
+            Clause::Return(proj) => {
+                let exprs = proj.items.iter().map(|i| &i.expr).chain(proj.order.iter().map(|o| &o.expr));
+                if proj.items.iter().any(|i| matches!(i.expr, Expr::Star))
+                    || exprs.chain(&proj.skip).chain(&proj.limit).any(|e| in_expr(e))
+                {
+                    return true;
+                }
+            }
             other => {
                 let d = format!("{other:?}");
                 if d.contains("Star")
@@ -1444,18 +1453,36 @@ fn clauses_read(clauses: &[&Clause], var: &str) -> bool {
     false
 }
 
-/// Bind `var` to the created ids in every row: the full JSON (one query for
-/// all rows) when a later clause will read it, otherwise only the id a later
-/// pattern needs.
-fn bind_bulk(envs: &mut [eval::Env], var: &str, ids: &[i64], full: bool, json_fn: &str) {
+/// Bind `var` to the created ids in every row: the whole entity when a later
+/// clause may read it, otherwise only the id a later pattern needs.
+///
+/// Nodes of a type stored in a table are read back in one statement over that
+/// table, with the expression the read path builds a node with (E46: calling
+/// `og_node_json` once per id was about 500 of the 640 ms of a 20,000-row
+/// `UNWIND … CREATE … RETURN n.x`). It runs as the calling role, as
+/// `og_node_json` did: a row the role cannot see reads as null, and the
+/// binding is then the id alone, as before. Edges, and a type not stored in a
+/// table here, are read per id as before.
+fn bind_bulk(envs: &mut [eval::Env], var: &str, ids: &[i64], full: bool, node_type: Option<i32>) {
     let values: Vec<Value> = if full {
+        let stored = node_type.and_then(|tid| {
+            compile::stored_node_types_beside(tid).into_iter().map(|(_, t)| t).find(|t| t.tid() == tid)
+        });
+        let sql = match &stored {
+            Some(t) => format!(
+                "SELECT (SELECT {} FROM {} WHERE id = u.id) \
+                   FROM unnest($1::int8[]) WITH ORDINALITY AS u(id, o) ORDER BY u.o",
+                compile::stored_node_json(t),
+                t.table()
+            ),
+            None => {
+                let json_fn = if node_type.is_some() { "og_node_json" } else { "og_edge_json" };
+                format!("SELECT {json_fn}(u.id) FROM unnest($1::int8[]) WITH ORDINALITY AS u(id, o) ORDER BY u.o")
+            }
+        };
         Spi::connect(|client| {
             client
-                .select(
-                    &format!("SELECT {json_fn}(u.id) FROM unnest($1::int8[]) WITH ORDINALITY AS u(id, o) ORDER BY u.o"),
-                    None,
-                    &[ids.to_vec().into()],
-                )
+                .select(&sql, None, &[ids.to_vec().into()])
                 .unwrap_or_else(|e| error!("bulk CREATE: could not read back the created rows: {e}"))
                 .map(|r| r.get::<JsonB>(1).ok().flatten().map(|j| j.0).unwrap_or(Value::Null))
                 .collect()

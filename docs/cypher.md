@@ -201,7 +201,12 @@ set-based: one id range, one insert per table and one adjacency write per
 made once over all rows. Covered: a `CREATE` clause whose patterns are
 new single nodes or one relationship between already-bound nodes, followed by
 nothing but `WITH` and `RETURN` up to the next reading clause, aggregating
-`WITH` or the end — so both `CREATE`s of the import shape above qualify. Anything else (`MERGE`, `SET` after the `CREATE`, a path
+`WITH` or the end — so both `CREATE`s of the import shape above qualify.
+Created nodes are read back only when a later clause reads them (`RETURN n`,
+`RETURN n.x`; not `RETURN count(*)`), in one statement over the type's table:
+20,000 rows with `RETURN count(*)` take about as long as without a `RETURN`
+(before 2026-12-14 each node was read back by itself, 600-700 ms). Returned
+rows keep the order of the input rows. Anything else (`MERGE`, `SET` after the `CREATE`, a path
 through a new node, `OPTIONAL MATCH` endpoints) runs row by row as before; so
 does every write under `SET og.bulk_write = off`. Constraints, privileges, RLS,
 temporal columns and `og_cypher_stats()` counters behave the same either way,

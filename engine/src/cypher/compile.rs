@@ -4417,6 +4417,11 @@ impl StoredNodeType {
     pub(crate) fn tid(&self) -> i32 {
         self.tid
     }
+
+    /// The table its rows are stored in.
+    pub(crate) fn table(&self) -> &str {
+        &self.table
+    }
 }
 
 /// The statement `og__node_json` / `og__node_prop` run for one node of type
