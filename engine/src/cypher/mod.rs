@@ -13,6 +13,7 @@ pub mod eval;
 pub mod lexer;
 pub mod node_read;
 pub mod parser;
+pub mod project;
 pub mod views;
 
 use ast::*;
@@ -602,97 +603,150 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
         };
     let per_row_clauses: &[&Clause] = if bulk_done { &write_clauses[1..] } else { &write_clauses[..] };
 
-    let mut out = Vec::new();
     // What this statement wrote so far, per entity (D36): every row is read
     // before the first write, so a later row — or another variable naming
     // the same node — would otherwise see the entity as it was before.
     let mut written = Written::new();
-    for env in envs.iter_mut() {
-        for clause in per_row_clauses {
-            if renamed && matches!(clause, Clause::Set(items) | Clause::Remove(items)
-                if items.iter().all(|i| matches!(i, SetOp::Label { .. })))
-            {
-                continue;
-            }
-            if !written.is_empty() {
-                catch_up(env, &written);
-            }
-            match clause {
-                Clause::Create(pats) => {
-                    for p in pats {
-                        create_pattern(graph, gid, p, env, params);
+    // RETURN is formed over every row (aggregates, DISTINCT, ORDER BY, SKIP,
+    // LIMIT — D38); each row's values are taken as that row reaches it.
+    let mut returned = per_row_clauses.iter().find_map(|c| match c {
+        Clause::Return(p) => Some(project::Projector::new(p)),
+        _ => None,
+    });
+    // A WITH that needs every row before it passes any on (aggregates,
+    // DISTINCT, ORDER BY, SKIP, LIMIT) splits the clauses: those before it
+    // run for every row, then it forms the rows the clauses after it run for
+    // (D38, E40: it was ignored, so `SET … WITH n LIMIT 1 SET …` wrote every
+    // row twice over). A plain `WITH … WHERE` applies row by row.
+    let barrier = |c: &&Clause| matches!(c, Clause::With { proj, .. } if project::Projector::is_barrier(proj));
+    let mut rows = envs;
+    let mut start = 0;
+    loop {
+        let end = per_row_clauses[start..].iter().position(barrier).map_or(per_row_clauses.len(), |i| start + i);
+        let mut kept = Vec::with_capacity(rows.len());
+        'rows: for mut env in rows {
+            for clause in &per_row_clauses[start..end] {
+                if renamed && matches!(clause, Clause::Set(items) | Clause::Remove(items)
+                    if items.iter().all(|i| matches!(i, SetOp::Label { .. })))
+                {
+                    continue;
+                }
+                if !written.is_empty() {
+                    catch_up(&mut env, &written);
+                }
+                match clause {
+                    Clause::Create(pats) => {
+                        for p in pats {
+                            create_pattern(graph, gid, p, &mut env, params);
+                        }
                     }
-                }
-                Clause::Merge { pattern, on_create, on_match } => {
-                    merge_pattern(graph, gid, pattern, on_create, on_match, env, params, &mut written);
-                }
-                Clause::Set(items) => apply_set(items, env, params, &mut written),
-                Clause::Remove(items) => apply_set(items, env, params, &mut written),
-                Clause::Delete { exprs, detach } => {
-                    for e in exprs {
-                        let v = eval::eval(e, env, params).unwrap_or(Value::Null);
-                        if let Some(id) = v.get("_id").and_then(|x| x.as_i64()) {
-                            let is_edge = v.get("_src").is_some();
-                            if is_edge {
-                                crate::storage::delete_edge_inner(id);
-                            } else {
-                                if !*detach {
-                                    let deg = crate::spiu::one::<i64>(
-                                        "SELECT COALESCE(sum(n),0)::int8 FROM og_data.og_adj WHERE src = $1",
-                                        &[id.into()],
-                                    )
-                                    .ok()
-                                    .flatten()
-                                    .unwrap_or(0);
-                                    if deg > 0 {
-                                        error!(
-                                            "cannot delete node {id}: it still has {deg} \
-                                             relationship(s). use DETACH DELETE"
-                                        );
+                    Clause::Merge { pattern, on_create, on_match } => {
+                        merge_pattern(graph, gid, pattern, on_create, on_match, &mut env, params, &mut written);
+                    }
+                    Clause::Set(items) => apply_set(items, &mut env, params, &mut written),
+                    Clause::Remove(items) => apply_set(items, &mut env, params, &mut written),
+                    Clause::Delete { exprs, detach } => {
+                        for e in exprs {
+                            let v = ev(e, &env, params);
+                            if let Some(id) = v.get("_id").and_then(|x| x.as_i64()) {
+                                let is_edge = v.get("_src").is_some();
+                                if is_edge {
+                                    crate::storage::delete_edge_inner(id);
+                                } else {
+                                    if !*detach {
+                                        let deg = crate::spiu::one::<i64>(
+                                            "SELECT COALESCE(sum(n),0)::int8 FROM og_data.og_adj WHERE src = $1",
+                                            &[id.into()],
+                                        )
+                                        .ok()
+                                        .flatten()
+                                        .unwrap_or(0);
+                                        if deg > 0 {
+                                            error!(
+                                                "cannot delete node {id}: it still has {deg} \
+                                                 relationship(s). use DETACH DELETE"
+                                            );
+                                        }
                                     }
+                                    crate::storage::delete_node_inner(id);
                                 }
-                                crate::storage::delete_node_inner(id);
                             }
                         }
                     }
-                }
-                Clause::Return(proj) => {
-                    let mut obj = Map::new();
-                    for item in &proj.items {
-                        let name =
-                            item.alias.clone().unwrap_or_else(|| item.expr.default_alias());
-                        // An aggregate cannot be evaluated one row at a time.
-                        // Keep its *argument* per row; `fold_aggregates` folds
-                        // the column once every row has been produced.
-                        let value = match &item.expr {
-                            Expr::Func { args, .. } if item.expr.is_aggregate() => {
-                                match args.first() {
-                                    None | Some(Expr::Star) => json!(true),
-                                    Some(a) => eval::eval(a, env, params).unwrap_or(Value::Null),
-                                }
-                            }
-                            e => eval::eval(e, env, params).unwrap_or(Value::Null),
+                    // `WITH a, b.x AS y WHERE …` row by row: the row continues
+                    // with the projected variables, or not at all.
+                    Clause::With { proj, where_ } => {
+                        let next: eval::Env = match project::Projector::project_row(proj, &env, params) {
+                            Ok(m) => m.into_iter().collect(),
+                            Err(e) => error!("{e}"),
                         };
-                        obj.insert(name, value);
+                        if let Some(w) = where_ {
+                            if ev(w, &next, params) != Value::Bool(true) {
+                                continue 'rows;
+                            }
+                        }
+                        env = next;
                     }
-                    out.push(Value::Object(obj));
+                    Clause::Return(_) => {
+                        if let Some(r) = returned.as_mut() {
+                            if let Err(e) = r.push(&env, params) {
+                                error!("{e}");
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
+            }
+            kept.push(env);
+        }
+        if end == per_row_clauses.len() {
+            break;
+        }
+        let Clause::With { proj, where_ } = per_row_clauses[end] else { unreachable!() };
+        let mut with = project::Projector::new(proj);
+        for env in kept.iter_mut() {
+            if !written.is_empty() {
+                catch_up(env, &written);
+            }
+            if let Err(e) = with.push(env, params) {
+                error!("{e}");
             }
         }
-    }
-    // `… RETURN count(n)` after a write is how an application asks how much it
-    // changed. The write path walks bindings one row at a time and cannot see
-    // across them, so the aggregate is folded here, over the rows it produced.
-    if let Some(Clause::Return(proj)) = write_clauses.iter().find_map(|c| match c {
-        Clause::Return(_) => Some(*c),
-        _ => None,
-    }) {
-        if proj.items.iter().any(|i| i.expr.is_aggregate()) {
-            return vec![fold_aggregates(proj, &out)];
+        let formed = match with.finish(params) {
+            Ok(v) => v,
+            Err(e) => error!("{e}"),
+        };
+        rows = Vec::with_capacity(formed.len());
+        for m in formed {
+            let env: eval::Env = m.into_iter().collect();
+            // WITH's WHERE filters what the projection formed, after its
+            // ORDER BY, SKIP and LIMIT.
+            if let Some(w) = where_ {
+                if ev(w, &env, params) != Value::Bool(true) {
+                    continue;
+                }
+            }
+            rows.push(env);
         }
+        start = end + 1;
     }
-    out
+    match returned {
+        Some(r) => match r.finish(params) {
+            Ok(v) => v.into_iter().map(Value::Object).collect(),
+            Err(e) => error!("{e}"),
+        },
+        None => Vec::new(),
+    }
+}
+
+/// An expression's value on the write path: a Cypher type error is raised
+/// as the read path raises it (D38: `SET n.c = 1 + true` stored "1true");
+/// anything else the evaluator cannot answer is null, as before.
+fn ev(e: &Expr, env: &eval::Env, params: &Value) -> Value {
+    match eval::eval_or_null(e, env, params) {
+        Ok(v) => v,
+        Err(m) => error!("{m}"),
+    }
 }
 
 /// Could this write add a label, a relationship type or a property column, or
@@ -970,73 +1024,6 @@ fn write_may_grow_schema(gid: i32, q: &Query, params: &Value) -> bool {
         }
     }
     false
-}
-
-/// Fold a projection containing aggregates over the rows a write produced.
-///
-/// Only the aggregates Cypher's write path realistically ends with are folded —
-/// counting and collecting what changed. A non-aggregate item takes its value
-/// from the first row, which is what grouping by nothing means.
-fn fold_aggregates(proj: &Projection, rows: &[Value]) -> Value {
-    let mut obj = Map::new();
-    for item in &proj.items {
-        let name = item.alias.clone().unwrap_or_else(|| item.expr.default_alias());
-        let value = match &item.expr {
-            Expr::Func { name: f, args, distinct } => {
-                let f = f.to_ascii_lowercase();
-                let mut values: Vec<Value> = rows
-                    .iter()
-                    .filter_map(|r| r.get(&name).cloned())
-                    .filter(|v| !v.is_null())
-                    .collect();
-                if *distinct {
-                    // `Vec::dedup` removes *consecutive* duplicates, and these
-                    // rows arrive in whatever order the plan produced — so
-                    // `count(DISTINCT x)` counted runs, not values. serde_json's
-                    // map is a BTreeMap unless `preserve_order` is on, so a
-                    // value's serialisation is canonical and usable as identity;
-                    // `Value` implements neither `Hash` nor `Ord`, which is why
-                    // this goes through the text form rather than a set of
-                    // values. Order of first appearance is preserved, which is
-                    // what `collect(DISTINCT x)` should return.
-                    let mut seen = std::collections::HashSet::new();
-                    values.retain(|v| seen.insert(v.to_string()));
-                }
-                match f.as_str() {
-                    // `count(*)` counts rows; `count(x)` counts non-null x. The
-                    // per-row pass already evaluated x into this column.
-                    "count" if matches!(args.first(), Some(Expr::Star)) => json!(rows.len()),
-                    "count" => json!(values.len()),
-                    "collect" => Value::Array(values),
-                    "sum" | "avg" => {
-                        let nums: Vec<f64> =
-                            values.iter().filter_map(serde_json::Value::as_f64).collect();
-                        let total: f64 = nums.iter().sum();
-                        if f == "sum" {
-                            json!(total)
-                        } else if nums.is_empty() {
-                            Value::Null
-                        } else {
-                            json!(total / nums.len() as f64)
-                        }
-                    }
-                    "min" => values.into_iter().min_by(cmp_json).unwrap_or(Value::Null),
-                    "max" => values.into_iter().max_by(cmp_json).unwrap_or(Value::Null),
-                    _ => Value::Null,
-                }
-            }
-            _ => rows.first().and_then(|r| r.get(&name).cloned()).unwrap_or(Value::Null),
-        };
-        obj.insert(name, value);
-    }
-    Value::Object(obj)
-}
-
-fn cmp_json(a: &Value, b: &Value) -> std::cmp::Ordering {
-    match (a.as_f64(), b.as_f64()) {
-        (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
-        _ => a.to_string().cmp(&b.to_string()),
-    }
 }
 
 /// `og.bulk_write` — `on` (the default) or `off`, which sends every write
@@ -1603,7 +1590,7 @@ fn apply_set(items: &[SetOp], env: &mut eval::Env, params: &Value, written: &mut
                     error!("SET refers to unbound variable '{var}'");
                 };
                 let Some(id) = entity.get("_id").and_then(|x| x.as_i64()) else { continue };
-                let v = eval::eval(value, env, params).unwrap_or(Value::Null);
+                let v = ev(value, env, params);
                 let mut m = Map::new();
                 m.insert(prop.clone(), v);
                 see_write(env, written, id, false, &m);
@@ -1614,7 +1601,7 @@ fn apply_set(items: &[SetOp], env: &mut eval::Env, params: &Value, written: &mut
                     error!("SET refers to unbound variable '{var}'");
                 };
                 let Some(id) = entity.get("_id").and_then(|x| x.as_i64()) else { continue };
-                let v = eval::eval(value, env, params).unwrap_or(Value::Null);
+                let v = ev(value, env, params);
                 // A value that is not a map (`SET n += null`) carries no keys;
                 // a node or relationship (`SET n = m`) carries its properties.
                 let mut m: Map<String, Value> = match v {
@@ -1688,7 +1675,7 @@ fn write_props(id: i64, is_edge: bool, props: Value) {
 fn props_json(props: &[(String, Expr)], env: &eval::Env, params: &Value) -> Value {
     let mut m = Map::new();
     for (k, v) in props {
-        m.insert(k.clone(), eval::eval(v, env, params).unwrap_or(Value::Null));
+        m.insert(k.clone(), ev(v, env, params));
     }
     Value::Object(m)
 }

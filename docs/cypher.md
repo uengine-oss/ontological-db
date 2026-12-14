@@ -165,8 +165,19 @@ A write is visible to the rest of its statement: a later item or clause,
 run one after the other, so `UNWIND [1, 2, 3] AS i MATCH (n …) SET n.c =
 coalesce(n.c, 0) + i RETURN n.c` gives 1, 3, 6). Before 2026-12-14 only
 `SET a.prop` was seen, and only by the same variable in the same row.
-Arithmetic in write clauses follows Cypher: integer with integer stays an
-integer (division truncates), anything with null is null.
+Expressions in write clauses give the answers the same expression gives in a
+read query (operators, comparisons, `keys()`, `properties()`; see "Values"
+below): integer with integer stays an integer (division truncates), anything
+with null is null, and a type error such as `SET n.c = 1 + true` is raised
+(before 2026-12-14 it stored `"1true"`).
+`WITH` and `RETURN` after a write clause are complete projections: grouping
+keys and aggregates, `DISTINCT`, `ORDER BY`, `SKIP`, `LIMIT`, and `WITH …
+WHERE`. Every clause before such a `WITH` runs for every row first; the `WITH`
+then decides which rows continue, so `MATCH (n:L) SET n.x = 1 WITH n LIMIT 1
+SET n.y = 2` sets `x` on every node and `y` on one. (Before 2026-12-14 these
+modifiers were ignored after a write, an aggregate ignored the grouping keys,
+and `sum` of integers was a float.) A `WITH` without aggregates or modifiers
+applies row by row, so each row still sees the writes of the rows before it.
 
 **Bulk creation.** `UNWIND $rows AS r CREATE (n:L {…})` and
 `UNWIND $rows AS r MATCH (a …), (b …) CREATE (a)-[:T {…}]->(b)` are written
@@ -283,16 +294,35 @@ plain SQL. On a value whose type is known only at run time — a variable from
 `UNWIND` or `WITH`, a key of such a map (`row.a`), a list element (`xs[0]`), a
 parameter, a property without a column — it is decided per value: number op
 number is a number, kept exact (`1 + 2` is 3, `1.5 * 2` is 3.0), `/` of two
-integers divides as integers toward zero, `^` is a float; `+` concatenates
-strings (also a string with a number: `'a' + 1` is `'a1'`) and lists; null
-propagates; anything else fails with `Cypher type error: cannot apply + to
-boolean and number`. `x / 0` and `x % 0` are null, as on columns. `sum` of
-such values is exact (integers stay integers), `avg` a float, and `min`/`max`
-over mixed values put numbers before strings before booleans (min) and the
-reverse (max). A number written as `2.0` in a list literal or stored from a
-float column reads as the integer 2 for `/`: the engine's JSON does not keep
-the fraction of an integral float. (Before 2026-12-14 `v + 1` concatenated
+integers divides as integers toward zero; `+` concatenates
+strings (also a string with a number or a boolean: `'a' + 1` is `'a1'`, `'a' +
+true` is `'atrue'`) and lists; null propagates (`[1] + null` is null); anything
+else fails with `Cypher type error: cannot apply + to boolean and number`, on
+literals and declared columns too. `x / 0` and `x % 0` are null, as on
+columns. `sum` of such values is exact (integers stay integers), `avg` a float,
+and `min`/`max` over mixed values follow Cypher's order — strings, then
+booleans, then numbers — so `min` of `[1, 'a']` is `'a'` and `max` is 1; lists
+and maps take no part. A float stored in a declared float column, and the
+result of float arithmetic on such columns or float literals in a read query,
+comes back without its fraction when it is whole (`RETURN 2.5 * 2` is 5, after
+a write clause 5.0): such values are `float8` in SQL, and their JSON keeps no
+fraction. Operands typed only at run time keep it on both paths. (Before 2026-12-14 `v + 1` concatenated
 lists, `sum(v)` and `-v` failed, `'a' + 'b'` was "operator is not unique".)
+
+`^` is always a float, on any operands: `2 ^ 3` is 8.0 (before 2026-12-14 the
+read path gave 8); 0 to a negative power and a negative number to a fraction
+are null. `sum` of nothing is 0 (it was null), `avg` is a float, `collect`
+skips nulls (an `OPTIONAL MATCH` miss or a missing property was collected as
+null). Comparisons follow
+Cypher on every operand: with a null they are null (`$a = $b` with a null
+parameter was false); values of different types are unequal and do not order
+(`1 < 's'` is null); two parameters compare by their JSON values (`$a < $b`
+with 10 and 9 compared the strings). `keys(x)` and `properties(x)` of a node or
+relationship list its properties only — not `_id`, `_type`, `_src`, `_dst`
+(before 2026-12-14 `keys(n)` listed them, and `properties(r)` kept `_src` and
+`_dst`); `keys()` lists names shortest first, then by bytes. A returned node or
+relationship (`RETURN n`) still carries `_id` and `_type` (and `_src`, `_dst`):
+that is the wire format.
 Per-value dispatch costs: `WITH n.p_id AS x RETURN sum(x * 2)` on 20,000
 nodes 7.7 → 15 ms; `UNWIND $xs AS v RETURN v * 2` on 100,000 values
 190 → 204 ms.

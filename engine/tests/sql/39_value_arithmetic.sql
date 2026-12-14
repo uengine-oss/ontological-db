@@ -9,7 +9,7 @@
 -- Now such operations are dispatched on the JSON type at run time:
 --   * number op number is a number, kept exact (`1.5 * 2` is 3.0, `1 + 2`
 --     is 3); `/` of two integers divides as integers, toward zero; `^` is a
---     float;
+--     float (8.0, not 8, since D38);
 --   * `+` concatenates strings (also a string with a number) and lists;
 --   * null propagates; any other pairing is a Cypher type error;
 --   * sum of integers is an integer, avg a float, min/max over mixed kinds;
@@ -56,11 +56,11 @@ SELECT og_cypher('v', 'UNWIND [1, 2, 3] AS i CREATE (:P {p_id: i, name: ''p'' + 
 SELECT pg_temp.expect('v + 1', pg_temp.q('UNWIND [1, 2, 3] AS v RETURN v + 1 AS r'), '{"r": 2} {"r": 3} {"r": 4}');
 SELECT pg_temp.expect('1 + v', pg_temp.q('UNWIND [1] AS v RETURN 1 + v AS r'), '{"r": 2}');
 SELECT pg_temp.expect('int ops', pg_temp.q('UNWIND [7] AS v RETURN v - 10 AS a, v * 2 AS b, v / 2 AS c, v % 4 AS d, v ^ 2 AS e, -v AS f'),
-    '{"a": -3, "b": 14, "c": 3, "d": 3, "e": 49, "f": -7}');
+    '{"a": -3, "b": 14, "c": 3, "d": 3, "e": 49.0, "f": -7}');
 SELECT pg_temp.expect('negative int division', pg_temp.q('UNWIND [-7] AS v RETURN v / 2 AS a, v % 3 AS b'), '{"a": -3, "b": -1}');
 SELECT pg_temp.expect('float ops', pg_temp.q('UNWIND [1.5] AS v RETURN v + 1 AS a, v * 2 AS b, v / 2 AS c, -v AS d, v - 0.5 AS e'),
     '{"a": 2.5, "b": 3.0, "c": 0.75, "d": -1.5, "e": 1.0}');
-SELECT pg_temp.expect('int / float literal', pg_temp.q('UNWIND [7] AS v RETURN v / 2.0 AS a, 7.0 / v AS b'), '{"a": 3.5, "b": 1}');
+SELECT pg_temp.expect('int / float literal', pg_temp.q('UNWIND [7] AS v RETURN v / 2.0 AS a, 7.0 / v AS b'), '{"a": 3.5, "b": 1.0}');
 SELECT pg_temp.expect('int and float', pg_temp.q('UNWIND [[1, 2.5]] AS p RETURN p[0] + p[1] AS a, p[0] / p[1] AS b'), '{"a": 3.5, "b": 0.4}');
 SELECT pg_temp.expect('division by zero', pg_temp.q('UNWIND [0] AS z RETURN 1 / z AS a, 1.5 / z AS b, 3 % z AS c'), '{"a": null, "b": null, "c": null}');
 SELECT pg_temp.expect('nested', pg_temp.q('UNWIND [1, 2] AS v RETURN (v + 1) * 2 AS r, -(v - 3) AS s'), '{"r": 4, "s": 2} {"r": 6, "s": 1}');
@@ -88,21 +88,22 @@ SELECT pg_temp.expect_fail('UNWIND [{a: 1}] AS v RETURN v * 2 AS r', '%Cypher ty
 SELECT pg_temp.expect_fail('UNWIND [''a''] AS v RETURN v - 1 AS r', '%Cypher type error: cannot apply - to string and number%');
 SELECT pg_temp.expect_fail('UNWIND [''a''] AS v RETURN -v AS r', '%Cypher type error: cannot apply unary - to string%');
 
--- Aggregates.
+-- Aggregates. (D38: an average is a float, `^` is a float, and min/max over
+-- mixed values follow Cypher's order — strings before numbers.)
 SELECT pg_temp.expect('aggregates of ints', pg_temp.q('UNWIND [1, 2, 3] AS v RETURN sum(v) AS s, avg(v) AS a, min(v) AS mi, max(v) AS ma'),
-    '{"a": 2, "s": 6, "ma": 3, "mi": 1}');
+    '{"a": 2.0, "s": 6, "ma": 3, "mi": 1}');
 SELECT pg_temp.expect('sum of mixed numbers', pg_temp.q('UNWIND [1, 2.5] AS v RETURN sum(v) AS s, avg(v) AS a'), '{"a": 1.75, "s": 3.5}');
 SELECT pg_temp.expect('sum of an expression', pg_temp.q('UNWIND [1, 2, 3] AS v RETURN sum(v * 2) AS s, sum(DISTINCT v % 2) AS d'), '{"d": 1, "s": 12}');
 SELECT pg_temp.expect('min/max strings', pg_temp.q('UNWIND [''b'', ''a'', ''c''] AS v RETURN min(v) AS mi, max(v) AS ma'), '{"ma": "c", "mi": "a"}');
-SELECT pg_temp.expect('min/max mixed', pg_temp.q('UNWIND [1, 2.5, ''a'', null] AS v RETURN min(v) AS mi, max(v) AS ma'), '{"ma": "a", "mi": 1}');
-SELECT pg_temp.expect('nulls skipped', pg_temp.q('UNWIND [1, null, 3] AS v RETURN sum(v) AS s, avg(v) AS a, count(v) AS c'), '{"a": 2, "c": 2, "s": 4}');
+SELECT pg_temp.expect('min/max mixed', pg_temp.q('UNWIND [1, 2.5, ''a'', null] AS v RETURN min(v) AS mi, max(v) AS ma'), '{"ma": 2.5, "mi": "a"}');
+SELECT pg_temp.expect('nulls skipped', pg_temp.q('UNWIND [1, null, 3] AS v RETURN sum(v) AS s, avg(v) AS a, count(v) AS c'), '{"a": 2.0, "c": 2, "s": 4}');
 SELECT pg_temp.expect('grouped', pg_temp.q('UNWIND [[''x'', 1], [''x'', 2], [''y'', 5]] AS p RETURN p[0] AS k, sum(p[1]) AS s ORDER BY k'),
     '{"k": "x", "s": 3} {"k": "y", "s": 5}');
 SELECT pg_temp.expect('declared column aggregates', pg_temp.q('MATCH (n:P) RETURN sum(n.p_id) AS s, max(n.w) AS m'), '{"m": 4.5, "s": 6}');
 
 -- Comparisons between such values.
 SELECT pg_temp.expect('v > 1', pg_temp.q('UNWIND [1.5, 1, ''2''] AS v WITH v WHERE v > 1 RETURN v'), '{"v": 1.5}');
-SELECT pg_temp.expect('v = 1', pg_temp.q('UNWIND [1, ''1'', 1.0] AS v WITH v WHERE v = 1 RETURN v'), '{"v": 1} {"v": 1}');
+SELECT pg_temp.expect('v = 1', pg_temp.q('UNWIND [1, ''1'', 1.0] AS v WITH v WHERE v = 1 RETURN v'), '{"v": 1} {"v": 1.0}');
 SELECT pg_temp.expect('v < string', pg_temp.q('UNWIND [''a'', ''c'', 1] AS v WITH v WHERE v < ''b'' RETURN v'), '{"v": "a"}');
 SELECT pg_temp.expect('v + 1 > 2', pg_temp.q('UNWIND [1, 2, 3] AS v WITH v WHERE v + 1 > 2 RETURN v'), '{"v": 2} {"v": 3}');
 SELECT pg_temp.expect('ORDER BY v + 1', pg_temp.q('UNWIND [3, 1, 2] AS v RETURN v ORDER BY v + 1 DESC'), '{"v": 3} {"v": 2} {"v": 1}');
@@ -135,6 +136,6 @@ DO $$ BEGIN
 END $$;
 SELECT pg_temp.expect('declared column arithmetic', pg_temp.q('MATCH (n:P) WHERE n.p_id < 3 RETURN n.p_id + 1 AS a, n.w * 2 AS b, n.p_id / 2 AS c ORDER BY a'),
     '{"a": 2, "b": 3, "c": 0} {"a": 3, "b": 6, "c": 1}');
-SELECT pg_temp.expect('literal arithmetic', pg_temp.q('RETURN 1 + 2 AS r, 7 / 2 AS d, 2 ^ 3 AS p'), '{"d": 3, "p": 8, "r": 3}');
+SELECT pg_temp.expect('literal arithmetic', pg_temp.q('RETURN 1 + 2 AS r, 7 / 2 AS d, 2 ^ 3 AS p'), '{"d": 3, "p": 8.0, "r": 3}');
 
 \echo OG_TEST_END

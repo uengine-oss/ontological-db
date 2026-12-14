@@ -2578,6 +2578,21 @@ impl Compiler {
         }
     }
 
+    /// The properties of an element's value `sql` (compiled from `e`): the
+    /// value without the identity fields the engine adds (`_id`, `_type`,
+    /// `_src`, `_dst`). A plain map — no `_id` — is its own properties (D38).
+    fn props_of(&mut self, e: &Expr, sql: &str) -> CResult<String> {
+        let strip = |x: &str| format!("(({x}) - '_id' - '_type' - '_src' - '_dst')");
+        Ok(match e {
+            Expr::Var(v) if matches!(self.binds.get(v), Some(Bind::Node { .. } | Bind::Rel { .. })) => strip(sql),
+            _ => {
+                // As jsonb: a parameter or an untyped property reads as text.
+                let j = self.as_json(e)?;
+                format!("(CASE WHEN ({j}) ? '_id' THEN {} ELSE ({j}) END)", strip(&j))
+            }
+        })
+    }
+
     fn var_value(&mut self, v: &str) -> CResult<String> {
         match self.binds.get(v).cloned() {
             Some(Bind::Node { alias, tid }) => Ok(self.node_json(&alias, tid)),
@@ -3044,10 +3059,25 @@ impl Compiler {
         // column's type so the column's index serves `n.k = row.k`.
         if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
             let declared = |e: &Expr| matches!(e, Expr::Prop(..)) && self.type_of(e).is_some();
+            // A parameter against another parameter or a literal: read as text
+            // and cast to the other side's type, `$a < $b` compared 10 and 9
+            // as strings and `$a < 5` failed on a string (D38). Against
+            // anything else it keeps the other side's type, so `id(n) = $id`
+            // and `n.k = $k` stay index lookups.
+            let constant = |e: &Expr| matches!(e, Expr::Param(_)) || lit_kind(e).is_some() || matches!(e, Expr::Lit(Lit::Null));
+            let param_const = |p: &Expr, other: &Expr| matches!(p, Expr::Param(_)) && constant(other);
+            // Two literals of different kinds, a container or a null literal:
+            // `1 = 's'` is false and `1 < true` null, where SQL failed (D38).
+            let literal = |e: &Expr| lit_kind(e).is_some() || matches!(e, Expr::Lit(Lit::Null));
+            let scalar = |e: &Expr| matches!(lit_kind(e), Some("number" | "string" | "boolean"));
+            let odd_literals = literal(l) && literal(r) && !(scalar(l) && scalar(r) && lit_kind(l) == lit_kind(r));
             if self.untyped_prop(l)
                 || self.untyped_prop(r)
                 || (self.dynamic_value(l) && !declared(r))
                 || (self.dynamic_value(r) && !declared(l))
+                || param_const(l, r)
+                || param_const(r, l)
+                || odd_literals
             {
                 return self.compare_json(op, l, r);
             }
@@ -3058,7 +3088,8 @@ impl Compiler {
         if op == BinOp::Add
             && matches!(
                 (self.json_kind(l), self.json_kind(r)),
-                (Some("string"), Some("string" | "number")) | (Some("number"), Some("string"))
+                (Some("string"), Some("string" | "number" | "boolean"))
+                    | (Some("number" | "boolean"), Some("string"))
             )
         {
             let ls = self.expr(l, None)?;
@@ -3157,14 +3188,20 @@ impl Compiler {
             // PostgreSQL spells that `||` for jsonb — `+` has no such operator,
             // so `collect(a) + collect(b)` fails outright without this.
             BinOp::Add if self.is_jsonb_valued(l) || self.is_jsonb_valued(r) => {
-                format!("(to_jsonb({ls}) || to_jsonb({rs}))")
+                // A string literal has no type of its own for to_jsonb.
+                let j = |e: &Expr, s: &str| match e {
+                    Expr::Lit(Lit::Str(_)) => format!("to_jsonb(({s})::text)"),
+                    _ => format!("to_jsonb({s})"),
+                };
+                format!("({} || {})", j(l, &ls), j(r, &rs))
             }
             BinOp::Add => format!("({ls} + {rs})"),
             BinOp::Sub => format!("({ls} - {rs})"),
             BinOp::Mul => format!("({ls} * {rs})"),
             BinOp::Div => format!("({ls} / NULLIF({rs}, 0))"),
             BinOp::Mod => format!("(({ls})::numeric % NULLIF(({rs})::numeric, 0))"),
-            BinOp::Pow => format!("(({ls})::float8 ^ ({rs})::float8)"),
+            // Cypher's `^` is a float even of two integers: `2 ^ 3` is 8.0 (D38).
+            BinOp::Pow => float_out(&pow_sql(&format!("({ls})::float8"), &format!("({rs})::float8"))),
             // Cypher's `=` is three-valued: `null = null` is null, so a WHERE
             // drops the row. `IS NOT DISTINCT FROM` said true and joined nulls
             // to nulls; it also never reaches a foreign server as a join or a
@@ -3310,13 +3347,29 @@ impl Compiler {
         if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow) {
             return false;
         }
-        let static_list = |e: &Expr| self.is_jsonb_valued(e) && !self.dynamic_value(e);
+        // A literal null: null whatever the other side is, through the one
+        // form that types it (`null + null` was "operator is not unique").
+        if matches!(l, Expr::Lit(Lit::Null)) || matches!(r, Expr::Lit(Lit::Null)) {
+            return true;
+        }
+        let static_list = |e: &Expr| {
+            self.is_jsonb_valued(e) && !self.dynamic_value(e) && !matches!(e, Expr::Map(_) | Expr::MapProjection { .. })
+        };
         if op == BinOp::Add && (static_list(l) || static_list(r)) {
             return false;
         }
         let declared = |e: &Expr| matches!(e, Expr::Prop(..)) && self.type_of(e).is_some();
         let param = |p: &Expr, other: &Expr| matches!(p, Expr::Param(_)) && !declared(other);
-        self.dynamic_value(l) || self.dynamic_value(r) || param(l, r) || param(r, l)
+        // A boolean, a map, or (but for `+`) a list in arithmetic: the run-time
+        // form raises Cypher's type error, where plain SQL raised its own or —
+        // `[1, 2] - 1` is jsonb's element removal — answered (D38).
+        let odd = |e: &Expr| {
+            matches!(self.json_kind(e), Some("boolean"))
+                || (op != BinOp::Add && matches!(self.json_kind(e), Some("string")))
+                || matches!(e, Expr::Map(_) | Expr::MapProjection { .. })
+                || (op != BinOp::Add && static_list(e))
+        };
+        self.dynamic_value(l) || self.dynamic_value(r) || param(l, r) || param(r, l) || odd(l) || odd(r)
     }
 
     /// Whether a number is known at compile time to be an integer (`Some(true)`)
@@ -3380,7 +3433,7 @@ impl Compiler {
                     }
                 }
                 let int_div = format!("div({ln}, NULLIF({rn}, 0))");
-                let float_div = format!("({lf} / NULLIF({rf}, 0))::numeric");
+                let float_div = float_out(&format!("{lf} / NULLIF({rf}, 0)"));
                 if float {
                     float_div
                 } else if conds.is_empty() {
@@ -3390,22 +3443,21 @@ impl Compiler {
                 }
             }
             BinOp::Mod => format!("mod({ln}, NULLIF({rn}, 0))"),
-            BinOp::Pow => format!("({lf} ^ {rf})"),
+            BinOp::Pow => float_out(&pow_sql(&lf, &rf)),
             _ => format!("({ln} {sym} {rn})"),
         };
         let (tl, tr) = (format!("jsonb_typeof({lj})"), format!("jsonb_typeof({rj})"));
         let num = if numeric { num } else { format!("to_jsonb({num})") };
         let mut arms = vec![format!("WHEN {tl} = 'number' AND {tr} = 'number' THEN {num}")];
-        if op == BinOp::Add && !numeric {
-            arms.push(format!(
-                "WHEN {tl} = 'array' OR {tr} = 'array' \
-                 THEN COALESCE({lj}, 'null'::jsonb) || COALESCE({rj}, 'null'::jsonb)"
-            ));
-        }
+        // null before lists: `[1] + null` is null, not [1, null] (D38).
         arms.push(format!("WHEN {tl} IS NULL OR {tr} IS NULL OR {tl} = 'null' OR {tr} = 'null' THEN NULL"));
         if op == BinOp::Add && !numeric {
+            arms.push(format!("WHEN {tl} = 'array' OR {tr} = 'array' THEN {lj} || {rj}"));
+            // A string with a string, a number or a boolean (`'a' + true` is
+            // "atrue", as in Neo4j — D38).
             arms.push(format!(
-                "WHEN {tl} IN ('string', 'number') AND {tr} IN ('string', 'number') \
+                "WHEN ({tl} = 'string' AND {tr} IN ('string', 'number', 'boolean')) \
+                   OR ({tr} = 'string' AND {tl} IN ('number', 'boolean')) \
                  THEN to_jsonb(({lj} #>> '{{}}') || ({rj} #>> '{{}}'))"
             ));
         }
@@ -3478,9 +3530,15 @@ impl Compiler {
     fn compare_json(&mut self, op: BinOp, l: &Expr, r: &Expr) -> CResult<String> {
         let lj = self.as_json(l)?;
         let rj = self.as_json(r)?;
+        // A JSON null — a parameter's, an unwound element's — is null, so
+        // `$a = $b` with a null is null, not false (D38). Not on a property
+        // read, which is SQL NULL when missing and keeps its index.
+        let nullable = |e: &Expr| matches!(e, Expr::Param(_) | Expr::Var(_) | Expr::Func { .. } | Expr::Binary(..))
+            || matches!(e, Expr::Prop(b, _) if !matches!(&**b, Expr::Var(v) if matches!(self.binds.get(v), Some(Bind::Node { .. } | Bind::Rel { .. }))));
+        let eq_side = |e: &Expr, j: &str| if nullable(e) { format!("NULLIF({j}, 'null'::jsonb)") } else { j.to_string() };
         let sym = match op {
-            BinOp::Eq => return Ok(format!("({lj} = {rj})")),
-            BinOp::Ne => return Ok(format!("({lj} <> {rj})")),
+            BinOp::Eq => return Ok(format!("({} = {})", eq_side(l, &lj), eq_side(r, &rj))),
+            BinOp::Ne => return Ok(format!("({} <> {})", eq_side(l, &lj), eq_side(r, &rj))),
             BinOp::Lt => "<",
             BinOp::Le => "<=",
             BinOp::Gt => ">",
@@ -3555,16 +3613,16 @@ impl Compiler {
                 let Expr::Binary(op, l, r) = &args[0] else { unreachable!() };
                 let n = self.dyn_arith_numeric(*op, l, r)?;
                 return Ok(match lname.as_str() {
-                    "sum" => format!("sum({d}{n})"),
-                    _ => format!("avg({d}({n})::float8)"),
+                    "sum" => format!("COALESCE(sum({d}{n}), 0)"),
+                    _ => float_out(&format!("avg({d}({n})::float8)")),
                 });
             }
             "sum" | "avg" | "min" | "max" if self.dynamic_value(&args[0]) => {
                 let j = self.as_json(&args[0])?;
                 let v = format!("NULLIF({j}, 'null'::jsonb)");
                 return Ok(match lname.as_str() {
-                    "sum" => format!("sum({d}({v})::numeric)"),
-                    "avg" => format!("avg({d}({v})::float8)"),
+                    "sum" => format!("COALESCE(sum({d}({v})::numeric), 0)"),
+                    "avg" => float_out(&format!("avg({d}({v})::float8)")),
                     _ => {
                         let pick = |kind: &str, sql: String| {
                             format!("(CASE WHEN jsonb_typeof({j}) = '{kind}' THEN {sql} END)")
@@ -3573,24 +3631,42 @@ impl Compiler {
                         let txt = format!("to_jsonb({lname}({d}{}))", pick("string", format!("({j} #>> '{{}}')")));
                         let agg = if lname == "min" { "bool_and" } else { "bool_or" };
                         let boo = format!("to_jsonb({agg}({}))", pick("boolean", format!("({j})::bool")));
+                        // Cypher orders strings before booleans before
+                        // numbers: min looks for a string first, max for a
+                        // number (D38; it was numbers first for min).
                         if lname == "min" {
-                            format!("COALESCE({num}, {txt}, {boo})")
+                            format!("COALESCE({txt}, {boo}, {num})")
                         } else {
-                            format!("COALESCE({txt}, {num}, {boo})")
+                            format!("COALESCE({num}, {boo}, {txt})")
                         }
                     }
                 });
             }
-            "sum" | "avg" | "min" | "max" => {
+            // The sum of nothing is 0, not null (D38).
+            "sum" => {
+                let a = self.expr(&args[0], None)?;
+                return Ok(format!("COALESCE(sum({d}{a}), 0)"));
+            }
+            "avg" | "min" | "max" => {
                 let a = self.expr(&args[0], None)?;
                 return Ok(format!("{lname}({d}{a})"));
             }
             "collect" => {
-                let a = self.expr(&args[0], None)?;
+                // A property without a column keeps its JSON type: read as
+                // text, `collect(m.a)` of an unlabelled m gave ["2"] (D38).
+                let untyped = self.untyped_prop(&args[0]);
+                let a = if untyped { self.expr_for_output(&args[0])? } else { self.expr(&args[0], None)? };
                 // Cypher 의 collect 는 대상이 없으면 빈 리스트를 낸다.
                 // `jsonb_agg` 는 NULL 을 내므로 그대로 두면 호출부가
                 // `[]` 를 기대하는 자리에서 None 을 받는다.
-                return Ok(format!("coalesce(jsonb_agg({d}{a}), '[]'::jsonb)"));
+                // Nulls are not collected (D38: an unwound null, an OPTIONAL
+                // MATCH miss, a missing property were).
+                let keep = if untyped || self.is_jsonb_valued(&args[0]) {
+                    format!("({a}) IS NOT NULL AND jsonb_typeof({a}) <> 'null'")
+                } else {
+                    format!("({a}) IS NOT NULL")
+                };
+                return Ok(format!("coalesce(jsonb_agg({d}{a}) FILTER (WHERE {keep}), '[]'::jsonb)"));
             }
             "stdev" => {
                 let a = self.expr(&args[0], None)?;
@@ -3824,7 +3900,9 @@ impl Compiler {
             "timestamp" => "extract(epoch from now())::int8".into(),
             "datetime" => "now()".into(),
             "exists" => format!("({} IS NOT NULL)", a[0]),
-            "keys" => format!("to_jsonb(ARRAY(SELECT jsonb_object_keys({})))", a[0]),
+            // A node's or relationship's property names, not the identity
+            // fields its value carries (D38: `_id` and `_type` were listed).
+            "keys" => format!("to_jsonb(ARRAY(SELECT jsonb_object_keys({})))", self.props_of(&args[0], &a[0])?),
             // `properties(n)` is the map a node or relationship already
             // compiles to — the same value `keys()` reads. Neo4j has it and
             // drivers reach for it whenever they want the whole property bag
@@ -3833,7 +3911,7 @@ impl Compiler {
             // The bookkeeping keys come off. In Neo4j this returns a *map*, and
             // leaving `_id`/`_type` in would both invent properties the caller
             // never set and make the driver hydrate the result as a node.
-            "properties" => format!("(({}) - '_id' - '_type')", a[0]),
+            "properties" => self.props_of(&args[0], &a[0])?,
             // ⚠ `element_at` 는 **여기 오지 않는다** — 위쪽 리스트 갈래에서
             // early return 된다(그쪽에 타입 판단이 들어 있다). 상류 9b88b3a 가
             // 여기에 같은 갈래를 더했었는데 닿지 않아 걷어냈다. 한 이름을 두
@@ -4241,7 +4319,8 @@ fn json_object_sql(pairs: &[String]) -> String {
 /// value); `1.0` is `1` either way.
 fn const_json(e: &Expr) -> Option<String> {
     fn float(f: f64) -> Option<String> {
-        f.is_finite().then(|| format!("{f}"))
+        // `{:?}` keeps the fraction: 2.0, not 2 (D38).
+        f.is_finite().then(|| format!("{f:?}"))
     }
     Some(match e {
         Expr::Lit(Lit::Int(i)) => i.to_string(),
@@ -4345,6 +4424,21 @@ fn lit_kind(e: &Expr) -> Option<&'static str> {
     }
 }
 
+/// `l ^ r` of two float8s. What has no real value — 0 to a negative power,
+/// a negative number to a fraction — is null, as the write path's is
+/// (PostgreSQL raised an error).
+fn pow_sql(l: &str, r: &str) -> String {
+    format!("(CASE WHEN ({l} = 0 AND {r} < 0) OR ({l} < 0 AND {r} <> trunc({r})) THEN NULL ELSE {l} ^ {r} END)")
+}
+
+/// A float8 expression as a numeric that keeps a fraction: `8` comes out
+/// as 8.0, as a Cypher float does (D38). Through the float's text, which is
+/// its shortest exact form; `+ 0.0` gives an integral value its one decimal
+/// (a numeric sum has the larger scale of the two).
+fn float_out(f: &str) -> String {
+    format!("((({f}))::text::numeric + 0.0)")
+}
+
 pub fn sql_str(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
@@ -4375,7 +4469,7 @@ mod long_literal_tests {
         let Some(Clause::Return(p)) = q.clauses.last() else { panic!() };
         assert_eq!(
             const_json(&p.items[0].expr).as_deref(),
-            Some(r#"[1,-2,1,0.1,100000000000000000000,"it's","q\"",true,null,[1],{"a":{"b":[]}}]"#)
+            Some(r#"[1,-2,1.0,0.1,1e20,"it's","q\"",true,null,[1],{"a":{"b":[]}}]"#)
         );
         let q = super::super::parser::parse("WITH 1 AS z RETURN [1, z] AS x").unwrap();
         let Some(Clause::Return(p)) = q.clauses.last() else { panic!() };

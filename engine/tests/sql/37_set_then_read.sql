@@ -59,7 +59,8 @@ SELECT pg_temp.expect('SET existing property',
        pg_temp.rows('MATCH (n:P {p_id: 1}) SET n.x = 71 RETURN n.x AS x'), '{"x": 71}');
 SELECT pg_temp.expect('REMOVE',
        pg_temp.rows('MATCH (n:P {p_id: 1}) REMOVE n.b RETURN n.b AS b, keys(properties(n)) AS k'),
-       '{"b": null, "k": ["a", "d", "f", "g", "h", "h2", "i", "i2", "p_id", "x"]}');
+       -- keys() lists them in the order the read path does, shorter first (D38).
+       '{"b": null, "k": ["a", "d", "f", "g", "h", "i", "x", "h2", "i2", "p_id"]}');
 SELECT pg_temp.expect('SET n = {…} replaces',
        pg_temp.rows('MATCH (n:P {p_id: 3}) SET n = {p_id: 3, c: 3} RETURN n.c AS c, n.x AS x, properties(n) AS p'),
        '{"c": 3, "p": {"c": 3, "p_id": 3}, "x": null}');

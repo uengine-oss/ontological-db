@@ -38,9 +38,15 @@ pub fn eval(e: &Expr, env: &Env, params: &Value) -> Result<Value, String> {
                 Some(i) => json!(i),
                 None => n.as_f64().map(|f| json!(-f)).unwrap_or(Value::Null),
             },
-            _ => Value::Null,
+            Value::Null => Value::Null,
+            // As the read path says it (D38): `-'a'` is an error, not null.
+            other => return Err(format!("{TYPE_ERROR}: cannot apply unary - to {}", kind(&other))),
         },
-        Expr::Not(a) => json!(!truthy(&eval(a, env, params)?)),
+        // Three-valued, as Cypher (and the compiled SQL) has it: NOT null is null.
+        Expr::Not(a) => match eval(a, env, params)? {
+            Value::Null => Value::Null,
+            v => json!(!truthy(&v)),
+        },
         Expr::IsNull(a, want) => json!(eval(a, env, params)?.is_null() == *want),
         // 라벨 판정은 타입 카탈로그가 필요하므로 상수 평가 경로에서는 답할 수 없다.
         Expr::HasLabel(..) => return Err("label predicate is not constant-foldable".into()),
@@ -52,7 +58,7 @@ pub fn eval(e: &Expr, env: &Env, params: &Value) -> Result<Value, String> {
         Expr::Binary(op, l, r) => {
             let a = eval(l, env, params)?;
             let b = eval(r, env, params)?;
-            binary(*op, &a, &b)
+            binary(*op, &a, &b)?
         }
         Expr::Case { operand, whens, else_ } => {
             let subject = match operand {
@@ -135,7 +141,7 @@ pub fn eval(e: &Expr, env: &Env, params: &Value) -> Result<Value, String> {
                             for (k, v) in o {
                                 // The identity fields are ours, not the user's
                                 // properties — `.*` must not hand them back.
-                                if !k.starts_with('_') {
+                                if !is_identity(&subject, k) {
                                     out.insert(k.clone(), v.clone());
                                 }
                             }
@@ -155,7 +161,18 @@ pub fn eval(e: &Expr, env: &Env, params: &Value) -> Result<Value, String> {
     })
 }
 
-fn truthy(v: &Value) -> bool {
+/// `eval` as the write path's clauses use it: a type error stays an error
+/// (the caller raises it, as the read path does), any other failure — a
+/// function this evaluator lacks, a label test — is null, as it always was.
+pub fn eval_or_null(e: &Expr, env: &Env, params: &Value) -> Result<Value, String> {
+    match eval(e, env, params) {
+        Ok(v) => Ok(v),
+        Err(m) if m.starts_with(TYPE_ERROR) => Err(m),
+        Err(_) => Ok(Value::Null),
+    }
+}
+
+pub fn truthy(v: &Value) -> bool {
     match v {
         Value::Bool(b) => *b,
         Value::Null => false,
@@ -172,6 +189,36 @@ fn num(v: &Value) -> Option<f64> {
         Value::String(s) => s.parse().ok(),
         _ => None,
     }
+}
+
+/// The prefix of every type error the evaluator raises. The read path raises
+/// the same text (through a failing cast, D34); the write path's callers turn
+/// an error with this prefix into an SQL error instead of a null (D38).
+pub const TYPE_ERROR: &str = "Cypher type error";
+
+/// A value's type under the names `jsonb_typeof` gives — the names the read
+/// path's error messages use.
+fn kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn type_error(op: BinOp, a: &Value, b: &Value) -> String {
+    let sym = match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::Mod => "%",
+        _ => "^",
+    };
+    format!("{TYPE_ERROR}: cannot apply {sym} to {} and {}", kind(a), kind(b))
 }
 
 /// Integer arithmetic for two integers, as Cypher does it (D36): `n.c + 1`
@@ -195,70 +242,101 @@ fn int_arith(op: BinOp, a: &Value, b: &Value) -> Option<Value> {
     r.map(|i| json!(i))
 }
 
-fn binary(op: BinOp, a: &Value, b: &Value) -> Value {
+/// How a value reads inside a string concatenation: a string as itself, a
+/// number or boolean as its literal (`'a' + 1.0` is "a1.0", `'a' + true` is
+/// "atrue", as in Neo4j).
+fn concat_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(_) | Value::Bool(_) => Some(v.to_string()),
+        _ => None,
+    }
+}
+
+/// `a op b` with Cypher's value semantics (D38) — the same answers as the
+/// read path's compiled SQL:
+/// * arithmetic on null is null — also `[1] + null`;
+/// * numbers: integers stay integers (`/` truncates), anything with a float
+///   is a float, `^` is always a float; division or modulo by zero is null;
+/// * `+` also appends to and concatenates lists, and concatenates a string
+///   with a string, number or boolean;
+/// * every other pairing is a type error (`1 + true` was "1true");
+/// * comparisons with null are null, values of different types are unequal
+///   and do not order (null), numbers compare by value (`1 = 1.0`).
+fn binary(op: BinOp, a: &Value, b: &Value) -> Result<Value, String> {
     use BinOp::*;
-    if matches!(op, Add | Sub | Mul | Div | Mod | Pow) && (a.is_null() || b.is_null()) {
-        // Arithmetic on null is null. `n.c + 1` with c unset used to give
-        // the string "1" (D36).
-        return Value::Null;
-    }
-    if let Some(v) = int_arith(op, a, b) {
-        return v;
-    }
-    match op {
-        Add => match (num(a), num(b)) {
-            (Some(x), Some(y)) => json!(x + y),
-            _ => match (a, b) {
-                (Value::Array(x), Value::Array(y)) => Value::Array(x.iter().chain(y).cloned().collect()),
-                (Value::Array(x), y) => Value::Array(x.iter().chain([y]).cloned().collect()),
-                (x, Value::Array(y)) => Value::Array([x].into_iter().chain(y).cloned().collect()),
-                _ => json!(format!("{}{}", as_str(a), as_str(b))),
-            },
-        },
-        Sub | Mul | Div | Mod | Pow => match (num(a), num(b)) {
-            (Some(x), Some(y)) => json!(match op {
-                Sub => x - y,
-                Mul => x * y,
-                Div => {
-                    if y == 0.0 {
-                        return Value::Null;
-                    } else {
-                        x / y
-                    }
+    if matches!(op, Add | Sub | Mul | Div | Mod | Pow) {
+        if a.is_null() || b.is_null() {
+            // Arithmetic on null is null. `n.c + 1` with c unset used to give
+            // the string "1" (D36).
+            return Ok(Value::Null);
+        }
+        if let (Value::Number(x), Value::Number(y)) = (a, b) {
+            if op != Pow {
+                if let Some(v) = int_arith(op, a, b) {
+                    return Ok(v);
                 }
-                Mod => {
-                    if y == 0.0 {
-                        return Value::Null;
-                    } else {
-                        x % y
-                    }
-                }
-                _ => x.powf(y),
-            }),
-            _ => Value::Null,
-        },
-        Eq => json!(a == b),
-        Ne => json!(a != b),
-        Lt | Le | Gt | Ge => match (num(a), num(b)) {
-            (Some(x), Some(y)) => json!(match op {
-                Lt => x < y,
-                Le => x <= y,
-                Gt => x > y,
-                _ => x >= y,
-            }),
-            _ => {
-                let (x, y) = (as_str(a), as_str(b));
-                json!(match op {
-                    Lt => x < y,
-                    Le => x <= y,
-                    Gt => x > y,
-                    _ => x >= y,
-                })
             }
+            let (x, y) = (x.as_f64().unwrap_or(f64::NAN), y.as_f64().unwrap_or(f64::NAN));
+            return Ok(match op {
+                Add => json!(x + y),
+                Sub => json!(x - y),
+                Mul => json!(x * y),
+                Div | Mod if y == 0.0 => Value::Null,
+                Div => json!(x / y),
+                Mod => json!(x % y),
+                _ => json!(x.powf(y)),
+            });
+        }
+        if op == Add {
+            match (a, b) {
+                (Value::Array(x), Value::Array(y)) => {
+                    return Ok(Value::Array(x.iter().chain(y).cloned().collect()))
+                }
+                (Value::Array(x), y) => return Ok(Value::Array(x.iter().chain([y]).cloned().collect())),
+                (x, Value::Array(y)) => {
+                    return Ok(Value::Array([x].into_iter().chain(y).cloned().collect()))
+                }
+                _ => {}
+            }
+            if a.is_string() || b.is_string() {
+                if let (Some(x), Some(y)) = (concat_text(a), concat_text(b)) {
+                    return Ok(json!(x + &y));
+                }
+            }
+        }
+        return Err(type_error(op, a, b));
+    }
+    Ok(match op {
+        Eq | Ne => match cypher_eq(a, b) {
+            Some(t) => json!(t == (op == Eq)),
+            None => Value::Null,
         },
-        And => json!(truthy(a) && truthy(b)),
-        Or => json!(truthy(a) || truthy(b)),
-        Xor => json!(truthy(a) != truthy(b)),
+        Lt | Le | Gt | Ge => match cypher_cmp(a, b) {
+            Some(o) => json!(match op {
+                Lt => o.is_lt(),
+                Le => o.is_le(),
+                Gt => o.is_gt(),
+                _ => o.is_ge(),
+            }),
+            None => Value::Null,
+        },
+        // Three-valued: false AND null is false, true AND null is null.
+        And | Or | Xor => {
+            let (x, y) = (bool_of(a), bool_of(b));
+            match op {
+                And if x == Some(false) || y == Some(false) => json!(false),
+                Or if x == Some(true) || y == Some(true) => json!(true),
+                _ => match (x, y) {
+                    (Some(x), Some(y)) => json!(match op {
+                        And => x && y,
+                        Or => x || y,
+                        _ => x != y,
+                    }),
+                    _ => Value::Null,
+                },
+            }
+        }
         Concat => json!(format!("{}{}", as_str(a), as_str(b))),
         StartsWith => json!(as_str(a).starts_with(&as_str(b))),
         EndsWith => json!(as_str(a).ends_with(&as_str(b))),
@@ -268,7 +346,112 @@ fn binary(op: BinOp, a: &Value, b: &Value) -> Value {
             Value::Array(xs) => json!(xs.contains(a)),
             _ => json!(false),
         },
+        Add | Sub | Mul | Div | Mod | Pow => unreachable!("handled above"),
+    })
+}
+
+fn bool_of(v: &Value) -> Option<bool> {
+    match v {
+        Value::Null => None,
+        other => Some(truthy(other)),
     }
+}
+
+/// Cypher equality: None when it is null (an operand is null, or a list or
+/// map holds a null where the other does not decide it). Numbers compare by
+/// value, so `1 = 1.0`; values of different types are unequal.
+pub fn cypher_eq(a: &Value, b: &Value) -> Option<bool> {
+    match (a, b) {
+        (Value::Null, _) | (_, Value::Null) => None,
+        (Value::Number(x), Value::Number(y)) => Some(match (x.as_i64(), y.as_i64()) {
+            (Some(i), Some(j)) => i == j,
+            _ => x.as_f64() == y.as_f64(),
+        }),
+        (Value::Array(x), Value::Array(y)) => {
+            if x.len() != y.len() {
+                return Some(false);
+            }
+            let mut unknown = false;
+            for (p, q) in x.iter().zip(y) {
+                match cypher_eq(p, q) {
+                    Some(false) => return Some(false),
+                    None => unknown = true,
+                    Some(true) => {}
+                }
+            }
+            if unknown { None } else { Some(true) }
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            if x.len() != y.len() || x.keys().any(|k| !y.contains_key(k)) {
+                return Some(false);
+            }
+            let mut unknown = false;
+            for (k, p) in x {
+                match cypher_eq(p, &y[k]) {
+                    Some(false) => return Some(false),
+                    None => unknown = true,
+                    Some(true) => {}
+                }
+            }
+            if unknown { None } else { Some(true) }
+        }
+        _ => Some(a == b),
+    }
+}
+
+/// Cypher comparison (`<` and friends): numbers with numbers, strings with
+/// strings, booleans with booleans (false < true). Anything else — another
+/// pairing, a null, a list or a map — does not compare: None, which is null.
+pub fn cypher_cmp(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => match (x.as_i64(), y.as_i64()) {
+            (Some(i), Some(j)) => Some(i.cmp(&j)),
+            _ => x.as_f64()?.partial_cmp(&y.as_f64()?),
+        },
+        (Value::String(x), Value::String(y)) => Some(x.as_str().cmp(y.as_str())),
+        (Value::Bool(x), Value::Bool(y)) => Some(x.cmp(y)),
+        _ => None,
+    }
+}
+
+/// Cypher's orderability, for ORDER BY and min/max over mixed values: maps
+/// (and nodes, relationships) before lists before strings before booleans
+/// before numbers, null last. Within a kind, by value; lists element by
+/// element.
+pub fn order_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    fn rank(v: &Value) -> u8 {
+        match v {
+            Value::Object(_) => 0,
+            Value::Array(_) => 1,
+            Value::String(_) => 2,
+            Value::Bool(_) => 3,
+            Value::Number(_) => 4,
+            Value::Null => 5,
+        }
+    }
+    match (a, b) {
+        (Value::Array(x), Value::Array(y)) => {
+            for (p, q) in x.iter().zip(y) {
+                let o = order_cmp(p, q);
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            x.len().cmp(&y.len())
+        }
+        (Value::Object(_), Value::Object(_)) => a.to_string().cmp(&b.to_string()),
+        _ => match rank(a).cmp(&rank(b)) {
+            Ordering::Equal => cypher_cmp(a, b).unwrap_or(Ordering::Equal),
+            o => o,
+        },
+    }
+}
+
+/// The key order jsonb keeps an object in — shorter keys first, then by
+/// bytes — so `keys()` lists them in the same order on both paths (D38).
+fn jsonb_key_order(a: &&String, b: &&String) -> std::cmp::Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.as_bytes().cmp(b.as_bytes()))
 }
 
 fn as_str(v: &Value) -> String {
@@ -306,8 +489,9 @@ fn random_uuid() -> String {
 }
 
 /// Is `k` one of the identity fields of an entity value (not a plain map)?
+/// The same four names the read path takes off (D38).
 fn is_identity(v: &Value, k: &str) -> bool {
-    k.starts_with('_') && v.get("_id").is_some()
+    matches!(k, "_id" | "_type" | "_src" | "_dst") && v.get("_id").is_some()
 }
 
 fn func(name: &str, a: &[Value]) -> Result<Value, String> {
@@ -325,6 +509,22 @@ fn func(name: &str, a: &[Value]) -> Result<Value, String> {
             _ => Value::Null,
         },
         "abs" => num(&a[0]).map(|f| json!(f.abs())).unwrap_or(Value::Null),
+        // `xs[i]` (negative from the end) and `m[k]`, `head`, `last`: what the
+        // read path answers, so a RETURN after a write can use them (D38).
+        "element_at" => match (&a[0], a.get(1)) {
+            (Value::Array(xs), Some(Value::Number(i))) => i
+                .as_i64()
+                .and_then(|i| usize::try_from(if i < 0 { xs.len() as i64 + i } else { i }).ok())
+                .and_then(|i| xs.get(i).cloned())
+                .unwrap_or(Value::Null),
+            (Value::Object(m), Some(Value::String(k))) => m.get(k).cloned().unwrap_or(Value::Null),
+            _ => Value::Null,
+        },
+        "head" => a[0].get(0).cloned().unwrap_or(Value::Null),
+        "last" => match &a[0] {
+            Value::Array(xs) => xs.last().cloned().unwrap_or(Value::Null),
+            _ => Value::Null,
+        },
         "id" => a[0].get("_id").cloned().unwrap_or(Value::Null),
         "elementid" => a[0]
             .get("_id")
@@ -338,8 +538,14 @@ fn func(name: &str, a: &[Value]) -> Result<Value, String> {
             Some(t) => json!([t]),
             None => Value::Null,
         },
+        // The property names, not the identity fields (D38: `_id`, `_type`
+        // were listed), in the order the read path lists them.
         "keys" => match &a[0] {
-            Value::Object(o) => json!(o.keys().collect::<Vec<_>>()),
+            Value::Object(o) => {
+                let mut ks: Vec<&String> = o.keys().filter(|k| !is_identity(&a[0], k)).collect();
+                ks.sort_by(jsonb_key_order);
+                json!(ks)
+            }
             _ => Value::Null,
         },
         // A node or relationship carries our identity fields (`_id`, `_type`,
@@ -367,24 +573,53 @@ fn func(name: &str, a: &[Value]) -> Result<Value, String> {
 mod tests {
     use super::*;
 
+    fn b(op: BinOp, x: Value, y: Value) -> Value {
+        binary(op, &x, &y).unwrap()
+    }
+
     #[test]
     fn integer_arithmetic_stays_integer() {
-        assert_eq!(binary(BinOp::Add, &json!(1), &json!(2)), json!(3));
-        assert!(binary(BinOp::Add, &json!(1), &json!(2)).is_i64());
-        assert_eq!(binary(BinOp::Div, &json!(7), &json!(2)), json!(3));
-        assert_eq!(binary(BinOp::Mod, &json!(7), &json!(4)), json!(3));
-        assert_eq!(binary(BinOp::Div, &json!(7), &json!(0)), Value::Null);
-        assert_eq!(binary(BinOp::Add, &json!(1.5), &json!(1)), json!(2.5));
-        assert_eq!(binary(BinOp::Div, &json!(7), &json!(2.0)), json!(3.5));
+        assert_eq!(b(BinOp::Add, json!(1), json!(2)), json!(3));
+        assert!(b(BinOp::Add, json!(1), json!(2)).is_i64());
+        assert_eq!(b(BinOp::Div, json!(7), json!(2)), json!(3));
+        assert_eq!(b(BinOp::Mod, json!(7), json!(4)), json!(3));
+        assert_eq!(b(BinOp::Div, json!(7), json!(0)), Value::Null);
+        assert_eq!(b(BinOp::Add, json!(1.5), json!(1)), json!(2.5));
+        assert_eq!(b(BinOp::Div, json!(7), json!(2.0)), json!(3.5));
         // overflow falls back to float arithmetic
-        assert!(binary(BinOp::Add, &json!(i64::MAX), &json!(1)).is_f64());
+        assert!(b(BinOp::Add, json!(i64::MAX), json!(1)).is_f64());
     }
 
     #[test]
     fn arithmetic_on_null_is_null() {
-        assert_eq!(binary(BinOp::Add, &Value::Null, &json!(1)), Value::Null);
-        assert_eq!(binary(BinOp::Mul, &json!(2), &Value::Null), Value::Null);
-        assert_eq!(binary(BinOp::Add, &json!("a"), &json!("b")), json!("ab"));
-        assert_eq!(binary(BinOp::Add, &json!([1]), &json!([2])), json!([1, 2]));
+        assert_eq!(b(BinOp::Add, Value::Null, json!(1)), Value::Null);
+        assert_eq!(b(BinOp::Mul, json!(2), Value::Null), Value::Null);
+        assert_eq!(b(BinOp::Add, json!([1]), Value::Null), Value::Null);
+        assert_eq!(b(BinOp::Add, json!("a"), json!("b")), json!("ab"));
+        assert_eq!(b(BinOp::Add, json!([1]), json!([2])), json!([1, 2]));
+    }
+
+    #[test]
+    fn value_semantics_d38() {
+        // `^` is always a float
+        assert!(b(BinOp::Pow, json!(2), json!(3)).is_f64());
+        assert_eq!(b(BinOp::Pow, json!(2), json!(3)).to_string(), "8.0");
+        // string concatenation takes numbers and booleans
+        assert_eq!(b(BinOp::Add, json!("a"), json!(true)), json!("atrue"));
+        assert_eq!(b(BinOp::Add, json!(1.0), json!("a")), json!("1.0a"));
+        // everything else is a type error
+        let e = binary(BinOp::Add, &json!(1), &json!(true)).unwrap_err();
+        assert_eq!(e, "Cypher type error: cannot apply + to number and boolean");
+        assert!(binary(BinOp::Sub, &json!("a"), &json!(1)).is_err());
+        assert!(binary(BinOp::Add, &json!({"k": 1}), &json!("a")).is_err());
+        // comparisons
+        assert_eq!(b(BinOp::Eq, json!(1), json!(1.0)), json!(true));
+        assert_eq!(b(BinOp::Eq, json!(1), json!("1")), json!(false));
+        assert_eq!(b(BinOp::Eq, json!(1), Value::Null), Value::Null);
+        assert_eq!(b(BinOp::Lt, json!(1), json!("a")), Value::Null);
+        assert_eq!(b(BinOp::Lt, json!("10"), json!("9")), json!(true));
+        assert_eq!(b(BinOp::Lt, json!(false), json!(true)), json!(true));
+        assert_eq!(b(BinOp::And, json!(false), Value::Null), json!(false));
+        assert_eq!(b(BinOp::Or, json!(false), Value::Null), Value::Null);
     }
 }
