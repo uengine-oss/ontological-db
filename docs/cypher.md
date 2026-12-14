@@ -369,7 +369,7 @@ original names**, so an application moves by changing its URI.
 
 | Construct | Notes |
 |---|---|
-| `WITH` | the query horizon: aggregation, then `WHERE` on the grouped rows, then the next segment. `DISTINCT`, `ORDER BY`, `SKIP`, `LIMIT` all apply |
+| `WITH` | the query horizon: aggregation, then `WHERE` on the grouped rows, then the next segment. `DISTINCT`, `ORDER BY`, `SKIP`, `LIMIT` all apply. A node that crossed it (or arrived by `UNWIND`/`YIELD` as a map with `_id`) can be matched again — `WITH p MATCH (p)-[:K]->(m)`, `WITH p MATCH (p:Q) WHERE p.x = 1` — by one index lookup of its id, in this graph only and visible to the role; an `_id` of another graph or of a hidden node matches nothing. Under `OPTIONAL MATCH` such a node stays bound when the clause does not match |
 | `CALL … YIELD …` | the procedures below; yielded columns bind like anything else |
 | `[x IN xs WHERE p \| e]` | list comprehension, both halves optional |
 | `[(a)-[:R]->(m) WHERE p \| e]` | pattern comprehension; variable-length patterns included |
@@ -509,6 +509,10 @@ A node the role cannot see is gone from every place a query could meet it:
   adjacency as the owner of `og_adj`, so `og_adj`'s policy does not check the
   same node again per segment;
 - a virtual relationship joins two labelled ends, so the same holds;
+- a node matched again after `WITH` (or from an `_id` in `UNWIND`) is looked
+  up in this graph's nodes and checked the same way, so a role needs rights on
+  this graph only (before 2026-12-14 it could fail with "permission denied"
+  on another graph's table);
 - `OPTIONAL MATCH` gives one null row only when nothing visible matches, so a
   node with 2 visible and 3 hidden neighbours gives 2 rows and one with only
   hidden neighbours gives 1 — the answers of the graph without those nodes

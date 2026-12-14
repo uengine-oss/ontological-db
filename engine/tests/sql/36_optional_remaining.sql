@@ -42,11 +42,6 @@ SELECT og_enable_rls(g, t, $$p_name NOT LIKE 'h%'$$) FROM unnest(ARRAY['h', 'ho'
 DROP ROLE IF EXISTS og_t36_writer;
 CREATE ROLE og_t36_writer;
 SELECT og_grant('og_t36_writer', 'write', g) FROM unnest(ARRAY['h', 'vis']) g;
--- Read on the other two as well: a variable re-matched after WITH is read
--- through og_node, and the planner may evaluate its property predicate on
--- other graphs' nodes too (a reader without access to them gets "permission
--- denied" — not this item; also so on the engine before it).
-SELECT og_grant('og_t36_writer', 'read', g) FROM unnest(ARRAY['ho', 'full']) g;
 
 CREATE FUNCTION pg_temp.rows(g text, q text) RETURNS text LANGUAGE sql AS $f$
   SELECT coalesce(string_agg(r::text, ' | ' ORDER BY r::text), '')

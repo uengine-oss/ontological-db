@@ -232,6 +232,9 @@ pub struct Compiler {
     /// SQL of the values a procedure yields as plain SQL scalars (text, a
     /// number), not jsonb like every other scalar binding (D34).
     sql_typed_scalars: std::collections::HashSet<String>,
+    /// Set by `bind_node` when it put a bound variable's lookup ahead of the
+    /// open OPTIONAL clause's joins rather than at the end of `from` (D39).
+    rebound_ahead: bool,
 }
 
 /// What a query reads of one unlabelled node binding.
@@ -309,6 +312,7 @@ impl Compiler {
             hop_fence: false,
             id_lookups: HashMap::new(),
             sql_typed_scalars: Default::default(),
+            rebound_ahead: false,
         }
     }
 
@@ -1639,7 +1643,8 @@ impl Compiler {
                     let bound = self.bind_node(np, optional);
                     self.unlabelled_lookup = false;
                     let alias = bound?;
-                    let node_join_added = self.from.len() > mark;
+                    let node_join_added =
+                        self.from.len() > mark && !std::mem::take(&mut self.rebound_ahead);
                     if let (Some(prev), Some(rel)) = (prev_node.clone(), pending_rel.take()) {
                         let hop = self.join_rel(&prev, rel, &alias, optional)?;
                         hop_exprs.push(hop);
@@ -1790,22 +1795,59 @@ impl Compiler {
         // relation in the query is always plain.
         let optional = optional && !self.from.is_empty();
         // A variable that arrived as jsonb — yielded by a procedure, or carried
-        // through an UNWIND — can still anchor a pattern. Join the node view on
-        // its identifier and it becomes an ordinary node binding from here on.
+        // through WITH or UNWIND — can still anchor a pattern. Look its node
+        // up by identifier and it becomes an ordinary node binding from here on.
+        //
+        // The lookup is fenced (`OFFSET 0`, D39): one index probe per row, in
+        // this graph only, and only then does the planner see the row. What
+        // the role may see is `og_node`'s own row policy (D2: a row of an RLS
+        // type only where the type's table shows it to the role); the extra
+        // per-type check of `visible` would cost a catalog query per compile
+        // (0.1 ms) for no row it does not already drop. Unfenced, `og_node`
+        // was a plain join: the planner could scan all of it, every graph's
+        // nodes, and evaluate a property predicate (`og__node_prop`) on each,
+        // which for an ordinary role is "permission denied" on another
+        // graph's table, and an `_id` from another graph matched.
+        //
+        // The variable is bound already, so the lookup is no part of what an
+        // OPTIONAL MATCH matches: it stays outside the clause's joins and
+        // ahead of them, and a row the clause does not match keeps the node
+        // rather than getting a null in its place (as D32 did for a bound
+        // node variable).
         if let Some(v) = &np.var {
             if let Some(Bind::Scalar { sql }) = self.binds.get(v).cloned() {
                 let alias = self.fresh("n");
-                let joiner = if self.from.is_empty() {
-                    ""
+                // The id is computed in a fenced subquery of its own: written
+                // as `_n.id = ((p) ->> '_id')::int8` it is not leakproof, so
+                // under `og_node`'s row-level policy it could not be an index
+                // condition and each probe was a scan of `og_node` (minutes
+                // for 20,000 rows). `_n.id = _k.id` is.
+                let rel = format!(
+                    "(SELECT _n.* FROM (SELECT (({sql}) ->> '_id')::int8 AS id OFFSET 0) _k \
+                      JOIN og_data.og_node _n ON _n.id = _k.id \
+                      JOIN og_catalog.type _t ON _t.type_id = _n.type_id \
+                      WHERE _t.graph_id = {} \
+                      OFFSET 0) {alias}",
+                    self.gid
+                );
+                let ahead = self.optional.as_ref().and_then(|s| s.joins.iter().map(|(_, i)| *i).min());
+                if self.from.is_empty() {
+                    self.from.push(rel);
                 } else if self.optional.is_some() {
-                    "LEFT JOIN "
+                    let entry = format!("LEFT JOIN LATERAL {rel} ON true");
+                    match ahead {
+                        Some(at) => {
+                            self.from.insert(at, entry);
+                            for (_, i) in self.optional.as_mut().unwrap().joins.iter_mut() {
+                                *i += 1;
+                            }
+                            self.rebound_ahead = true;
+                        }
+                        None => self.from.push(entry),
+                    }
                 } else {
-                    "CROSS JOIN "
-                };
-                let on = if self.optional.is_some() { " ON true" } else { "" };
-                self.from.push(format!("{joiner}og_data.og_node {alias}{on}"));
-                self.note_optional_join(&alias);
-                self.constrain(format!("{alias}.id = (({sql}) ->> '_id')::int8"));
+                    self.from.push(format!("CROSS JOIN LATERAL {rel}"));
+                }
                 self.guard_untyped_nodes();
                 self.binds.insert(v.clone(), Bind::Node { alias: alias.clone(), tid: None });
                 if !np.labels.is_empty() {
@@ -1813,9 +1855,14 @@ impl Compiler {
                     if !matchable {
                         self.constrain("false".into());
                     } else if let Some(w) = want {
-                        self.constrain(format!(
-                            "og_is_subtype({alias}.type_id, {w})"
-                        ));
+                        // The type and its descendants, listed now: per row,
+                        // `og_is_subtype` is a catalog query (about 70 µs —
+                        // 1.5 s of a 20,000-row re-match). The hierarchy is
+                        // part of the schema version the compiled SQL is
+                        // cached under.
+                        let ids = crate::catalog::labeling::og_subtypes(w);
+                        let list = ids.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
+                        self.constrain(format!("{alias}.type_id = ANY('{{{list}}}'::int4[])"));
                     }
                 }
                 self.push_prop_filters(&alias, None, &np.props)?;
