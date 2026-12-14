@@ -283,7 +283,26 @@ pub fn lock_all_or_nothing(needs: &[Need]) {
                 }
             }
         }
-        let Some(wait_for) = busy else { return };
+        let wait_for = match busy {
+            Some(w) => Some(w),
+            None => {
+                // Everything that resolved is held. A name that did not resolve
+                // may have been created between the look and the locks — a
+                // union view another session built and committed just then —
+                // and nothing here holds it: a reader can then take it and wait
+                // for a table held here, while this session waits for it to
+                // rebuild it (a deadlock seen once in 840 rounds of
+                // tests/concurrency-schema.sh, shape `promotion`). Look again
+                // now that the build locks are held, so nobody can create those
+                // views any more; if a name resolves differently, let
+                // everything go and start over.
+                unsafe { pg_sys::AcceptInvalidationMessages() };
+                if resolve(&names) == oids {
+                    return;
+                }
+                None
+            }
+        };
         for h in taken.into_iter().rev() {
             unsafe {
                 match h {
@@ -295,6 +314,10 @@ pub fn lock_all_or_nothing(needs: &[Need]) {
             }
         }
         // Wait for the busy one alone, holding nothing new, then let it go.
+        let Some(wait_for) = wait_for else {
+            pgrx::check_for_interrupts!();
+            continue;
+        };
         unsafe {
             match wait_for {
                 Held::Rel(oid, mode) => {
