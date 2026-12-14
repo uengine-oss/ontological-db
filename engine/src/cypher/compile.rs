@@ -1457,6 +1457,28 @@ impl Compiler {
         let mut order_by = Vec::new();
         for (i, o) in proj.order.iter().enumerate() {
             let mut names_an_aggregate = false;
+            // A value typed only at run time sorts on its JSON value: as text
+            // `10` came before `9` (D33). Values of different types sort in
+            // Cypher's order — lists, strings, booleans, numbers, then null —
+            // through a rank column ahead of the value.
+            if !matches!(&o.expr, Expr::Var(v) if !self.binds.contains_key(v))
+                && self.dynamic_operand(&o.expr)
+            {
+                let j = self.as_json(&o.expr)?;
+                let rank = format!(
+                    "(CASE jsonb_typeof({j}) WHEN 'object' THEN 0 WHEN 'array' THEN 1 \
+                     WHEN 'string' THEN 2 WHEN 'boolean' THEN 3 WHEN 'number' THEN 4 END)"
+                );
+                if has_agg && !o.expr.is_aggregate() && !group_by.contains(&j) {
+                    group_by.push(j.clone());
+                }
+                let dir = if o.desc { " DESC" } else { "" };
+                order_cols.push(format!("{rank} AS o{i}r"));
+                order_cols.push(format!("{j} AS o{i}"));
+                order_by.push(format!("o{i}r{dir}"));
+                order_by.push(format!("o{i}{dir}"));
+                continue;
+            }
             let sql = match &o.expr {
                 Expr::Var(v) if !self.binds.contains_key(v) => {
                     names_an_aggregate = alias_is_agg.get(v).copied().unwrap_or(false);
@@ -1983,11 +2005,22 @@ impl Compiler {
     ) -> CResult<()> {
         for (k, v) in props {
             let (lhs, ty) = self.prop_sql(alias, tid, k);
-            // An undeclared property is read with `->>`, which is text. Saying
-            // so lets a jsonb-carried value (one that came through a WITH) be
-            // read out at that type, instead of reaching PostgreSQL as
-            // `text = jsonb` — an operator that does not exist.
-            let rhs = self.expr(v, Some(ty.as_deref().unwrap_or("text")))?;
+            // An undeclared property has no SQL type to read the value at:
+            // compare the JSON values, as `WHERE n.k = v` does (D33). Read as
+            // text it met an integer as `text = integer`, and `{k: 1}` matched
+            // a stored '1'.
+            if ty.is_none() {
+                let lj = self.prop_sql_json(alias, tid, k);
+                let rj = self.as_json(v)?;
+                self.constrain(format!("{lj} = {rj}"));
+                continue;
+            }
+            // `{x: '1'}` on a bigint column matches nothing, as `x = '1'` does.
+            if ty.as_deref().and_then(col_kind).is_some_and(|k| lit_kind(v).is_some_and(|lk| kinds_clash(k, lk))) {
+                self.constrain(format!("(CASE WHEN {lhs} IS NOT NULL THEN false END)"));
+                continue;
+            }
+            let rhs = self.expr(v, ty.as_deref())?;
             self.constrain(format!("{lhs} = {rhs}"));
             if let Some(f) = self.unwound_list_filter(&lhs, ty.as_deref(), v) {
                 self.constrain(f);
@@ -2313,11 +2346,22 @@ impl Compiler {
     ) -> CResult<()> {
         for (k, v) in props {
             let (lhs, ty) = self.prop_sql(alias, tid, k);
-            // An undeclared property is read with `->>`, which is text. Saying
-            // so lets a jsonb-carried value (one that came through a WITH) be
-            // read out at that type, instead of reaching PostgreSQL as
-            // `text = jsonb` — an operator that does not exist.
-            let rhs = self.expr(v, Some(ty.as_deref().unwrap_or("text")))?;
+            // An undeclared property has no SQL type to read the value at:
+            // compare the JSON values, as `WHERE n.k = v` does (D33). Read as
+            // text it met an integer as `text = integer`, and `{k: 1}` matched
+            // a stored '1'.
+            if ty.is_none() {
+                let lj = self.prop_sql_json(alias, tid, k);
+                let rj = self.as_json(v)?;
+                self.constrain(format!("{lj} = {rj}"));
+                continue;
+            }
+            // `{x: '1'}` on a bigint column matches nothing, as `x = '1'` does.
+            if ty.as_deref().and_then(col_kind).is_some_and(|k| lit_kind(v).is_some_and(|lk| kinds_clash(k, lk))) {
+                self.constrain(format!("(CASE WHEN {lhs} IS NOT NULL THEN false END)"));
+                continue;
+            }
+            let rhs = self.expr(v, ty.as_deref())?;
             self.constrain(format!("{lhs} = {rhs}"));
             if let Some(f) = self.unwound_list_filter(&lhs, ty.as_deref(), v) {
                 self.constrain(f);
@@ -2808,15 +2852,39 @@ impl Compiler {
                 let literal = |e: &Expr| matches!(e, Expr::Lit(x) if !matches!(x, Lit::Null));
                 if !items.is_empty() && items.iter().all(literal) {
                     let ls = self.expr(l, Some(&t))?;
+                    // A literal of another kind than the column's equals no
+                    // value in it (`'abc'` was cast to bigint and failed, D33).
+                    let kind = col_kind(&t).filter(|_| matches!(l, Expr::Prop(..)));
                     let mut vs = Vec::with_capacity(items.len());
                     for it in items {
+                        if kind.is_some_and(|k| lit_kind(it).is_some_and(|lk| kinds_clash(k, lk))) {
+                            continue;
+                        }
                         vs.push(self.expr(it, Some(&t))?);
+                    }
+                    if vs.is_empty() {
+                        return Ok(format!("(CASE WHEN {ls} IS NOT NULL THEN false END)"));
                     }
                     return Ok(format!("({ls} IN ({}))", vs.join(", ")));
                 }
             }
-            let ls = self.expr(l, None)?;
             let rs = self.expr(r, Some("jsonb"))?;
+            // An untyped property read as text became a JSON string, which no
+            // number in the list contains: `m.k IN [1, 2]` found nothing (D33).
+            // Containment is membership for a scalar only: `[1, 2] @> [1]` holds
+            // although `[1] IN [1, 2]` does not, so a list or map value looks
+            // for an equal element instead.
+            if self.dynamic_operand(l) {
+                let lj = self.as_json(l)?;
+                let e = self.fresh("in");
+                return Ok(format!(
+                    "(CASE WHEN jsonb_typeof({lj}) IN ('array', 'object') \
+                       THEN EXISTS (SELECT 1 FROM jsonb_array_elements(({rs})::jsonb) {e}(v) \
+                                    WHERE {e}.v = {lj}) \
+                       ELSE ({rs}) @> {lj} END)"
+                ));
+            }
+            let ls = self.expr(l, None)?;
             // A bare string literal has no type in PostgreSQL, and `to_jsonb`
             // is polymorphic — so `'T' IN labels(n)` failed to compile at all
             // with "could not determine polymorphic type". Numbers were fine
@@ -2851,8 +2919,49 @@ impl Compiler {
             });
         }
 
+        // An untyped property against anything: read as text and cast to the
+        // other side's type it failed on the first value of another type
+        // (`invalid input syntax for type bigint: "abc"`), or met an integer as
+        // `text = integer`; and `1 = '1'` came out true. Decide it on the JSON
+        // value instead (D33).
+        if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+            && (self.dynamic_operand(l) || self.dynamic_operand(r))
+        {
+            return self.compare_json(op, l, r);
+        }
+
         let lhint = self.type_of(r);
         let rhint = self.type_of(l);
+
+        // A declared column against a literal or another column of another
+        // kind: `1 = '1'` is false in Cypher and `1 < 'a'` is null. The literal
+        // was cast to the column's type instead — `p = '1'::int8` matched,
+        // `p = 'abc'::int8` failed, `text = integer` had no operator — so
+        // `(m:T {x: 1})` disagreed with `(m {x: 1})` restricted to T (D33). A
+        // string literal against a date or time column is still read at the
+        // column's type: it is how such a value is written.
+        if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+            if let (Some(lk), Some(rk)) = (self.static_kind(l), self.static_kind(r)) {
+                let both_props = matches!(l, Expr::Prop(..)) && matches!(r, Expr::Prop(..));
+                if (matches!(l, Expr::Prop(..)) || matches!(r, Expr::Prop(..)))
+                    && (kinds_clash(lk, rk) || (both_props && lk != rk))
+                {
+                    let mut known = Vec::new();
+                    for e in [l, r] {
+                        if matches!(e, Expr::Prop(..)) {
+                            known.push(format!("{} IS NOT NULL", self.expr(e, None)?));
+                        }
+                    }
+                    let known = known.join(" AND ");
+                    return Ok(match op {
+                        BinOp::Eq => format!("(CASE WHEN {known} THEN false END)"),
+                        BinOp::Ne => format!("(CASE WHEN {known} THEN true END)"),
+                        _ => "NULL::bool".into(),
+                    });
+                }
+            }
+        }
+
         let mut ls = self.expr(l, lhint.as_deref())?;
         let mut rs = self.expr(r, rhint.as_deref())?;
 
@@ -3009,6 +3118,117 @@ impl Compiler {
             Expr::Lit(Lit::Str(_)) => Some("text".into()),
             _ => None,
         }
+    }
+
+    /// A property with no declared column — read out of `__ext`, out of an
+    /// unlabelled node's union branch, or per id through `og__node_prop` — whose
+    /// type is only known once a row is read (D33).
+    fn untyped_prop(&self, e: &Expr) -> bool {
+        let Expr::Prop(base, p) = e else { return false };
+        let Expr::Var(v) = &**base else { return false };
+        match self.binds.get(v) {
+            Some(Bind::Node { alias, tid }) => self.prop_sql(alias, *tid, p).1.is_none(),
+            Some(Bind::Rel { alias: Some(a), tid, .. }) => self.prop_sql(a, *tid, p).1.is_none(),
+            Some(Bind::Rel { alias: None, .. }) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether a comparison involving `e` has to be decided on the JSON value
+    /// rather than on a SQL type fixed at compile time.
+    fn dynamic_operand(&self, e: &Expr) -> bool {
+        self.untyped_prop(e)
+    }
+
+    /// Any expression as jsonb, for comparing it with a value whose type is
+    /// known only at run time: constants become one jsonb constant, an untyped
+    /// property keeps its JSON type (`->`, not `->>`), a typed value goes
+    /// through `to_jsonb`. jsonb equality is Cypher's value equality for these
+    /// values: `1 = 1.0` (numbers compare as numerics), `1 <> '1'`, lists
+    /// element by element, and SQL NULL (a missing property) stays NULL.
+    fn as_json(&mut self, e: &Expr) -> CResult<String> {
+        if let Expr::Lit(Lit::Null) = e {
+            return Ok("NULL::jsonb".into());
+        }
+        if let Some(c) = const_json(e) {
+            return Ok(format!("{}::jsonb", sql_str(&c)));
+        }
+        if self.untyped_prop(e) || matches!(e, Expr::Prop(..)) {
+            return self.expr_for_output(e);
+        }
+        if let Expr::Param(p) = e {
+            return Ok(format!("({PARAM} -> {})", sql_str(p)));
+        }
+        if self.is_jsonb_valued(e) {
+            return self.expr(e, None);
+        }
+        self.jsonb_arg(e)
+    }
+
+    /// The JSON type a value is known to have at compile time, if any.
+    /// The kind a declared property or a literal is known to have.
+    fn static_kind(&self, e: &Expr) -> Option<&'static str> {
+        match e {
+            Expr::Prop(..) => self.type_of(e).as_deref().and_then(col_kind),
+            _ => lit_kind(e),
+        }
+    }
+
+    fn json_kind(&self, e: &Expr) -> Option<&'static str> {
+        self.type_of(e)
+            .as_deref()
+            .and_then(sql_kind)
+            .or_else(|| lit_kind(e))
+            .filter(|k| matches!(*k, "number" | "string" | "boolean"))
+    }
+
+    /// `l op r` decided on the JSON values (D33). `=`/`<>` are jsonb equality.
+    /// An ordering compares numbers with numbers, strings with strings and
+    /// booleans with booleans; any other pairing is null, as in Cypher —
+    /// jsonb's own cross-type order (string < number < boolean) is not.
+    fn compare_json(&mut self, op: BinOp, l: &Expr, r: &Expr) -> CResult<String> {
+        let lj = self.as_json(l)?;
+        let rj = self.as_json(r)?;
+        let sym = match op {
+            BinOp::Eq => return Ok(format!("({lj} = {rj})")),
+            BinOp::Ne => return Ok(format!("({lj} <> {rj})")),
+            BinOp::Lt => "<",
+            BinOp::Le => "<=",
+            BinOp::Gt => ">",
+            BinOp::Ge => ">=",
+            _ => unreachable!("compare_json is only called for comparisons"),
+        };
+        // Against a number or boolean constant a JSON path predicate decides it
+        // with one evaluation of the other side (a hop-reached node's property
+        // is a function call): SQL/JSON compares only like with like, anything
+        // else is unknown — NULL — as in Cypher. Not for strings: a path
+        // compares them by code point, jsonb and text by the collation.
+        let path_const = |e: &Expr| match e {
+            Expr::Lit(Lit::Int(_) | Lit::Float(_) | Lit::Bool(_)) | Expr::Neg(_) => const_json(e),
+            _ => None,
+        };
+        let flipped = |s: &'static str| match s {
+            "<" => ">",
+            "<=" => ">=",
+            ">" => "<",
+            _ => "<=",
+        };
+        if let Some(c) = path_const(r) {
+            return Ok(format!("jsonb_path_match({lj}, {})", sql_str(&format!("strict $ {sym} {c}"))));
+        }
+        if let Some(c) = path_const(l) {
+            let s = flipped(sym);
+            return Ok(format!("jsonb_path_match({rj}, {})", sql_str(&format!("strict $ {s} {c}"))));
+        }
+        let guard = match (self.json_kind(l), self.json_kind(r)) {
+            (_, Some(k)) => format!("jsonb_typeof({lj}) = '{k}'"),
+            (Some(k), None) => format!("jsonb_typeof({rj}) = '{k}'"),
+            (None, None) => format!(
+                "jsonb_typeof({lj}) = jsonb_typeof({rj}) \
+                 AND jsonb_typeof({lj}) IN ('number', 'string', 'boolean')"
+            ),
+        };
+        Ok(format!("(CASE WHEN {guard} THEN {lj} {sym} {rj} END)"))
     }
 
     fn func(&mut self, name: &str, args: &[Expr], distinct: bool) -> CResult<String> {
@@ -3682,6 +3902,44 @@ fn const_json(e: &Expr) -> Option<String> {
         }
         _ => return None,
     })
+}
+
+/// The Cypher kind of the values a declared column holds, for the column
+/// types that hold exactly one kind and nothing that is written as another
+/// (a date is written as a string, so it has none here).
+fn sql_kind(t: &str) -> Option<&'static str> {
+    match t {
+        "int8" | "int4" | "int2" | "float8" | "float4" | "numeric" => Some("number"),
+        "text" => Some("string"),
+        "bool" => Some("boolean"),
+        _ => None,
+    }
+}
+
+/// `sql_kind`, plus `temporal` for the date and time columns.
+fn col_kind(t: &str) -> Option<&'static str> {
+    sql_kind(t).or_else(|| {
+        matches!(t, "date" | "timestamptz" | "timestamp" | "time" | "timetz").then_some("temporal")
+    })
+}
+
+/// Whether values of these two kinds can never compare: a temporal value is
+/// written as a string, so those two may.
+fn kinds_clash(a: &str, b: &str) -> bool {
+    a != b && !matches!((a, b), ("temporal", "string") | ("string", "temporal"))
+}
+
+/// The kind of a literal (`-1` included), named as `jsonb_typeof` names it.
+fn lit_kind(e: &Expr) -> Option<&'static str> {
+    match e {
+        Expr::Lit(Lit::Int(_) | Lit::Float(_)) => Some("number"),
+        Expr::Lit(Lit::Str(_)) => Some("string"),
+        Expr::Lit(Lit::Bool(_)) => Some("boolean"),
+        Expr::Neg(a) if matches!(&**a, Expr::Lit(Lit::Int(_) | Lit::Float(_))) => Some("number"),
+        Expr::List(_) => Some("array"),
+        Expr::Map(_) => Some("object"),
+        _ => None,
+    }
 }
 
 pub fn sql_str(s: &str) -> String {

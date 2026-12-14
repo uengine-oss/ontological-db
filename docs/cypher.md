@@ -236,6 +236,25 @@ arguments to a function"). A literal made only of constants is compiled to
 one jsonb constant; `x IN [constants]` against a declared property is SQL's
 `IN`, whatever the length.
 
+Comparisons follow Cypher's value equality whether or not the property has a
+declared column. A property without one — on an unlabelled node (`(m {x: 1})`,
+also when a hop reaches it), in `__ext`, on a label `MERGE` creates — is
+compared as its JSON value: `1 = 1.0` is true, `1 = '1'` false, `<`/`>` only
+order numbers with numbers, strings with strings and booleans with booleans
+(anything else is null), lists compare element by element, `IN` finds a list
+only as a whole element, and `ORDER BY` sorts numbers as numbers and mixed
+kinds in Cypher's order (lists, strings, booleans, numbers, null last). A
+declared column against a literal or column of another kind answers the same
+way: `(m:T {x: '1'})` on a bigint `x` matches nothing. A string literal
+against a date or time column is still read as that type (it is how such a
+value is written), and a parameter is still read at the column's type (see
+Parameters). (Before 2026-12-14 an unlabelled `(m {x: 1})` or `MERGE
+(n:NewLabel {x: 1})` failed with `text = integer`, `WHERE m.x = 1` failed on
+the first string value, `m.k IN [1, 2]` found nothing, `ORDER BY m.x` sorted
+as text, and a declared bigint matched `'1'`.) The unlabelled form scans every
+type's table; `(m {p_id: 7})` on 20,000 nodes takes about 5 ms against 0.7 ms
+for `(m:P {p_id: 7})`, which uses the index.
+
 ### Functions
 
 | Group | Functions |
@@ -261,7 +280,9 @@ SELECT og_cypher('kb',
 ```
 
 A parameter is cast to the declared type of the column it is compared against,
-so the index stays usable. A parameter can never change the structure of a
+so the index stays usable. (So `{"v": "7"}` still matches a bigint 7 — the one
+place a declared column does not apply Cypher's `7 <> '7'`; against a property
+without a column the parameter's JSON value is compared.) A parameter can never change the structure of a
 query, which makes injection structurally impossible rather than filtered.
 
 The same holds for a key of a map parameter — the usual batch shape:
