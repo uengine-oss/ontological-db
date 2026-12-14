@@ -267,7 +267,7 @@ pub fn og_subtypes(type_id: i32) -> Vec<i32> {
            FROM og_catalog.type_label a
            JOIN og_catalog.type_label d
              ON d.graph_id = a.graph_id
-            AND d.lft >= a.lft AND d.rgt <= a.rgt
+            AND d.lft >= a.lft AND d.lft <= a.rgt AND d.rgt <= a.rgt
           WHERE a.type_id = $1
           ORDER BY 1",
         type_id,
@@ -337,23 +337,167 @@ pub fn subtype_names(type_id: i32, limit: usize) -> Option<Vec<(i32, String)>> {
             if plans[4].is_none() {
                 let stmt = client
                     .prepare(
-                        "SELECT t.type_id, t.name FROM og_catalog.type t
-                          WHERE t.type_id IN (
-                                SELECT d.type_id
-                                  FROM og_catalog.type_label a
-                                  JOIN og_catalog.type_label d
-                                    ON d.graph_id = a.graph_id
-                                   AND d.lft >= a.lft AND d.rgt <= a.rgt
-                                 WHERE a.type_id = $1)
-                          ORDER BY t.type_id LIMIT $2",
-                        &[PgOid::BuiltIn(PgBuiltInOids::INT4OID), PgOid::BuiltIn(PgBuiltInOids::INT8OID)],
+                        // No ORDER BY / LIMIT: with them the kept generic
+                        // plan walked every type of the database against the
+                        // subtree (5 ms for a subtree of 300, D44). `d.lft <=
+                        // a.rgt` holds anyway (lft < rgt) and ends the index
+                        // range at the subtree's end.
+                        "SELECT d.type_id, t.name
+                           FROM og_catalog.type_label a
+                           JOIN og_catalog.type_label d
+                             ON d.graph_id = a.graph_id
+                            AND d.lft >= a.lft AND d.lft <= a.rgt AND d.rgt <= a.rgt
+                           JOIN og_catalog.type t ON t.type_id = d.type_id
+                          WHERE a.type_id = $1",
+                        &[PgOid::BuiltIn(PgBuiltInOids::INT4OID)],
                     )
                     .expect("subtype lookup could not be planned");
                 plans[4] = Some(stmt.keep());
             }
-            let rows: Vec<(i32, String)> = client
-                .select(plans[4].as_ref().unwrap(), None, &[type_id.into(), (limit as i64 + 1).into()])
+            let mut rows: Vec<(i32, String)> = client
+                .select(plans[4].as_ref().unwrap(), None, &[type_id.into()])
                 .expect("subtype lookup failed")
+                .filter_map(|r| Some((r.get::<i32>(1).ok()??, r.get::<String>(2).ok()??)))
+                .collect();
+            // A type under two parents has a label row per path.
+            rows.sort_unstable_by_key(|r| r.0);
+            rows.dedup_by_key(|r| r.0);
+            (rows.len() <= limit).then_some(rows)
+        })
+    })
+}
+
+/// Every type of graph `graph_id`: (type id, name, is a relationship type,
+/// a parent), one row per parent and one with no parent for a root; None when
+/// that is more than `limit` rows. The Cypher compiler reads it once per
+/// compile and answers supertype and name questions from it (D44).
+///
+/// From `type_parent`, not `type_label`: the labels are derived from these
+/// edges (`relabel_labels`, in the same transaction as every change of them),
+/// so both say the same, and `type_label` is the table each type creation
+/// rewrites — mostly dead rows after a few hundred types, which made reading
+/// a graph's labels slower than reading its types. One row of arrays rather
+/// than a row per type (300 rows cost 0.1 ms more to fetch), and a hash join
+/// (`+ 0`): the kept generic plan otherwise probes `type_parent` once per
+/// type, twice as slow at 300 types.
+pub fn graph_hierarchy(graph_id: i32, limit: usize) -> Option<Vec<(i32, String, bool, Option<i32>)>> {
+    HIERARCHY_PLANS.with(|p| {
+        let mut plans = p.borrow_mut();
+        Spi::connect(|client| {
+            if plans[5].is_none() {
+                let stmt = client
+                    .prepare(
+                        "SELECT array_agg(s.type_id), array_agg(s.name), array_agg(s.rel), array_agg(s.parent_id)
+                           FROM (SELECT t.type_id, t.name, t.kind = 'r' AS rel, tp.parent_id
+                                   FROM og_catalog.type t
+                                   LEFT JOIN og_catalog.type_parent tp ON tp.type_id + 0 = t.type_id
+                                  WHERE t.graph_id = $1
+                                  LIMIT $2) s",
+                        &[PgOid::BuiltIn(PgBuiltInOids::INT4OID), PgOid::BuiltIn(PgBuiltInOids::INT8OID)],
+                    )
+                    .expect("type hierarchy lookup could not be planned");
+                plans[5] = Some(stmt.keep());
+            }
+            let rows = client
+                .select(plans[5].as_ref().unwrap(), Some(1), &[graph_id.into(), (limit as i64 + 1).into()])
+                .expect("type hierarchy lookup failed");
+            let r = rows.first();
+            let ids: Vec<Option<i32>> = r.get::<Vec<Option<i32>>>(1).ok().flatten().unwrap_or_default();
+            let names: Vec<Option<String>> = r.get::<Vec<Option<String>>>(2).ok().flatten().unwrap_or_default();
+            let rels: Vec<Option<bool>> = r.get::<Vec<Option<bool>>>(3).ok().flatten().unwrap_or_default();
+            let parents: Vec<Option<i32>> = r.get::<Vec<Option<i32>>>(4).ok().flatten().unwrap_or_default();
+            if ids.len() > limit {
+                return None;
+            }
+            Some(
+                ids.into_iter()
+                    .zip(names)
+                    .zip(rels)
+                    .zip(parents)
+                    .filter_map(|(((t, n), k), p)| Some((t?, n?, k?, p)))
+                    .collect(),
+            )
+        })
+    })
+}
+
+/// `type_id` and its ancestors with their names, ascending — `og_supertypes`
+/// with the names (D44).
+pub fn supertype_names(type_id: i32) -> Vec<(i32, String)> {
+    let mut rows = kept_pairs(
+        7,
+        "SELECT a.type_id, t.name
+           FROM og_catalog.type_label d
+           JOIN og_catalog.type_label a
+             ON a.graph_id = d.graph_id
+            AND d.lft >= a.lft AND d.rgt <= a.rgt
+           JOIN og_catalog.type t ON t.type_id = a.type_id
+          WHERE d.type_id = $1",
+        PgOid::BuiltIn(PgBuiltInOids::INT4OID),
+        type_id.into(),
+        |r| Some((r.get::<i32>(1).ok()??, r.get::<String>(2).ok()??)),
+    );
+    rows.sort_unstable_by_key(|r| r.0);
+    rows.dedup_by_key(|r| r.0);
+    rows
+}
+
+/// (type, parent) for each parent of each of `type_ids` (D44).
+pub fn parents_of(type_ids: Vec<i32>) -> Vec<(i32, i32)> {
+    kept_pairs(
+        8,
+        "SELECT type_id, parent_id FROM og_catalog.type_parent WHERE type_id = ANY($1)",
+        PgOid::BuiltIn(PgBuiltInOids::INT4ARRAYOID),
+        type_ids.into(),
+        |r| Some((r.get::<i32>(1).ok()??, r.get::<i32>(2).ok()??)),
+    )
+}
+
+/// Run hierarchy query number `slot` (`sql`, one argument of type `ty`)
+/// through its kept plan and map every row with `f`.
+fn kept_pairs<T>(
+    slot: usize,
+    sql: &'static str,
+    ty: PgOid,
+    arg: pgrx::datum::DatumWithOid<'_>,
+    f: impl Fn(&pgrx::spi::SpiHeapTupleData) -> Option<T>,
+) -> Vec<T> {
+    HIERARCHY_PLANS.with(|p| {
+        let mut plans = p.borrow_mut();
+        Spi::connect(|client| {
+            if plans[slot].is_none() {
+                let stmt = client.prepare(sql, &[ty]).expect("type hierarchy lookup could not be planned");
+                plans[slot] = Some(stmt.keep());
+            }
+            client
+                .select(plans[slot].as_ref().unwrap(), None, &[arg])
+                .expect("type hierarchy lookup failed")
+                .filter_map(|r| f(&r))
+                .collect()
+        })
+    })
+}
+
+/// The relationship types of graph `graph_id` with their names, ascending;
+/// None when there are more than `limit`. What `type(r)` of an unlabelled
+/// relationship can be (D44).
+pub fn relationship_type_names(graph_id: i32, limit: usize) -> Option<Vec<(i32, String)>> {
+    HIERARCHY_PLANS.with(|p| {
+        let mut plans = p.borrow_mut();
+        Spi::connect(|client| {
+            if plans[6].is_none() {
+                let stmt = client
+                    .prepare(
+                        "SELECT type_id, name FROM og_catalog.type
+                          WHERE graph_id = $1 AND kind = 'r' ORDER BY type_id LIMIT $2",
+                        &[PgOid::BuiltIn(PgBuiltInOids::INT4OID), PgOid::BuiltIn(PgBuiltInOids::INT8OID)],
+                    )
+                    .expect("relationship type lookup could not be planned");
+                plans[6] = Some(stmt.keep());
+            }
+            let rows: Vec<(i32, String)> = client
+                .select(plans[6].as_ref().unwrap(), None, &[graph_id.into(), (limit as i64 + 1).into()])
+                .expect("relationship type lookup failed")
                 .filter_map(|r| Some((r.get::<i32>(1).ok()??, r.get::<String>(2).ok()??)))
                 .collect();
             (rows.len() <= limit).then_some(rows)
@@ -367,8 +511,8 @@ thread_local! {
     /// compile paid per label and a per-row caller paid per row. A kept plan
     /// is replanned by PostgreSQL's plan cache when the catalog tables or the
     /// role it depends on change.
-    static HIERARCHY_PLANS: std::cell::RefCell<[Option<pgrx::spi::OwnedPreparedStatement>; 5]> =
-        const { std::cell::RefCell::new([None, None, None, None, None]) };
+    static HIERARCHY_PLANS: std::cell::RefCell<[Option<pgrx::spi::OwnedPreparedStatement>; 9]> =
+        const { std::cell::RefCell::new([None, None, None, None, None, None, None, None, None]) };
 }
 
 /// Run hierarchy query number `slot` (`sql`, one int4 argument) through its

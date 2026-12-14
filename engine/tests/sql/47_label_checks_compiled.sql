@@ -170,7 +170,8 @@ SELECT pg_temp.sql_has(q, s) FROM (VALUES
   ('MATCH (n:Dog) WITH n RETURN count(n)', 'WHEN 5 THEN ''Puppy'''),
   ('MATCH (a:Animal)-[r:K]->(b) RETURN r', 'THEN ''K'''),
   ('MATCH (n:Animal) RETURN labels(n)', 'WHEN 5 THEN ''["Animal","Pet","Dog","Puppy"]''::jsonb'),
-  ('MATCH (n) WITH n RETURN labels(n)', 'WHEN 5 THEN ''["Animal","Pet","Dog","Puppy"]''::jsonb'),
+  -- (27 stored types: an array subscripted by the type id since D44, test 51)
+  ('MATCH (n) WITH n RETURN labels(n)', '"[\"Animal\",\"Pet\",\"Dog\",\"Puppy\"]"'),
   ('MATCH ()-[r:K]->() RETURN type(r)', 'THEN ''K''')) v(q, s);
 SELECT pg_temp.sql_has('MATCH (n:Z0) RETURN n', 'THEN ''Z0''', false);
 -- A node carried through WITH from this statement's pattern: no og_node lookup.

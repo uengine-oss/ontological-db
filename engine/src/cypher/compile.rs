@@ -243,7 +243,119 @@ pub struct Compiler {
     /// Set by `bind_node` when it put a bound variable's lookup ahead of the
     /// open OPTIONAL clause's joins rather than at the end of `from` (D39).
     rebound_ahead: bool,
+    /// This graph's types and their parents, read once per compile when a
+    /// type name, `labels()` or a label check needs them — see
+    /// [`Compiler::graph_types`]. `Some(None)`: too many to read whole.
+    graph_types: std::cell::RefCell<Option<Option<std::rc::Rc<GraphTypes>>>>,
 }
+
+/// The types of one graph with their parents, as `labeling::graph_hierarchy`
+/// reads them: what subtype, supertype and name questions of a compile are
+/// answered from instead of a catalog query each (D44). The same answers as
+/// `og_subtypes` / `og_supertypes` (ascending type ids) and `og_type_name`.
+pub(crate) struct GraphTypes {
+    names: HashMap<i32, String>,
+    /// Relationship types (kind `r`), ascending.
+    rel_types: Vec<i32>,
+    parents: HashMap<i32, Vec<i32>>,
+    children: HashMap<i32, Vec<i32>>,
+    /// `supertypes` answers so far: a type's are its own and its parents'.
+    sups: std::cell::RefCell<HashMap<i32, std::rc::Rc<Vec<i32>>>>,
+}
+
+impl GraphTypes {
+    fn from_rows(rows: Vec<(i32, String, bool, Option<i32>)>) -> Self {
+        let mut names = HashMap::new();
+        let mut rel_types = Vec::new();
+        let mut edges = Vec::new();
+        for (t, name, rel, parent) in rows {
+            if !names.contains_key(&t) && rel {
+                rel_types.push(t);
+            }
+            names.insert(t, name);
+            if let Some(p) = parent {
+                edges.push((t, p));
+            }
+        }
+        rel_types.sort_unstable();
+        let mut parents: HashMap<i32, Vec<i32>> = HashMap::new();
+        let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
+        // A parent outside this graph has no labels here, as in `load_dag`.
+        for (t, p) in edges.into_iter().filter(|(_, p)| names.contains_key(p)) {
+            parents.entry(t).or_default().push(p);
+            children.entry(p).or_default().push(t);
+        }
+        GraphTypes { names, rel_types, parents, children, sups: Default::default() }
+    }
+
+    /// `t` and its descendants, ascending; empty for a type not of this graph.
+    fn subtypes(&self, t: i32) -> Vec<i32> {
+        if !self.names.contains_key(&t) {
+            return Vec::new();
+        }
+        let next = &self.children;
+        let mut seen = std::collections::HashSet::from([t]);
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            for y in next.get(&x).into_iter().flatten() {
+                if seen.insert(*y) {
+                    stack.push(*y);
+                }
+            }
+        }
+        let mut out: Vec<i32> = seen.into_iter().collect();
+        out.sort_unstable();
+        out
+    }
+
+    fn knows(&self, t: i32) -> bool {
+        self.names.contains_key(&t)
+    }
+
+    /// `t` and its ancestors, ascending; empty for a type not of this graph.
+    fn supertypes(&self, t: i32) -> std::rc::Rc<Vec<i32>> {
+        if let Some(s) = self.sups.borrow().get(&t) {
+            return s.clone();
+        }
+        let s = std::rc::Rc::new(if !self.names.contains_key(&t) {
+            Vec::new()
+        } else {
+            let mut v = vec![t];
+            for p in self.parents.get(&t).into_iter().flatten() {
+                v.extend(self.supertypes(*p).iter().copied());
+            }
+            v.sort_unstable();
+            v.dedup();
+            v
+        });
+        self.sups.borrow_mut().insert(t, s.clone());
+        s
+    }
+
+    fn is_subtype(&self, sub: i32, sup: i32) -> bool {
+        self.supertypes(sub).binary_search(&sup).is_ok()
+    }
+
+    /// `labels()` of a node of type `t`: its supertypes' names.
+    fn labels(&self, t: i32) -> serde_json::Value {
+        serde_json::Value::Array(
+            self.supertypes(t)
+                .iter()
+                .map(|a| serde_json::Value::String(self.names[a].clone()))
+                .collect(),
+        )
+    }
+}
+
+thread_local! {
+    /// Graphs found to have more types than [`Compiler::graph_types`] reads
+    /// whole. Only picks the path: a stale entry costs speed, never an answer.
+    static OVERSIZED_GRAPHS: std::cell::RefCell<std::collections::HashSet<i32>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+/// Rows of `labeling::graph_hierarchy` a compile reads whole (D44).
+const GRAPH_TYPES_MAX: usize = 2048;
 
 /// What a query reads of one unlabelled node binding.
 #[derive(Default, Clone)]
@@ -331,6 +443,7 @@ impl Compiler {
             id_lookups: HashMap::new(),
             sql_typed_scalars: Default::default(),
             rebound_ahead: false,
+            graph_types: std::cell::RefCell::new(None),
         }
     }
 
@@ -631,6 +744,12 @@ impl Compiler {
             }
             return format!("(SELECT {} WHERE false)", cols.join(", "));
         }
+        // Each branch's labels, written in once (D44).
+        let labels: HashMap<i32, serde_json::Value> = if needs.labels {
+            self.labels_of_types(&types.iter().map(|t| t.tid).collect::<Vec<_>>()).into_iter().collect()
+        } else {
+            HashMap::new()
+        };
         let branches: Vec<String> = types
             .iter()
             .map(|t| {
@@ -639,7 +758,7 @@ impl Compiler {
                     cols.push(format!("{} AS og_j", stored_node_json(t)));
                 }
                 if needs.labels {
-                    cols.push(format!("{} AS og_l", type_labels_json(t.tid)));
+                    cols.push(format!("{}::jsonb AS og_l", sql_str(&labels[&t.tid].to_string())));
                 }
                 for (i, p) in needs.props.iter().enumerate() {
                     cols.push(format!("{} AS og_p{i}", stored_node_prop(t, p)));
@@ -2064,7 +2183,7 @@ impl Compiler {
                         // 1.5 s of a 20,000-row re-match). The hierarchy is
                         // part of the schema version the compiled SQL is
                         // cached under.
-                        let ids = crate::catalog::labeling::og_subtypes(w);
+                        let ids = self.subtypes_of(w);
                         let list = ids.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
                         self.constrain(format!("{alias}.type_id = ANY('{{{list}}}'::int4[])"));
                     }
@@ -2654,6 +2773,150 @@ impl Compiler {
         p
     }
 
+    /// This graph's types and their parents, read once for this compile — one
+    /// query, where the label checks, type names and `labels()` of a query
+    /// used to ask one or more each (D44). None for a graph with more than
+    /// [`GRAPH_TYPES_MAX`] (type, parent) pairs; callers then ask the catalog
+    /// per type.
+    /// The hierarchy is part of the schema version the compiled SQL is cached
+    /// under, as the lists D43 wrote in were.
+    fn graph_types(&self) -> Option<std::rc::Rc<GraphTypes>> {
+        if let Some(g) = self.graph_types.borrow().as_ref() {
+            return g.clone();
+        }
+        let g = if OVERSIZED_GRAPHS.with(|o| o.borrow().contains(&self.gid)) {
+            None
+        } else {
+            match crate::catalog::labeling::graph_hierarchy(self.gid, GRAPH_TYPES_MAX) {
+                Some(rows) => Some(std::rc::Rc::new(GraphTypes::from_rows(rows))),
+                None => {
+                    OVERSIZED_GRAPHS.with(|o| o.borrow_mut().insert(self.gid));
+                    None
+                }
+            }
+        };
+        *self.graph_types.borrow_mut() = Some(g.clone());
+        g
+    }
+
+    /// `labels()` of each type a node bound to `t` can have — `t` and its
+    /// subtypes — from `t`'s subtree, `t`'s supertypes and the subtree's
+    /// parent edges: three small queries, where reading the whole graph
+    /// costs 0.1 ms at 300 types (D44). None when a subtype also has a parent
+    /// outside the subtree (its labels need more of the graph) or there are
+    /// more than 64 subtypes.
+    fn subtree_labels(&self, t: i32) -> Option<Vec<(i32, serde_json::Value)>> {
+        use crate::catalog::labeling;
+        // Past 64 subtypes their parent edges cost more than the graph's.
+        let subs = labeling::subtype_names(t, 64)?;
+        if !subs.iter().any(|(s, _)| *s == t) {
+            return None;
+        }
+        let sups = labeling::supertype_names(t);
+        let mut names: HashMap<i32, String> = sups.iter().cloned().collect();
+        names.extend(subs.iter().cloned());
+        let mut parents: HashMap<i32, Vec<i32>> = HashMap::new();
+        if subs.len() > 1 {
+            let below: Vec<i32> = subs.iter().map(|(s, _)| *s).filter(|s| *s != t).collect();
+            for (c, p) in labeling::parents_of(below) {
+                if !subs.iter().any(|(s, _)| *s == p) {
+                    return None;
+                }
+                parents.entry(c).or_default().push(p);
+            }
+        }
+        let mut memo: HashMap<i32, Vec<i32>> = HashMap::from([(t, sups.iter().map(|(a, _)| *a).collect())]);
+        fn ups(x: i32, parents: &HashMap<i32, Vec<i32>>, memo: &mut HashMap<i32, Vec<i32>>) -> Vec<i32> {
+            if let Some(v) = memo.get(&x) {
+                return v.clone();
+            }
+            let mut v = vec![x];
+            for p in parents.get(&x).into_iter().flatten() {
+                v.extend(ups(*p, parents, memo));
+            }
+            v.sort_unstable();
+            v.dedup();
+            memo.insert(x, v.clone());
+            v
+        }
+        Some(
+            subs.iter()
+                .map(|(s, _)| {
+                    let l = ups(*s, &parents, &mut memo)
+                        .into_iter()
+                        .map(|a| serde_json::Value::String(names[&a].clone()))
+                        .collect();
+                    (*s, serde_json::Value::Array(l))
+                })
+                .collect(),
+        )
+    }
+
+    /// `labels()` of a node of each of `tids` (types of this graph): from the
+    /// graph's types, or for a few types a query each (D44).
+    fn labels_of_types(&self, tids: &[i32]) -> Vec<(i32, serde_json::Value)> {
+        let g = match self.graph_types_read() {
+            Some(g) => Some(g),
+            None if tids.len() <= 4 => None,
+            None => self.graph_types(),
+        };
+        match g {
+            Some(g) => tids.iter().map(|t| (*t, g.labels(*t))).collect(),
+            None => tids
+                .iter()
+                .map(|t| {
+                    let names = crate::catalog::labeling::supertype_names(*t);
+                    (*t, serde_json::Value::Array(names.into_iter().map(|(_, n)| serde_json::Value::String(n)).collect()))
+                })
+                .collect(),
+        }
+    }
+
+    /// [`Compiler::graph_types`] if this compile has read them already.
+    fn graph_types_read(&self) -> Option<std::rc::Rc<GraphTypes>> {
+        self.graph_types.borrow().as_ref().cloned().flatten()
+    }
+
+    /// `og_subtypes(t)`, from the graph's types when this compile has them.
+    fn subtypes_of(&self, t: i32) -> Vec<i32> {
+        match self.graph_types_read() {
+            Some(g) if g.knows(t) => g.subtypes(t),
+            _ => crate::catalog::labeling::og_subtypes(t),
+        }
+    }
+
+    /// `og_is_subtype(sub, sup)`, likewise.
+    fn is_subtype_of(&self, sub: i32, sup: i32) -> bool {
+        if sub == sup {
+            return true;
+        }
+        match self.graph_types_read() {
+            Some(g) if g.knows(sub) => g.is_subtype(sub, sup),
+            _ => crate::catalog::labeling::og_is_subtype(sub, sup),
+        }
+    }
+
+    /// The name of the type in `col`, an element bound to type `tid` — so of
+    /// `tid` or one of its subtypes. Those names are written in as constants
+    /// (see [`per_type_sql`]) instead of `og_type_name` per row (about 2 µs a
+    /// row, E44); a type id not listed still asks the catalog.
+    fn type_name_sql(&self, col: &str, tid: i32) -> String {
+        let per_row = format!("og_type_name({col})");
+        // The graph's types if this compile has read them; else the subtree
+        // alone, one query that costs less than reading them all.
+        let names: Vec<(i32, serde_json::Value)> = match self.graph_types_read() {
+            Some(g) if g.knows(tid) => {
+                g.subtypes(tid).into_iter().map(|t| (t, serde_json::Value::String(g.names[&t].clone()))).collect()
+            }
+            _ => crate::catalog::labeling::subtype_names(tid, PER_TYPE_MAX)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(t, n)| (t, serde_json::Value::String(n)))
+                .collect(),
+        };
+        per_type_sql(col, &names, &per_row, false)
+    }
+
     pub fn prop_sql(&self, alias: &str, tid: Option<i32>, prop: &str) -> (String, Option<String>) {
         // `_id` is the internal identifier. `id` is NOT: Neo4j exposes the
         // internal one as `id(n)` and treats `n.id` as an ordinary user
@@ -2836,7 +3099,7 @@ impl Compiler {
                 let props = self.type_props(t);
                 let mut pairs = vec![
                     format!("'_id', {alias}.id"),
-                    format!("'_type', {}", type_name_sql(&format!("{alias}.type_id"), t)),
+                    format!("'_type', {}", self.type_name_sql(&format!("{alias}.type_id"), t)),
                 ];
                 for (name, (col, dt)) in props.iter() {
                     pairs.push(format!("{}, {}", sql_str(name), col_json(&format!("{alias}.{col}"), dt)));
@@ -2869,7 +3132,7 @@ impl Compiler {
         let props = self.type_props(tid);
         let mut pairs = vec![
             format!("'_id', {alias}.id"),
-            format!("'_type', {}", type_name_sql(&format!("{alias}.type_id"), tid)),
+            format!("'_type', {}", self.type_name_sql(&format!("{alias}.type_id"), tid)),
             format!("'_src', {alias}.src"),
             format!("'_dst', {alias}.dst"),
         ];
@@ -2992,8 +3255,12 @@ impl Compiler {
                 };
                 // A node carried through a WITH arrives as jsonb, not as a
                 // join alias; resolve its type through the node table then.
+                let mut bound = None;
                 let type_id = match self.binds.get(v).cloned() {
-                    Some(Bind::Node { alias, .. }) => format!("{alias}.type_id"),
+                    Some(Bind::Node { alias, tid }) => {
+                        bound = tid;
+                        format!("{alias}.type_id")
+                    }
                     // A node this statement bound: its type is its id's (see
                     // `bind_node`).
                     Some(Bind::Scalar { sql }) if self.carried_nodes.contains(&sql) => {
@@ -3008,13 +3275,19 @@ impl Compiler {
                 let (want, matchable) = self.resolve_label_match(labels)?;
                 match (matchable, want) {
                     (false, _) => "false".to_string(),
+                    // A node bound to the label's type or one of its
+                    // subtypes has the label: no list (D44 — 300 ids for the
+                    // root of a large hierarchy were 0.1 ms of a compile).
+                    (true, Some(w)) if bound.is_some_and(|b| self.is_subtype_of(b, w)) => {
+                        format!("(CASE WHEN {type_id} IS NULL THEN NULL ELSE true END)")
+                    }
                     // The type and its subtypes, listed now rather than asked
                     // of the catalog per row with `og_is_subtype` (about 50 µs
                     // a call, E44). The hierarchy is part of the schema
                     // version the compiled SQL is cached under. Null in, null
                     // out, as before.
                     (true, Some(w)) => {
-                        let ids = crate::catalog::labeling::og_subtypes(w);
+                        let ids = self.subtypes_of(w);
                         if ids.is_empty() {
                             format!("(CASE WHEN {type_id} IS NULL THEN NULL ELSE false END)")
                         } else {
@@ -4234,9 +4507,16 @@ impl Compiler {
             _ => {}
         }
 
+        // id(), elementId(), labels() and type() of a bound variable read its
+        // id or type id, not its value: building the value (a node's json,
+        // with its `_type` names) was most of what labels() cost a compile
+        // (D44), and an unlabelled node's union computed it per row for
+        // nothing.
+        let by_var = matches!(lname.as_str(), "id" | "elementid" | "labels" | "type")
+            && matches!(args, [Expr::Var(v)] if self.binds.contains_key(v));
         let mut a = Vec::new();
         for x in args {
-            a.push(self.expr(x, None)?);
+            a.push(if by_var { String::new() } else { self.expr(x, None)? });
         }
         // A string carried as jsonb, read as text, keeps its JSON quotes:
         // `toUpper(v)` of an unwound 'a' was "\"A\"" (D34).
@@ -4303,19 +4583,25 @@ impl Compiler {
                         if schema_changed_in_this_transaction(self.gid) {
                             views::mark_uncacheable();
                         }
-                        let mut known: HashMap<i32, Option<String>> =
-                            types.iter().map(|t| (t.tid, Some(t.name.clone()))).collect();
-                        let arms: Vec<String> = types
-                            .iter()
-                            .map(|t| format!("WHEN {} THEN {}", t.tid, type_labels_json_in(t.tid, &mut known)))
-                            .collect();
-                        return Ok(format!("(CASE {tid} {} ELSE {per_row} END)", arms.join(" ")));
+                        // Written in once (D44), not asked of the catalog per type.
+                        let arms = self.labels_of_types(&types.iter().map(|t| t.tid).collect::<Vec<_>>());
+                        return Ok(per_type_sql(&tid, &arms, &per_row, true));
                     }
                 }
                 // A labelled binding is its type or one of its subtypes: the
-                // same constants, for a hierarchy of up to 16 types (E44).
-                if let Some(Bind::Node { tid: Some(t), .. }) = self.binds.get(v) {
-                    if let Some(subs) = crate::catalog::labeling::subtype_names(*t, 16) {
+                // same constants (E44), for any number of them (D44).
+                if let Some(&Bind::Node { tid: Some(t), .. }) = self.binds.get(v) {
+                    let arms = match self.graph_types_read().filter(|g| g.knows(t)) {
+                        Some(g) => Some(g.subtypes(t).into_iter().map(|s| (s, g.labels(s))).collect()),
+                        None => self.subtree_labels(t).or_else(|| {
+                            let g = self.graph_types().filter(|g| g.knows(t))?;
+                            Some(g.subtypes(t).into_iter().map(|s| (s, g.labels(s))).collect())
+                        }),
+                    };
+                    if let Some(arms) = arms {
+                        return Ok(per_type_sql(&tid, &arms, &per_row, true));
+                    }
+                    if let Some(subs) = crate::catalog::labeling::subtype_names(t, 16) {
                         if !subs.is_empty() {
                             let mut known: HashMap<i32, Option<String>> =
                                 subs.iter().map(|(s, n)| (*s, Some(n.clone()))).collect();
@@ -4337,8 +4623,26 @@ impl Compiler {
                 match self.binds.get(v) {
                     // A typed relationship: its type and subtypes' names as
                     // constants, not a catalog lookup per row (E44).
-                    Some(Bind::Rel { alias: Some(_), tid: Some(t), .. }) => type_name_sql(&tid, *t),
-                    _ => format!("og_type_name({tid})"),
+                    Some(Bind::Rel { alias: Some(_), tid: Some(t), .. }) => self.type_name_sql(&tid, *t),
+                    // Any other: one of the graph's relationship types, whose
+                    // names are constants too (D44). A type id not listed (a
+                    // node, an element of another graph) asks the catalog.
+                    _ => {
+                        let per_row = format!("og_type_name({tid})");
+                        let arms: Vec<(i32, serde_json::Value)> = match self.graph_types_read() {
+                            Some(g) => g
+                                .rel_types
+                                .iter()
+                                .map(|t| (*t, serde_json::Value::String(g.names[t].clone())))
+                                .collect(),
+                            None => crate::catalog::labeling::relationship_type_names(self.gid, PER_TYPE_MAX)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|(t, n)| (t, serde_json::Value::String(n)))
+                                .collect(),
+                        };
+                        per_type_sql(&tid, &arms, &per_row, false)
+                    }
                 }
             }
             "toupper" | "upper" => format!("upper(({})::text)", a[0]),
@@ -4619,31 +4923,62 @@ fn id_pinned_vars(e: &Expr) -> Vec<String> {
     out
 }
 
-/// The name of the type in `col`, an element bound to type `tid` — so of
-/// `tid` or one of its subtypes. Those names are written in as constants, a
-/// CASE on the type id, instead of `og_type_name` per row (about 2 µs a row,
-/// a third of what `WITH n` costs a row, E44); a deep hierarchy (more than
-/// 16 types) and a type the CASE does not list still ask the catalog.
-fn type_name_sql(col: &str, tid: i32) -> String {
-    let per_row = format!("og_type_name({col})");
-    match crate::catalog::labeling::subtype_names(tid, 16) {
-        Some(names) if !names.is_empty() => {
-            let arms: Vec<String> =
-                names.iter().map(|(t, n)| format!("WHEN {t} THEN {}", sql_str(n))).collect();
-            format!("(CASE {col} {} ELSE {per_row} END)", arms.join(" "))
+/// Most types a compiled per-type constant lists (D44): past it, the
+/// catalog per row, as before.
+const PER_TYPE_MAX: usize = 4096;
+
+/// `col`, a type id, mapped to a constant per type — a name (`json` false,
+/// SQL text) or a JSON value (`json` true, jsonb) — and to `fallback` for any
+/// id not listed. Up to 16 types, a CASE on the id (E44); more, an array
+/// subscripted by the id (`'[lo:hi]={…}'::text[]` / `jsonb[]`), so a row
+/// costs one lookup however many types there are (D44) — the CASE tries its
+/// arms in turn, and listing nothing left a catalog query per row
+/// (`og_type_name`, `og_supertypes`). An id outside the bounds or in a gap
+/// (a type of another graph) is NULL there and takes the fallback.
+fn per_type_sql(col: &str, arms: &[(i32, serde_json::Value)], fallback: &str, json: bool) -> String {
+    let (Some(lo), Some(hi)) = (arms.iter().map(|a| a.0).min(), arms.iter().map(|a| a.0).max()) else {
+        return fallback.to_string();
+    };
+    let span = (hi as i64 - lo as i64 + 1) as usize;
+    if arms.len() <= 16 || span > PER_TYPE_MAX {
+        if arms.len() > PER_TYPE_MAX {
+            return fallback.to_string();
         }
-        _ => per_row,
+        let lit = |v: &serde_json::Value| match (json, v) {
+            (false, serde_json::Value::String(n)) => sql_str(n),
+            _ => format!("{}::jsonb", sql_str(&v.to_string())),
+        };
+        let whens: Vec<String> = arms.iter().map(|(t, v)| format!("WHEN {t} THEN {}", lit(v))).collect();
+        return format!("(CASE {col} {} ELSE {fallback} END)", whens.join(" "));
     }
+    // An array literal's element: double-quoted, `\` and `"` escaped.
+    let elem = |v: &serde_json::Value| {
+        let text = match (json, v) {
+            (false, serde_json::Value::String(n)) => n.clone(),
+            _ => v.to_string(),
+        };
+        format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+    };
+    let mut list = vec!["NULL".to_string(); span];
+    for (t, v) in arms {
+        list[(*t - lo) as usize] = elem(v);
+    }
+    let ty = if json { "jsonb" } else { "text" };
+    format!(
+        "COALESCE(({}::{ty}[])[{col}], {fallback})",
+        sql_str(&format!("[{lo}:{hi}]={{{}}}", list.join(",")))
+    )
 }
 
 /// `labels(n)` for a node of type `tid`, as the per-row expression computes
-/// it: the names of `og_supertypes(tid)`, in that order.
-fn type_labels_json(tid: i32) -> String {
-    type_labels_json_in(tid, &mut HashMap::new())
+/// it — the names of `og_supertypes(tid)`, in that order — with the type
+/// names already looked up in `known`.
+fn type_labels_json_in(tid: i32, known: &mut HashMap<i32, Option<String>>) -> String {
+    format!("{}::jsonb", sql_str(&type_labels_value(tid, known).to_string()))
 }
 
-/// [`type_labels_json`], with the type names already looked up in `known`.
-fn type_labels_json_in(tid: i32, known: &mut HashMap<i32, Option<String>>) -> String {
+/// [`type_labels_json_in`] as a JSON value.
+fn type_labels_value(tid: i32, known: &mut HashMap<i32, Option<String>>) -> serde_json::Value {
     let sups = crate::catalog::labeling::og_supertypes(tid);
     // The names not known yet, in one query rather than one per type.
     let missing: Vec<i32> = sups.iter().copied().filter(|t| !known.contains_key(t)).collect();
@@ -4671,7 +5006,7 @@ fn type_labels_json_in(tid: i32, known: &mut HashMap<i32, Option<String>>) -> St
             None => serde_json::Value::Null,
         })
         .collect();
-    format!("{}::jsonb", sql_str(&serde_json::Value::Array(names).to_string()))
+    serde_json::Value::Array(names)
 }
 
 /// The stored node types matching `cond` (on `og_catalog.type t`, with `$1`
@@ -5219,6 +5554,31 @@ pub fn sql_str(s: &str) -> String {
 #[cfg(test)]
 mod long_literal_tests {
     use super::*;
+
+    #[test]
+    fn per_type_constants() {
+        let s = |x: &str| serde_json::Value::String(x.into());
+        // Up to 16 types: the CASE of E44, unchanged.
+        let few: Vec<(i32, serde_json::Value)> = vec![(3, s("A")), (5, s("B"))];
+        assert_eq!(
+            per_type_sql("n.type_id", &few, "og_type_name(n.type_id)", false),
+            "(CASE n.type_id WHEN 3 THEN 'A' WHEN 5 THEN 'B' ELSE og_type_name(n.type_id) END)"
+        );
+        // More: an array with the ids as its bounds, NULL in the gaps, the
+        // elements quoted for an array literal and the whole for SQL (D44).
+        let mut many: Vec<(i32, serde_json::Value)> = (10..28).map(|t| (t, s(&format!("T{t}")))).collect();
+        many[1] = (11, s("q\"x\\y,{}'"));
+        many.remove(2);
+        let sql = per_type_sql("n.type_id", &many, "f", false);
+        assert!(sql.starts_with(r#"COALESCE(('[10:27]={"T10","q\"x\\y,{}''",NULL,"T13","#), "{sql}");
+        assert!(sql.ends_with(r#""T27"}'::text[])[n.type_id], f)"#), "{sql}");
+        let labels: Vec<(i32, serde_json::Value)> =
+            (1..=17).map(|t| (t, serde_json::json!(["A", format!("T{t}")]))).collect();
+        let sql = per_type_sql("x", &labels, "f", true);
+        assert!(sql.starts_with(r#"COALESCE(('[1:17]={"[\"A\",\"T1\"]","#), "{sql}");
+        assert!(sql.ends_with("}'::jsonb[])[x], f)"), "{sql}");
+        assert_eq!(per_type_sql("x", &[], "f", true), "f");
+    }
 
     #[test]
     fn pieces_of_at_most_100_arguments() {

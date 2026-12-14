@@ -53,9 +53,13 @@ A label matches the type **and all of its subtypes**. That is resolved once at
 compile time through the interval index, so it costs nothing per row. The same
 holds for a label as a predicate — `WHERE n:Label`, `n:A OR n:B`, `RETURN
 n:Label`, in `CASE`, after `WITH`: it compiles to `type_id = ANY(<the type and
-its subtypes>)`. For a type with up to 16 types below it (itself included), a
-node's `_type`, `labels(n)` of a labelled node or of one carried through
-`WITH`, and `type(r)` of a typed relationship are constants on the type id too.
+its subtypes>)`, or to plain `true` (null for a null node) when the node is
+bound to the label's type or a subtype of it. A node's `_type`, `labels(n)`,
+and `type(r)` — of a labelled or unlabelled element, or one carried through
+`WITH` — are constants on the type id too: a CASE for up to 16 types, an
+array subscripted by the type id (`'[lo:hi]={…}'::text[]`) for more, up to
+4,096 (since 2026-12-14 D44; D43 listed only up to 16 and left `type(r)` of an
+unlabelled relationship per row). A type id not listed still asks the catalog.
 (Before 2026-12-14 each was a catalog query per row: `og_is_subtype` about
 50 µs, `labels()` 60 µs, `_type` 2 µs.) The lists are part of the schema
 version the compiled SQL is cached under, so a new subtype, a renamed type or
