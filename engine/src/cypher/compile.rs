@@ -225,6 +225,9 @@ pub struct Compiler {
     /// read checks row-level security). Joined on an id a hop produced, such
     /// a node is always there — see [`Compiler::regroup_optional`].
     id_lookups: HashMap<String, bool>,
+    /// SQL of the values a procedure yields as plain SQL scalars (text, a
+    /// number), not jsonb like every other scalar binding (D34).
+    sql_typed_scalars: std::collections::HashSet<String>,
 }
 
 /// What a query reads of one unlabelled node binding.
@@ -300,6 +303,7 @@ impl Compiler {
             anchored_vars: Vec::new(),
             hop_fence: false,
             id_lookups: HashMap::new(),
+            sql_typed_scalars: Default::default(),
         }
     }
 
@@ -1390,6 +1394,9 @@ impl Compiler {
                         plan.columns.iter().map(|c| c.name).collect::<Vec<_>>().join(", ")
                     )
                 })?;
+            if !found.is_element {
+                self.sql_typed_scalars.insert(found.sql.clone());
+            }
             self.binds.insert(as_name, Bind::Scalar { sql: found.sql.clone() });
         }
         Ok(())
@@ -2644,6 +2651,13 @@ impl Compiler {
                 }
             }
             Expr::Not(a) => format!("(NOT {})", self.expr(a, Some("bool"))?),
+            Expr::Neg(a) if self.is_jsonb_valued(e) => {
+                let j = self.dyn_neg(a)?;
+                match hint {
+                    Some(t) if t != "jsonb" => format!("(({j}) #>> '{{}}')::{t}"),
+                    _ => j,
+                }
+            }
             Expr::Neg(a) => format!("(- {})", self.expr(a, None)?),
             Expr::IsNull(a, want_null) => {
                 let s = self.expr(a, None)?;
@@ -2696,6 +2710,15 @@ impl Compiler {
             Expr::PatternPred(pat) => self.pattern_exists(pat)?,
             Expr::PatternComp { pattern, filter, project } => {
                 self.pattern_collect(pattern, filter.as_deref(), project.as_deref())?
+            }
+            // Arithmetic decided at run time is jsonb; read where a SQL type
+            // is wanted (`n.p_id = v + 1`) at that type, as a jsonb variable is.
+            Expr::Binary(op, l, r) if self.arith_is_dynamic(*op, l, r) => {
+                let j = self.dyn_arith(*op, l, r)?;
+                match hint {
+                    Some(t) if t != "jsonb" => format!("(({j}) #>> '{{}}')::{t}"),
+                    _ => j,
+                }
             }
             Expr::Binary(op, l, r) => self.binary(*op, l, r)?,
             // Against an array column the list is that array, not a jsonb one:
@@ -2924,10 +2947,33 @@ impl Compiler {
         // (`invalid input syntax for type bigint: "abc"`), or met an integer as
         // `text = integer`; and `1 = '1'` came out true. Decide it on the JSON
         // value instead (D33).
-        if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
-            && (self.dynamic_operand(l) || self.dynamic_operand(r))
+        //
+        // A value that crossed UNWIND or WITH is the same (D34): read at the
+        // other side's type, `UNWIND [1.5] AS v … v > 1` failed on "1.5". Not
+        // against a declared column, though, where it is still read at the
+        // column's type so the column's index serves `n.k = row.k`.
+        if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+            let declared = |e: &Expr| matches!(e, Expr::Prop(..)) && self.type_of(e).is_some();
+            if self.untyped_prop(l)
+                || self.untyped_prop(r)
+                || (self.dynamic_value(l) && !declared(r))
+                || (self.dynamic_value(r) && !declared(l))
+            {
+                return self.compare_json(op, l, r);
+            }
+        }
+
+        // `'a' + 'b'` is string concatenation, and so is a string with a
+        // number; two untyped literals were `unknown + unknown` (D34).
+        if op == BinOp::Add
+            && matches!(
+                (self.json_kind(l), self.json_kind(r)),
+                (Some("string"), Some("string" | "number")) | (Some("number"), Some("string"))
+            )
         {
-            return self.compare_json(op, l, r);
+            let ls = self.expr(l, None)?;
+            let rs = self.expr(r, None)?;
+            return Ok(format!("(({ls})::text || ({rs})::text)"));
         }
 
         let lhint = self.type_of(r);
@@ -3092,8 +3138,11 @@ impl Compiler {
                     | "head"
                     | "last"
                     | "element_at"
+                    | "range"
             ),
             Expr::ListComp { .. } => true,
+            Expr::Binary(op, l, r) => self.arith_is_dynamic(*op, l, r),
+            Expr::Neg(a) => self.dynamic_value(a) || matches!(&**a, Expr::Param(_)),
             Expr::Var(v) => matches!(
                 self.binds.get(v),
                 Some(Bind::Node { .. }) | Some(Bind::Rel { .. }) | Some(Bind::Scalar { .. })
@@ -3137,7 +3186,157 @@ impl Compiler {
     /// Whether a comparison involving `e` has to be decided on the JSON value
     /// rather than on a SQL type fixed at compile time.
     fn dynamic_operand(&self, e: &Expr) -> bool {
-        self.untyped_prop(e)
+        self.untyped_prop(e) || self.dynamic_value(e)
+    }
+
+    /// A value carried as jsonb whose type the compiler cannot know: a
+    /// variable bound by UNWIND, WITH, a comprehension or a procedure, a key
+    /// of such a map (`row.a`), a list element (`xs[0]`, `head`, `last`), an
+    /// untyped property, and arithmetic over any of these (D34).
+    fn dynamic_value(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Var(v) => matches!(self.binds.get(v),
+                Some(Bind::Scalar { sql }) if !self.sql_typed_scalars.contains(sql)),
+            Expr::Prop(base, _) => match &**base {
+                Expr::Var(v) if matches!(self.binds.get(v), Some(Bind::Scalar { .. })) => true,
+                _ => self.untyped_prop(e),
+            },
+            Expr::Func { name, .. } => {
+                matches!(name.to_ascii_lowercase().as_str(), "head" | "last" | "element_at")
+            }
+            Expr::Neg(a) => self.dynamic_value(a) || matches!(&**a, Expr::Param(_)),
+            Expr::Binary(op, l, r) => self.arith_is_dynamic(*op, l, r),
+            _ => false,
+        }
+    }
+
+    /// Whether `l op r` is arithmetic decided on the JSON values at run time.
+    /// Not when `+` has a list on one side the compiler can see (that is list
+    /// concatenation as before), nor when both sides have SQL types (plain
+    /// SQL, no slowdown for declared properties). A parameter counts as
+    /// untyped unless the other side is a declared column, which it is read
+    /// at as before.
+    fn arith_is_dynamic(&self, op: BinOp, l: &Expr, r: &Expr) -> bool {
+        if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow) {
+            return false;
+        }
+        let static_list = |e: &Expr| self.is_jsonb_valued(e) && !self.dynamic_value(e);
+        if op == BinOp::Add && (static_list(l) || static_list(r)) {
+            return false;
+        }
+        let declared = |e: &Expr| matches!(e, Expr::Prop(..)) && self.type_of(e).is_some();
+        let param = |p: &Expr, other: &Expr| matches!(p, Expr::Param(_)) && !declared(other);
+        self.dynamic_value(l) || self.dynamic_value(r) || param(l, r) || param(r, l)
+    }
+
+    /// Whether a number is known at compile time to be an integer (`Some(true)`)
+    /// or a float (`Some(false)`).
+    fn static_int(&self, e: &Expr) -> Option<bool> {
+        match e {
+            Expr::Lit(Lit::Int(_)) => Some(true),
+            Expr::Lit(Lit::Float(_)) => Some(false),
+            Expr::Neg(a) => self.static_int(a),
+            _ => match self.type_of(e).as_deref() {
+                Some("int8" | "int4" | "int2") => Some(true),
+                Some("float8" | "float4") => Some(false),
+                _ => None,
+            },
+        }
+    }
+
+    /// `l op r` for values whose types are known only at run time (D34),
+    /// dispatched on their JSON types as Cypher does: number op number is a
+    /// number (`/` of two integers — JSON numbers written without a fraction —
+    /// divides as integers, toward zero; `^` is a float); `+` also
+    /// concatenates lists (either side a list) and strings (a string with a
+    /// string or a number). null propagates; any other pairing is a Cypher
+    /// type error. Division or modulo by zero is null, as it is for declared
+    /// columns.
+    fn dyn_arith(&mut self, op: BinOp, l: &Expr, r: &Expr) -> CResult<String> {
+        self.dyn_arith_as(op, l, r, false)
+    }
+
+    /// The same, as a numeric rather than jsonb — what an aggregate over it
+    /// sums (`sum(v * 2)`), without building and taking apart a jsonb per row.
+    /// Only numbers (and null) are valid there.
+    fn dyn_arith_numeric(&mut self, op: BinOp, l: &Expr, r: &Expr) -> CResult<String> {
+        self.dyn_arith_as(op, l, r, true)
+    }
+
+    fn dyn_arith_as(&mut self, op: BinOp, l: &Expr, r: &Expr, numeric: bool) -> CResult<String> {
+        let lj = self.as_json(l)?;
+        let rj = self.as_json(r)?;
+        let sym = match op {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Mod => "%",
+            _ => "^",
+        };
+        let (ln, rn) = (format!("({lj})::numeric"), format!("({rj})::numeric"));
+        let (lf, rf) = (format!("({lj})::float8"), format!("({rj})::float8"));
+        // numeric keeps an integer an integer and a decimal exact; only `/`
+        // has to know which it has (integer division), and `^` is a float.
+        let num = match op {
+            BinOp::Div => {
+                let mut conds = Vec::new();
+                let mut float = false;
+                for (e, j) in [(l, &lj), (r, &rj)] {
+                    match self.static_int(e) {
+                        Some(true) => {}
+                        Some(false) => float = true,
+                        None => conds.push(format!("scale(({j})::numeric) = 0")),
+                    }
+                }
+                let int_div = format!("div({ln}, NULLIF({rn}, 0))");
+                let float_div = format!("({lf} / NULLIF({rf}, 0))::numeric");
+                if float {
+                    float_div
+                } else if conds.is_empty() {
+                    int_div
+                } else {
+                    format!("(CASE WHEN {} THEN {int_div} ELSE {float_div} END)", conds.join(" AND "))
+                }
+            }
+            BinOp::Mod => format!("mod({ln}, NULLIF({rn}, 0))"),
+            BinOp::Pow => format!("({lf} ^ {rf})"),
+            _ => format!("({ln} {sym} {rn})"),
+        };
+        let (tl, tr) = (format!("jsonb_typeof({lj})"), format!("jsonb_typeof({rj})"));
+        let num = if numeric { num } else { format!("to_jsonb({num})") };
+        let mut arms = vec![format!("WHEN {tl} = 'number' AND {tr} = 'number' THEN {num}")];
+        if op == BinOp::Add && !numeric {
+            arms.push(format!(
+                "WHEN {tl} = 'array' OR {tr} = 'array' \
+                 THEN COALESCE({lj}, 'null'::jsonb) || COALESCE({rj}, 'null'::jsonb)"
+            ));
+        }
+        arms.push(format!("WHEN {tl} IS NULL OR {tr} IS NULL OR {tl} = 'null' OR {tr} = 'null' THEN NULL"));
+        if op == BinOp::Add && !numeric {
+            arms.push(format!(
+                "WHEN {tl} IN ('string', 'number') AND {tr} IN ('string', 'number') \
+                 THEN to_jsonb(({lj} #>> '{{}}') || ({rj} #>> '{{}}'))"
+            ));
+        }
+        // There is no function to raise an error with in every database this
+        // SQL may run in; a failing cast carries the message. It depends on
+        // the operands, so it is not folded at plan time.
+        let err = format!(
+            "((('Cypher type error: cannot apply {sym} to ' || {tl} || ' and ' || {tr}))::int)::{}",
+            if numeric { "numeric" } else { "text::jsonb" }
+        );
+        Ok(format!("(CASE {} ELSE {err} END)", arms.join(" ")))
+    }
+
+    /// Unary minus of a value typed only at run time (D34).
+    fn dyn_neg(&mut self, a: &Expr) -> CResult<String> {
+        let j = self.as_json(a)?;
+        Ok(format!(
+            "(CASE jsonb_typeof({j}) WHEN 'number' THEN to_jsonb(- ({j})::numeric) \
+             WHEN 'null' THEN NULL \
+             ELSE ((('Cypher type error: cannot apply unary - to ' || jsonb_typeof({j})))::int)::text::jsonb END)"
+        ))
     }
 
     /// Any expression as jsonb, for comparing it with a value whose type is
@@ -3246,11 +3445,51 @@ impl Compiler {
                         return Ok(format!("count({d}{alias}.id)"));
                     }
                 }
+                // A JSON null in a value typed at run time is a null too (D34).
+                if let Some(x) = args.first().filter(|x| self.dynamic_value(x)) {
+                    let j = self.as_json(x)?;
+                    return Ok(format!("count({d}NULLIF({j}, 'null'::jsonb))"));
+                }
                 return Ok(if matches!(args.first(), Some(Expr::Star)) || args.is_empty() {
                     "count(*)".into()
                 } else {
                     format!("count({d}{})", self.expr(&args[0], None)?)
                 })
+            }
+            // Over values typed only at run time (UNWIND, WITH, `row.a`) there
+            // is no sum(jsonb) (D34). A sum is numeric, so a sum of integers
+            // is an integer; avg is a float. min/max take numbers before
+            // strings before booleans for min and the reverse for max, as
+            // Neo4j's do over mixed values; lists and maps take no part.
+            "sum" | "avg" if matches!(&args[0], Expr::Binary(op, l, r) if self.arith_is_dynamic(*op, l, r)) => {
+                let Expr::Binary(op, l, r) = &args[0] else { unreachable!() };
+                let n = self.dyn_arith_numeric(*op, l, r)?;
+                return Ok(match lname.as_str() {
+                    "sum" => format!("sum({d}{n})"),
+                    _ => format!("avg({d}({n})::float8)"),
+                });
+            }
+            "sum" | "avg" | "min" | "max" if self.dynamic_value(&args[0]) => {
+                let j = self.as_json(&args[0])?;
+                let v = format!("NULLIF({j}, 'null'::jsonb)");
+                return Ok(match lname.as_str() {
+                    "sum" => format!("sum({d}({v})::numeric)"),
+                    "avg" => format!("avg({d}({v})::float8)"),
+                    _ => {
+                        let pick = |kind: &str, sql: String| {
+                            format!("(CASE WHEN jsonb_typeof({j}) = '{kind}' THEN {sql} END)")
+                        };
+                        let num = format!("to_jsonb({lname}({d}{}))", pick("number", format!("({j})::numeric")));
+                        let txt = format!("to_jsonb({lname}({d}{}))", pick("string", format!("({j} #>> '{{}}')")));
+                        let agg = if lname == "min" { "bool_and" } else { "bool_or" };
+                        let boo = format!("to_jsonb({agg}({}))", pick("boolean", format!("({j})::bool")));
+                        if lname == "min" {
+                            format!("COALESCE({num}, {txt}, {boo})")
+                        } else {
+                            format!("COALESCE({txt}, {num}, {boo})")
+                        }
+                    }
+                });
             }
             "sum" | "avg" | "min" | "max" => {
                 let a = self.expr(&args[0], None)?;
@@ -3312,6 +3551,19 @@ impl Compiler {
         let mut a = Vec::new();
         for x in args {
             a.push(self.expr(x, None)?);
+        }
+        // A string carried as jsonb, read as text, keeps its JSON quotes:
+        // `toUpper(v)` of an unwound 'a' was "\"A\"" (D34).
+        let text_args = match lname.as_str() {
+            "toupper" | "upper" | "tolower" | "lower" | "trim" | "substring" => 1,
+            "replace" => 3,
+            "split" => 2,
+            _ => 0,
+        };
+        for (x, sql) in args.iter().zip(a.iter_mut()).take(text_args) {
+            if self.is_jsonb_valued(x) && !matches!(x, Expr::List(_) | Expr::Map(_)) {
+                *sql = format!("(({sql}) #>> '{{}}')");
+            }
         }
 
         Ok(match lname.as_str() {
@@ -3437,6 +3689,29 @@ impl Compiler {
                 };
                 format!("coalesce({})", branches.join(", "))
             }
+            // `range(start, end[, step])`: the list of integers, both ends
+            // included.
+            "range" => {
+                if !(2..=3).contains(&args.len()) {
+                    return Err("range(start, end[, step]) takes two or three arguments".into());
+                }
+                let int = |slf: &mut Self, e: &Expr| -> CResult<String> {
+                    Ok(if slf.is_jsonb_valued(e) || matches!(e, Expr::Param(_)) {
+                        format!("({})::int8", slf.as_json(e)?)
+                    } else {
+                        format!("({})::int8", slf.expr(e, Some("int8"))?)
+                    })
+                };
+                let from = int(self, &args[0])?;
+                let to = int(self, &args[1])?;
+                let step = match args.get(2) {
+                    Some(e) => int(self, e)?,
+                    None => "1::int8".into(),
+                };
+                format!(
+                    "(SELECT coalesce(jsonb_agg(_r), '[]'::jsonb) FROM generate_series({from}, {to}, {step}) _r)"
+                )
+            }
             "abs" => format!("abs({})", a[0]),
             "ceil" => format!("ceil(({})::float8)", a[0]),
             "floor" => format!("floor(({})::float8)", a[0]),
@@ -3500,8 +3775,8 @@ impl Compiler {
             other => {
                 return Err(format!(
                     "unknown function '{other}'. supported: count, sum, avg, min, max, collect, \
-                     id, elementId, labels, type, length, size, head, last, toUpper, toLower, trim, \
-                     substring, \
+                     id, elementId, labels, type, length, size, head, last, range, toUpper, toLower, \
+                     trim, substring, \
                      replace, split, coalesce, abs, ceil, floor, round, sqrt, rand, toString, \
                      toInteger, toFloat, timestamp, datetime, exists, keys, vector.similarity, \
                      vector.distance, genai.vector.encode"

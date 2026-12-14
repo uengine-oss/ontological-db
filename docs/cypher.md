@@ -255,12 +255,32 @@ as text, and a declared bigint matched `'1'`.) The unlabelled form scans every
 type's table; `(m {p_id: 7})` on 20,000 nodes takes about 5 ms against 0.7 ms
 for `(m:P {p_id: 7})`, which uses the index.
 
+Arithmetic follows the operands' types. On declared columns and literals it is
+plain SQL. On a value whose type is known only at run time — a variable from
+`UNWIND` or `WITH`, a key of such a map (`row.a`), a list element (`xs[0]`), a
+parameter, a property without a column — it is decided per value: number op
+number is a number, kept exact (`1 + 2` is 3, `1.5 * 2` is 3.0), `/` of two
+integers divides as integers toward zero, `^` is a float; `+` concatenates
+strings (also a string with a number: `'a' + 1` is `'a1'`) and lists; null
+propagates; anything else fails with `Cypher type error: cannot apply + to
+boolean and number`. `x / 0` and `x % 0` are null, as on columns. `sum` of
+such values is exact (integers stay integers), `avg` a float, and `min`/`max`
+over mixed values put numbers before strings before booleans (min) and the
+reverse (max). A number written as `2.0` in a list literal or stored from a
+float column reads as the integer 2 for `/`: the engine's JSON does not keep
+the fraction of an integral float. (Before 2026-12-14 `v + 1` concatenated
+lists, `sum(v)` and `-v` failed, `'a' + 'b'` was "operator is not unique".)
+Per-value dispatch costs: `WITH n.p_id AS x RETURN sum(x * 2)` on 20,000
+nodes 7.7 → 15 ms; `UNWIND $xs AS v RETURN v * 2` on 100,000 values
+190 → 204 ms.
+
 ### Functions
 
 | Group | Functions |
 |---|---|
 | aggregate | `count` (incl. `DISTINCT` and `count(*)`), `sum`, `avg`, `min`, `max`, `collect`, `stdev` |
 | graph | `id`, `labels`, `type`, `nodes`, `relationships`, `length`, `size` |
+| list | `head`, `last`, `range(start, end[, step])` |
 | string | `toUpper`, `toLower`, `trim`, `substring`, `replace`, `split` |
 | numeric | `abs`, `ceil`, `floor`, `round`, `sqrt`, `rand` |
 | conversion | `toString`, `toInteger`, `toFloat` |
