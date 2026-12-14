@@ -331,21 +331,37 @@ Arithmetic follows the operands' types. On declared columns and literals it is
 plain SQL. On a value whose type is known only at run time — a variable from
 `UNWIND` or `WITH`, a key of such a map (`row.a`), a list element (`xs[0]`), a
 parameter, a property without a column — it is decided per value: number op
-number is a number, kept exact (`1 + 2` is 3, `1.5 * 2` is 3.0), `/` of two
+number is a number (`1 + 2` is 3, `1.5 * 2` is 3.0), `/` of two
 integers divides as integers toward zero; `+` concatenates
 strings (also a string with a number or a boolean: `'a' + 1` is `'a1'`, `'a' +
 true` is `'atrue'`) and lists; null propagates (`[1] + null` is null); anything
 else fails with `Cypher type error: cannot apply + to boolean and number`, on
 literals and declared columns too. `x / 0` and `x % 0` are null, as on
-columns. `sum` of such values is exact (integers stay integers), `avg` a float,
+columns. `sum` of integers is an integer, `avg` a float,
 and `min`/`max` over mixed values follow Cypher's order — strings, then
 booleans, then numbers — so `min` of `[1, 'a']` is `'a'` and `max` is 1; lists
-and maps take no part. A float stored in a declared float column, and the
-result of float arithmetic on such columns or float literals in a read query,
-comes back without its fraction when it is whole (`RETURN 2.5 * 2` is 5, after
-a write clause 5.0): such values are `float8` in SQL, and their JSON keeps no
-fraction. Operands typed only at run time keep it on both paths. (Before 2026-12-14 `v + 1` concatenated
+and maps take no part. (Before 2026-12-14 `v + 1` concatenated
 lists, `sum(v)` and `-v` failed, `'a' + 'b'` was "operator is not unique".)
+
+Numbers have Cypher's two types, on the read and the write path alike. An
+integer (a JSON number written without a fraction, an integer column) stays an
+integer (exact; after a write clause within the 64-bit range). A float is an IEEE double wherever it comes
+from — a float literal, a float column, a parameter or unwound value with a
+fraction, `toFloat`, `avg`, `round`, `ceil`, `floor`, `sqrt`, `^` — and any
+arithmetic with a float is the double's: `0.1 + 0.2` is 0.30000000000000004
+from literals, columns and parameters alike, `sum` of floats adds doubles,
+`5.1 % 2` is 1.0999999999999996 (fmod). A float always comes back with a
+fraction: `RETURN 2.5 * 2` is 5.0, a float column holding 2 is 2.0 in `RETURN
+n.f`, in `RETURN n`, in lists, maps and `collect`. Digits are the shortest that
+read back as the same double. Two limits of the JSON result: a float of 1e16 or
+more comes back without a fraction (`1e16` is 10000000000000000), and NaN and
+±Infinity come back as the strings "NaN", "Infinity". A column that once held
+integers and was promoted to `float8` returns them as floats (2.0). (Before
+2026-12-14 a whole float on the read path came back as an integer — `RETURN 2.5
+* 2` was 5, `n.f` of 2.0 was 2 —, values typed at run time were computed as
+decimals on the read path (`$a + $b` of 0.1 and 0.2 was 0.3) and as doubles
+after a write clause, `RETURN $p` was a string ("3"), and `round`, `ceil`,
+`floor`, `sqrt` were null after a write clause.)
 
 `^` is always a float, on any operands: `2 ^ 3` is 8.0 (before 2026-12-14 the
 read path gave 8); 0 to a negative power and a negative number to a fraction
@@ -366,8 +382,12 @@ literal or `count` it was projected from, so arithmetic and `ORDER BY` on it
 need no per-value dispatch: `WITH n.p_id AS x RETURN sum(x * 2)` on 20,000
 nodes takes 6 ms (14 ms with dispatch). A float column is not carried this way
 (its JSON may be the string "NaN"). `UNWIND $xs AS v RETURN v * 2` on 100,000
-values takes about 188 ms (about 170 ms when `v * 2` compiled to bigint
-arithmetic, which failed on non-integers).
+values takes about 200 ms (about 170 ms when `v * 2` compiled to bigint
+arithmetic, which failed on non-integers): each value is tested for a
+fraction, since an integer and a float compute differently. The same test
+makes `sum` over such values (integers summed exactly, floats as doubles) about
+30% slower than a plain numeric sum: `UNWIND $xs AS v RETURN sum(v + 1)` takes
+75 ms against 58 ms before 2026-12-14 (third round).
 
 ### Functions
 

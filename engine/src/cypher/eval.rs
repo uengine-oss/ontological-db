@@ -508,7 +508,17 @@ fn func(name: &str, a: &[Value]) -> Result<Value, String> {
             Value::String(s) => json!(s.chars().count()),
             _ => Value::Null,
         },
-        "abs" => num(&a[0]).map(|f| json!(f.abs())).unwrap_or(Value::Null),
+        // An integer's is an integer, as the read path's abs(int8) (E45).
+        "abs" => match a[0].as_i64().and_then(i64::checked_abs) {
+            Some(i) if !a[0].is_f64() => json!(i),
+            _ => num(&a[0]).map(|f| json!(f.abs())).unwrap_or(Value::Null),
+        },
+        // Floats, as on the read path; round halves away from zero there too
+        // (numeric round) (E45: these were null after a write clause).
+        "round" => num(&a[0]).map(|f| json!(f.round())).unwrap_or(Value::Null),
+        "ceil" => num(&a[0]).map(|f| json!(f.ceil())).unwrap_or(Value::Null),
+        "floor" => num(&a[0]).map(|f| json!(f.floor())).unwrap_or(Value::Null),
+        "sqrt" => num(&a[0]).filter(|f| *f >= 0.0).map(|f| json!(f.sqrt())).unwrap_or(Value::Null),
         // `xs[i]` (negative from the end) and `m[k]`, `head`, `last`: what the
         // read path answers, so a RETURN after a write can use them (D38).
         "element_at" => match (&a[0], a.get(1)) {
@@ -621,5 +631,14 @@ mod tests {
         assert_eq!(b(BinOp::Lt, json!(false), json!(true)), json!(true));
         assert_eq!(b(BinOp::And, json!(false), Value::Null), json!(false));
         assert_eq!(b(BinOp::Or, json!(false), Value::Null), Value::Null);
+    }
+
+    #[test]
+    fn float_arithmetic_e45() {
+        // The f64 the read path's float8 computes; abs, round, ceil, floor
+        // and sqrt are checked by test 48 (`func` links PostgreSQL symbols
+        // this test binary does not have).
+        assert_eq!(b(BinOp::Add, json!(0.1), json!(0.2)).to_string(), "0.30000000000000004");
+        assert_eq!(b(BinOp::Mod, json!(1), json!(0.1)).to_string(), "0.09999999999999995");
     }
 }

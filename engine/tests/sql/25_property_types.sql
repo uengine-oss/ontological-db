@@ -70,7 +70,7 @@ SELECT og_cypher('pt', 'CREATE (:M {v: 1.5})') \g /dev/null
 SELECT pg_temp.expect('catalog float8', pg_temp.dtype('pt', 'M', 'v'), 'float8');
 SELECT pg_temp.expect('column float8', pg_temp.coltype('pt', 'M', 'p_v'), 'double precision');
 SELECT pg_temp.expect('m.v + 1 numeric for both rows',
-       pg_temp.vals('pt', 'MATCH (m:M) RETURN m.v + 1 AS x'), '2:number,2.5:number');
+       pg_temp.vals('pt', 'MATCH (m:M) RETURN m.v + 1 AS x'), '2.0:number,2.5:number');
 SELECT pg_temp.expect('integer into float8 is stored as is',
        (SELECT og_cypher('pt', 'CREATE (:M {v: 7}) RETURN 1 AS ok')->>'ok'), '1');
 SELECT pg_temp.expect('promotion recorded a schema version',
@@ -123,7 +123,7 @@ SELECT pg_temp.expect('TypeQL define: attribute value column',
 -- a string into a datetime.
 SELECT og_cypher('pt', 'CREATE (:D {n: 2, f: 3, k: 4, when: "2026-12-09T00:00:00Z"})') \g /dev/null
 SELECT pg_temp.expect('declared columns hold their values',
-       pg_temp.vals('pt', 'MATCH (d:D) RETURN d.f + d.n + d.k AS x'), '9:number');
+       pg_temp.vals('pt', 'MATCH (d:D) RETURN d.f + d.n + d.k AS x'), '9.0:number');
 -- A deliberate int8 is not promoted: a float is refused, not truncated.
 SELECT pg_temp.expect_fail($q$SELECT og_cypher('pt', 'CREATE (:D {n: 2.5})')$q$,
        '%float value (2.5)%column is int8 (integer)%');
@@ -167,7 +167,7 @@ SELECT og_schema_abort(:cid) \g /dev/null
 SELECT og_cypher('pt', 'MATCH (w:W) WHERE w.v = "abc" DELETE w') \g /dev/null
 SELECT og_schema_apply('pt', '{"kind":"alter_property_type","type":"W","property":"v","to":"float"}') \g /dev/null
 SELECT pg_temp.expect('converted back', pg_temp.dtype('pt', 'W', 'v'), 'float8');
-SELECT pg_temp.expect('w.v + 1 numeric again', pg_temp.vals('pt', 'MATCH (w:W) RETURN w.v + 1 AS x'), '2:number,3.5:number');
+SELECT pg_temp.expect('w.v + 1 numeric again', pg_temp.vals('pt', 'MATCH (w:W) RETURN w.v + 1 AS x'), '2.0:number,3.5:number');
 SELECT pg_temp.expect('an explicit type is a declared one',
        (SELECT inferred::text FROM og_catalog.property WHERE type_id = og_type_id('pt', 'W') AND name = 'v'), 'false');
 
@@ -181,8 +181,8 @@ SELECT og_cypher('pt', 'CREATE (:Kid {r: 2})') \g /dev/null
 SELECT og_cypher('pt', 'MATCH (b:Base) RETURN b.r AS x') \g /dev/null
 SELECT og_cypher('pt', 'CREATE (:Kid {r: 2.5})') \g /dev/null
 SELECT pg_temp.expect('parent column promoted with the child', pg_temp.coltype('pt', 'Base', 'p_r'), 'double precision');
-SELECT pg_temp.expect('parent read', pg_temp.vals('pt', 'MATCH (b:Base) RETURN b.r + 1 AS x'), '2:number,3:number,3.5:number');
-SELECT pg_temp.expect('child read', pg_temp.vals('pt', 'MATCH (k:Kid) RETURN k.r AS x'), '2:number,2.5:number');
+SELECT pg_temp.expect('parent read', pg_temp.vals('pt', 'MATCH (b:Base) RETURN b.r + 1 AS x'), '2.0:number,3.0:number,3.5:number');
+SELECT pg_temp.expect('child read', pg_temp.vals('pt', 'MATCH (k:Kid) RETURN k.r AS x'), '2.0:number,2.5:number');
 
 \echo '=== 6. a role that may not change the schema ==='
 SELECT og_grant('og_t_writer', 'write') \g /dev/null

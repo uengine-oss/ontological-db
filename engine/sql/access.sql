@@ -225,7 +225,12 @@ BEGIN
     IF raw IS NULL THEN RETURN NULL; END IF;
 
     -- Physical column -> declared property name.
-    SELECT jsonb_object_agg(p.name, raw -> p.column_name) INTO mapped
+    -- A float column's whole value keeps its fraction: to_jsonb writes 7, a
+    -- Cypher float is 7.0 (E45).
+    SELECT jsonb_object_agg(p.name, CASE WHEN p.data_type = 'float8'
+                                          AND jsonb_typeof(raw -> p.column_name) = 'number'
+                                         THEN to_jsonb((raw ->> p.column_name)::numeric + 0.0)
+                                         ELSE raw -> p.column_name END) INTO mapped
       FROM og_catalog.property p
      WHERE p.type_id = t.type_id
        AND raw ? p.column_name
@@ -253,7 +258,12 @@ BEGIN
       INTO raw USING og_edge_json.id;
     IF raw IS NULL THEN RETURN NULL; END IF;
 
-    SELECT jsonb_object_agg(p.name, raw -> p.column_name) INTO mapped
+    -- A float column's whole value keeps its fraction: to_jsonb writes 7, a
+    -- Cypher float is 7.0 (E45).
+    SELECT jsonb_object_agg(p.name, CASE WHEN p.data_type = 'float8'
+                                          AND jsonb_typeof(raw -> p.column_name) = 'number'
+                                         THEN to_jsonb((raw ->> p.column_name)::numeric + 0.0)
+                                         ELSE raw -> p.column_name END) INTO mapped
       FROM og_catalog.property p
      WHERE p.type_id = t.type_id
        AND raw ? p.column_name

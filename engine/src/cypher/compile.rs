@@ -273,7 +273,8 @@ pub(crate) struct StoredNodeType {
     props: Vec<(String, String, bool)>,
     /// Columns of an integer type (`'i'`, always a JSON number) or of text
     /// or varchar (`'s'`, always a JSON string) — what a branch can read a
-    /// property at without building its jsonb first (D41).
+    /// property at without building its jsonb first (D41) — or a float
+    /// (`'f'`, written with its fraction, E45).
     col_kinds: Vec<(String, char)>,
 }
 
@@ -1524,11 +1525,22 @@ impl Compiler {
                 // itself: `jsonb_build_object` renders it as `to_jsonb` did,
                 // without a jsonb built per row first (D41). `+` may be a
                 // string or a list.
-                Expr::Binary(op @ (BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod), l, r)
+                // A float result (`^`, or a float operand the compiler can
+                // see) as the float8 itself, formatted once above (E45).
+                Expr::Binary(op @ (BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow), l, r)
                     if self.arith_is_dynamic(*op, l, r) =>
                 {
-                    self.dyn_arith_numeric(*op, l, r)?
+                    if self.dyn_float(*op, l, r) {
+                        self.dyn_arith_as(*op, l, r, Out::Float)?
+                    } else {
+                        self.dyn_arith_numeric(*op, l, r)?
+                    }
                 }
+                // A parameter as the JSON value it is: `->>` made every one a
+                // string, `RETURN $p` with p = 3 gave "3" (E45).
+                Expr::Param(p) => format!("({PARAM} -> {})", sql_str(p)),
+                // A float column as the float8 itself, formatted once above.
+                e @ Expr::Prop(..) if self.float_typed(e) => self.expr(e, None)?,
                 _ => self.expr_for_output(&item.expr)?,
             };
             let name = item.alias.clone().unwrap_or_else(|| item.expr.default_alias());
@@ -1688,13 +1700,20 @@ impl Compiler {
     }
 
     fn build_select(&mut self, proj: &Projection) -> CResult<Compiled> {
+        let floats = self.out_floats(proj);
         let (with, inner, tail, names) = self.build_core(proj)?;
         let with = self.resolve_unlabelled(with);
         let inner = self.resolve_unlabelled(inner);
         let json_pairs: Vec<String> = names
             .iter()
             .enumerate()
-            .map(|(i, n)| format!("{}, t.c{i}", sql_str(n)))
+            .map(|(i, n)| {
+                if let Some(Some(f)) = floats.get(i) {
+                    format!("{}, {f}", sql_str(n))
+                } else {
+                    format!("{}, t.c{i}", sql_str(n))
+                }
+            })
             .collect();
         Ok(Compiled {
             sql: format!(
@@ -1709,6 +1728,7 @@ impl Compiler {
     /// object. `WITH` needs it: the next segment joins against these columns,
     /// and it cannot join against a blob.
     fn build_tabular(&mut self, proj: &Projection) -> CResult<Compiled> {
+        let floats = self.out_floats(proj);
         let (with, inner, tail, names) = self.build_core(proj)?;
         let with = self.resolve_unlabelled(with);
         let inner = self.resolve_unlabelled(inner);
@@ -1724,7 +1744,8 @@ impl Compiler {
         let is_json = |i: usize| {
             !proj.items.iter().any(|it| matches!(it.expr, Expr::Star))
                 && proj.items.get(i).is_some_and(|it| match &it.expr {
-                    Expr::Prop(..) => true,
+                    Expr::Prop(..) => !self.float_typed(&it.expr),
+                    Expr::Param(_) => true,
                     Expr::Var(v) => matches!(self.binds.get(v),
                         Some(Bind::Scalar { sql }) if !matches!(self.sql_typed_scalars.get(sql), Some(None))),
                     _ => false,
@@ -1736,6 +1757,8 @@ impl Compiler {
             .map(|(i, n)| {
                 if is_json(i) {
                     format!("t.c{i} AS {}", quote_ident(n))
+                } else if let Some(Some(f)) = floats.get(i) {
+                    format!("to_jsonb({f}) AS {}", quote_ident(n))
                 } else {
                     format!("to_jsonb(t.c{i}) AS {}", quote_ident(n))
                 }
@@ -2645,6 +2668,20 @@ impl Compiler {
         }
     }
 
+    /// `prop_sql_json` for a value that leaves as a result: a float column's
+    /// value keeps its fraction (E45). Comparisons keep `prop_sql_json`,
+    /// where 2 and 2.0 are equal anyway.
+    fn prop_out_json(&self, alias: &str, tid: Option<i32>, prop: &str) -> String {
+        if let Some(t) = tid {
+            if let Some((col, dt)) = self.type_props(t).get(prop) {
+                if matches!(dt.as_str(), "float8" | "float4") {
+                    return format!("to_jsonb({})", float_num(&format!("{alias}.{col}")));
+                }
+            }
+        }
+        self.prop_sql_json(alias, tid, prop)
+    }
+
     /// SQL for a property access that must keep its JSON type.
     ///
     /// `->>` yields text, so a number stored as `20` comes back as the string
@@ -2681,10 +2718,10 @@ impl Compiler {
             if let Expr::Var(v) = &**base {
                 match self.binds.get(v).cloned() {
                     Some(Bind::Node { alias, tid }) => {
-                        return Ok(self.prop_sql_json(&alias, tid, prop))
+                        return Ok(self.prop_out_json(&alias, tid, prop))
                     }
                     Some(Bind::Rel { alias: Some(al), tid, .. }) => {
-                        return Ok(self.prop_sql_json(&al, tid, prop))
+                        return Ok(self.prop_out_json(&al, tid, prop))
                     }
                     // A relationship reached through the adjacency segments has
                     // no view alias — its properties come out of `og_edge_json`.
@@ -2781,8 +2818,8 @@ impl Compiler {
                     format!("'_id', {alias}.id"),
                     format!("'_type', {}", type_name_sql(&format!("{alias}.type_id"), t)),
                 ];
-                for (name, (col, _)) in props.iter() {
-                    pairs.push(format!("{}, to_jsonb({alias}.{col})", sql_str(name)));
+                for (name, (col, dt)) in props.iter() {
+                    pairs.push(format!("{}, {}", sql_str(name), col_json(&format!("{alias}.{col}"), dt)));
                 }
                 // OPTIONAL MATCH 가 매치하지 못하면 조인 컬럼이 전부 NULL 이 된다.
                 // 그대로 두면 jsonb_strip_nulls 가 `{{}}` 로 접어서 SQL NULL 이
@@ -2816,8 +2853,8 @@ impl Compiler {
             format!("'_src', {alias}.src"),
             format!("'_dst', {alias}.dst"),
         ];
-        for (name, (col, _)) in props.iter() {
-            pairs.push(format!("{}, to_jsonb({alias}.{col})", sql_str(name)));
+        for (name, (col, dt)) in props.iter() {
+            pairs.push(format!("{}, {}", sql_str(name), col_json(&format!("{alias}.{col}"), dt)));
         }
         // node_json 과 같은 이유 — 미매치 관계는 `{{}}` 가 아니라 NULL 이어야 한다.
         format!(
@@ -2837,6 +2874,8 @@ impl Compiler {
         Ok(match e {
             Expr::Lit(Lit::Null) => "'null'::jsonb".into(),
             Expr::Lit(Lit::Str(s)) => format!("to_jsonb({}::text)", sql_str(s)),
+            Expr::Param(p) => format!("({PARAM} -> {})", sql_str(p)),
+            _ if self.float_typed(e) => format!("to_jsonb({})", float_num(&self.expr(e, None)?)),
             _ => format!("to_jsonb({})", self.expr(e, None)?),
         })
     }
@@ -3384,9 +3423,14 @@ impl Compiler {
             BinOp::Sub => format!("({ls} - {rs})"),
             BinOp::Mul => format!("({ls} * {rs})"),
             BinOp::Div => format!("({ls} / NULLIF({rs}, 0))"),
+            // Of a float, the float `%` of the write path (E45).
+            BinOp::Mod if self.float_typed(l) || self.float_typed(r) => {
+                float_mod(&format!("({ls})::float8"), &format!("({rs})::float8"))
+            }
             BinOp::Mod => format!("(({ls})::numeric % NULLIF(({rs})::numeric, 0))"),
-            // Cypher's `^` is a float even of two integers: `2 ^ 3` is 8.0 (D38).
-            BinOp::Pow => float_out(&pow_sql(&format!("({ls})::float8"), &format!("({rs})::float8"))),
+            // Cypher's `^` is a float even of two integers: `2 ^ 3` is 8.0
+            // (D38) — a float8, given its fraction where it becomes jsonb (E45).
+            BinOp::Pow => pow_sql(&format!("({ls})::float8"), &format!("({rs})::float8")),
             // Cypher's `=` is three-valued: `null = null` is null, so a WHERE
             // drops the row. `IS NOT DISTINCT FROM` said true and joined nulls
             // to nulls; it also never reaches a foreign server as a join or a
@@ -3544,7 +3588,10 @@ impl Compiler {
             return false;
         }
         let declared = |e: &Expr| matches!(e, Expr::Prop(..)) && self.type_of(e).is_some();
-        let param = |p: &Expr, other: &Expr| matches!(p, Expr::Param(_)) && !declared(other);
+        // Not beside an integer column either: read at int8, a parameter 2.0
+        // was an SQL error (E45). A float column reads any number.
+        let declared_float = |e: &Expr| declared(e) && self.float_typed(e);
+        let param = |p: &Expr, other: &Expr| matches!(p, Expr::Param(_)) && !declared_float(other);
         // A boolean, a map, or (but for `+`) a list in arithmetic: the run-time
         // form raises Cypher's type error, where plain SQL raised its own or —
         // `[1, 2] - 1` is jsonb's element removal — answered (D38).
@@ -3634,6 +3681,74 @@ impl Compiler {
         }
     }
 
+    /// Whether `e` compiles to a float8 — a Cypher float whose jsonb form
+    /// must keep its fraction: `to_jsonb(5::float8)` is 5, an integer to any
+    /// client (E45). Where such a value becomes jsonb (a result column, a
+    /// `WITH` column, a list or map element, `collect`) it goes through
+    /// `float_num` (a property read through `expr_for_output`, through
+    /// `prop_out_json`).
+    fn float_typed(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Lit(Lit::Float(_)) => true,
+            Expr::Prop(..) => matches!(self.type_of(e).as_deref(), Some("float8" | "float4")),
+            Expr::Neg(a) => !self.is_jsonb_valued(e) && self.float_typed(a),
+            Expr::Binary(op, l, r) => match op {
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                    !self.arith_is_dynamic(*op, l, r)
+                        && !self.is_jsonb_valued(e)
+                        && (self.float_typed(l) || self.float_typed(r))
+                }
+                BinOp::Pow => !self.arith_is_dynamic(*op, l, r),
+                _ => false,
+            },
+            Expr::Func { name, args, .. } => match name.to_ascii_lowercase().as_str() {
+                "tofloat" | "ceil" | "floor" | "sqrt" | "round" | "rand" | "stdev" => true,
+                "avg" => true,
+                "abs" | "min" | "max" => {
+                    args.first().is_some_and(|a| !self.dynamic_value(a) && self.float_typed(a))
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// The float8 items of a projection (`float_typed`, a float column, or
+    /// run-time arithmetic projected as a float — see `build_core`), each as
+    /// the jsonb-ready numeric to put over its column `t.c{i}`; None for the
+    /// others. Read before `build_core`, against the same bindings. Without
+    /// aggregates the select below is flattened into the one above, so a
+    /// computed column referenced by `float_num`'s several tests would be
+    /// computed again for each: those take `float_out`, which reads it once.
+    fn out_floats(&self, proj: &Projection) -> Vec<Option<String>> {
+        if proj.items.iter().any(|i| matches!(i.expr, Expr::Star)) {
+            return Vec::new();
+        }
+        let has_agg = proj.items.iter().any(|i| i.expr.is_aggregate());
+        proj.items
+            .iter()
+            .enumerate()
+            .map(|(k, i)| {
+                let float = match &i.expr {
+                    Expr::Binary(op @ (BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow), l, r)
+                        if self.arith_is_dynamic(*op, l, r) =>
+                    {
+                        self.dyn_float(*op, l, r)
+                    }
+                    e => self.float_typed(e),
+                };
+                let c = format!("t.c{k}");
+                float.then(|| {
+                    if has_agg || matches!(i.expr, Expr::Prop(..) | Expr::Lit(_)) {
+                        float_num(&c)
+                    } else {
+                        float_out(&c)
+                    }
+                })
+            })
+            .collect()
+    }
+
     /// `l op r` for values whose types are known only at run time (D34),
     /// dispatched on their JSON types as Cypher does: number op number is a
     /// number (`/` of two integers — JSON numbers written without a fraction —
@@ -3643,17 +3758,31 @@ impl Compiler {
     /// type error. Division or modulo by zero is null, as it is for declared
     /// columns.
     fn dyn_arith(&mut self, op: BinOp, l: &Expr, r: &Expr) -> CResult<String> {
-        self.dyn_arith_as(op, l, r, false)
+        self.dyn_arith_as(op, l, r, Out::Json)
     }
 
     /// The same, as a numeric rather than jsonb — what an aggregate over it
     /// sums (`sum(v * 2)`), without building and taking apart a jsonb per row.
     /// Only numbers (and null) are valid there.
     fn dyn_arith_numeric(&mut self, op: BinOp, l: &Expr, r: &Expr) -> CResult<String> {
-        self.dyn_arith_as(op, l, r, true)
+        self.dyn_arith_as(op, l, r, Out::Numeric)
     }
 
-    fn dyn_arith_as(&mut self, op: BinOp, l: &Expr, r: &Expr, numeric: bool) -> CResult<String> {
+    /// Whether run-time arithmetic `l op r` is a float whatever the operands
+    /// turn out to be: `^`, or an operand the compiler knows is a float (E45).
+    fn dyn_float(&self, op: BinOp, l: &Expr, r: &Expr) -> bool {
+        op == BinOp::Pow || self.static_int(l) == Some(false) || self.static_int(r) == Some(false)
+    }
+
+    /// Numbers follow Cypher's two number types (E45): two integers (JSON
+    /// numbers without a fraction) give an integer, computed exactly as
+    /// numeric; anything with a float is computed as float8 — the IEEE double
+    /// the write path, a float literal, a float8 column and Neo4j compute
+    /// with, so `0.1 + 0.2` has the same digits everywhere (as numeric it was
+    /// 0.3 here and 0.30000000000000004 there). A float result is a numeric
+    /// with a fraction (`float_out`), or with `Out::Float` the float8 itself,
+    /// for a caller that formats it (`dyn_float` must hold).
+    fn dyn_arith_as(&mut self, op: BinOp, l: &Expr, r: &Expr, out: Out) -> CResult<String> {
         let lj = self.as_json(l)?;
         let rj = self.as_json(r)?;
         let sym = match op {
@@ -3664,55 +3793,88 @@ impl Compiler {
             BinOp::Mod => "%",
             _ => "^",
         };
-        let (ln, rn) = (format!("({lj})::numeric"), format!("({rj})::numeric"));
-        let (lf, rf) = (format!("({lj})::float8"), format!("({rj})::float8"));
-        // numeric keeps an integer an integer and a decimal exact; only `/`
-        // has to know which it has (integer division), and `^` is a float.
-        let num = match op {
-            BinOp::Div => {
-                let mut conds = Vec::new();
-                let mut float = false;
-                for (e, j) in [(l, &lj), (r, &rj)] {
-                    match self.static_int(e) {
-                        Some(true) => {}
-                        Some(false) => float = true,
-                        None => conds.push(format!("scale(({j})::numeric) = 0")),
-                    }
-                }
-                let int_div = format!("div({ln}, NULLIF({rn}, 0))");
-                let float_div = float_out(&format!("{lf} / NULLIF({rf}, 0)"));
-                if float {
-                    float_div
-                } else if conds.is_empty() {
-                    int_div
-                } else {
-                    format!("(CASE WHEN {} THEN {int_div} ELSE {float_div} END)", conds.join(" AND "))
-                }
-            }
+        // A declared number column is read as itself, not through its jsonb.
+        let typed = |slf: &mut Self, e: &Expr, j: &str, t: &str| -> CResult<String> {
+            Ok(match e {
+                Expr::Prop(..) if slf.static_int(e).is_some() => format!("({})::{t}", slf.expr(e, None)?),
+                _ => format!("({j})::{t}"),
+            })
+        };
+        let (ln, rn) = (typed(self, l, &lj, "numeric")?, typed(self, r, &rj, "numeric")?);
+        let (lf, rf) = (typed(self, l, &lj, "float8")?, typed(self, r, &rj, "float8")?);
+        let float_sql = match op {
+            BinOp::Div => format!("({lf} / NULLIF({rf}, 0))"),
+            BinOp::Mod => float_mod(&lf, &rf),
+            BinOp::Pow => pow_sql(&lf, &rf),
+            _ => format!("({lf} {sym} {rf})"),
+        };
+        let int_sql = match op {
+            BinOp::Div => format!("div({ln}, NULLIF({rn}, 0))"),
             BinOp::Mod => format!("mod({ln}, NULLIF({rn}, 0))"),
-            BinOp::Pow => float_out(&pow_sql(&lf, &rf)),
             _ => format!("({ln} {sym} {rn})"),
         };
+        // Which operands may be either: their JSON number decides per row.
+        let mut conds = Vec::new();
+        let float = self.dyn_float(op, l, r);
+        if !float {
+            for (e, j) in [(l, &lj), (r, &rj)] {
+                if self.static_int(e).is_none() {
+                    conds.push(format!("scale(({j})::numeric) = 0"));
+                }
+            }
+        }
+        let int_test = conds.join(" AND ");
+        let num = if out == Out::IntPart {
+            if float {
+                "NULL::numeric".into()
+            } else if conds.is_empty() {
+                int_sql
+            } else {
+                format!("(CASE WHEN {int_test} THEN {int_sql} END)")
+            }
+        } else if out == Out::FloatPart {
+            if float {
+                float_sql
+            } else if conds.is_empty() {
+                "NULL::float8".into()
+            } else {
+                format!("(CASE WHEN NOT ({int_test}) THEN {float_sql} END)")
+            }
+        } else if out == Out::Float {
+            float_sql
+        } else if float {
+            float_out(&float_sql)
+        } else if conds.is_empty() {
+            int_sql
+        } else {
+            format!("(CASE WHEN {int_test} THEN {int_sql} ELSE {} END)", float_out(&float_sql))
+        };
+        let num = if out == Out::Json { format!("to_jsonb({num})") } else { num };
         // Both sides known to be numbers (a `WITH` column of an integer
         // column, a literal): the number arm is the only one that can apply,
         // and null propagates through it. The CASE read each side once more
         // per arm — re-evaluating a flattened `to_jsonb(column)` (D41).
         if self.number_known(l) && self.number_known(r) {
-            return Ok(if numeric { num } else { format!("to_jsonb({num})") });
+            return Ok(num);
         }
         let (tl, tr) = (format!("jsonb_typeof({lj})"), format!("jsonb_typeof({rj})"));
-        let num = if numeric { num } else { format!("to_jsonb({num})") };
         let mut arms = vec![format!("WHEN {tl} = 'number' AND {tr} = 'number' THEN {num}")];
+        if out == Out::FloatPart {
+            return Ok(format!("(CASE {} END)", arms.join(" ")));
+        }
         // null before lists: `[1] + null` is null, not [1, null] (D38).
         arms.push(format!("WHEN {tl} IS NULL OR {tr} IS NULL OR {tl} = 'null' OR {tr} = 'null' THEN NULL"));
-        if op == BinOp::Add && !numeric {
-            arms.push(format!("WHEN {tl} = 'array' OR {tr} = 'array' THEN {lj} || {rj}"));
+        if op == BinOp::Add && out == Out::Json {
+            // A float column in a list or a string keeps its fraction.
+            let lo = if self.float_typed(l) { format!("to_jsonb({})", float_num(&self.expr(l, None)?)) } else { lj.clone() };
+            let ro = if self.float_typed(r) { format!("to_jsonb({})", float_num(&self.expr(r, None)?)) } else { rj.clone() };
+            arms.push(format!("WHEN {tl} = 'array' OR {tr} = 'array' THEN {lo} || {ro}"));
             // A string with a string, a number or a boolean (`'a' + true` is
             // "atrue", as in Neo4j — D38).
             arms.push(format!(
                 "WHEN ({tl} = 'string' AND {tr} IN ('string', 'number', 'boolean')) \
                    OR ({tr} = 'string' AND {tl} IN ('number', 'boolean')) \
-                 THEN to_jsonb(({lj} #>> '{{}}') || ({rj} #>> '{{}}'))"
+                 THEN to_jsonb(({lo} #>> '{{}}') || ({ro} #>> '{{}}'))"
             ));
         }
         // There is no function to raise an error with in every database this
@@ -3720,7 +3882,11 @@ impl Compiler {
         // the operands, so it is not folded at plan time.
         let err = format!(
             "((('Cypher type error: cannot apply {sym} to ' || {tl} || ' and ' || {tr}))::int)::{}",
-            if numeric { "numeric" } else { "text::jsonb" }
+            match out {
+                Out::Json => "text::jsonb",
+                Out::Numeric | Out::IntPart => "numeric",
+                Out::Float | Out::FloatPart => "float8",
+            }
         );
         Ok(format!("(CASE {} ELSE {err} END)", arms.join(" ")))
     }
@@ -3914,18 +4080,38 @@ impl Compiler {
             // Neo4j's do over mixed values; lists and maps take no part.
             "sum" | "avg" if matches!(&args[0], Expr::Binary(op, l, r) if self.arith_is_dynamic(*op, l, r)) => {
                 let Expr::Binary(op, l, r) = &args[0] else { unreachable!() };
-                let n = self.dyn_arith_numeric(*op, l, r)?;
-                return Ok(match lname.as_str() {
-                    "sum" => format!("COALESCE(sum({d}{n}), 0)"),
-                    _ => float_out(&format!("avg({d}({n})::float8)")),
-                });
+                // A float is summed as float8, as the write path sums f64s
+                // (E45); a sum whose total has no fraction had only integers.
+                if self.dyn_float(*op, l, r) {
+                    let f = self.dyn_arith_as(*op, l, r, Out::Float)?;
+                    return Ok(match lname.as_str() {
+                        "sum" => format!("COALESCE({}, 0)", float_out(&format!("sum({d}{f})"))),
+                        _ => format!("avg({d}{f})"),
+                    });
+                }
+                if lname == "avg" {
+                    let n = self.dyn_arith_numeric(*op, l, r)?;
+                    return Ok(format!("avg({d}({n})::float8)"));
+                }
+                if self.static_int(l) == Some(true) && self.static_int(r) == Some(true) {
+                    let n = self.dyn_arith_numeric(*op, l, r)?;
+                    return Ok(format!("COALESCE(sum({d}{n}), 0)"));
+                }
+                let i = self.dyn_arith_as(*op, l, r, Out::IntPart)?;
+                let f = self.dyn_arith_as(*op, l, r, Out::FloatPart)?;
+                return Ok(dyn_sum(&format!("sum({d}{i})"), &format!("sum({d}{f})")));
             }
-            "sum" | "avg" | "min" | "max" if self.dynamic_value(&args[0]) => {
+            "sum" | "avg" | "min" | "max" if self.dynamic_value(&args[0]) || matches!(args[0], Expr::Param(_)) => {
                 let j = self.as_json(&args[0])?;
                 let v = format!("NULLIF({j}, 'null'::jsonb)");
                 return Ok(match lname.as_str() {
-                    "sum" => format!("COALESCE(sum({d}({v})::numeric), 0)"),
-                    "avg" => float_out(&format!("avg({d}({v})::float8)")),
+                    // Integers exactly; if any is a float (the total has a
+                    // fraction), the float8 sum the write path's f64 gives (E45).
+                    "sum" => dyn_sum(
+                        &format!("sum({d}(CASE WHEN scale(({v})::numeric) = 0 THEN ({v})::numeric END))"),
+                        &format!("sum({d}(CASE WHEN scale(({v})::numeric) > 0 THEN ({v})::float8 END))"),
+                    ),
+                    "avg" => format!("avg({d}({v})::float8)"),
                     _ => {
                         let pick = |kind: &str, sql: String| {
                             format!("(CASE WHEN jsonb_typeof({j}) = '{kind}' THEN {sql} END)")
@@ -3948,9 +4134,18 @@ impl Compiler {
             // The sum of nothing is 0, not null (D38).
             "sum" => {
                 let a = self.expr(&args[0], None)?;
+                // A float sum keeps its fraction; the sum of nothing is 0 (E45).
+                if self.float_typed(&args[0]) {
+                    return Ok(format!("COALESCE({}, 0)", float_out(&format!("sum({d}{a})"))));
+                }
                 return Ok(format!("COALESCE(sum({d}{a}), 0)"));
             }
-            "avg" | "min" | "max" => {
+            // A float, also of integers, as the write path's f64 mean (E45).
+            "avg" => {
+                let a = self.expr(&args[0], None)?;
+                return Ok(format!("avg({d}({a})::float8)"));
+            }
+            "min" | "max" => {
                 let a = self.expr(&args[0], None)?;
                 return Ok(format!("{lname}({d}{a})"));
             }
@@ -3969,7 +4164,9 @@ impl Compiler {
                 } else {
                     format!("({a}) IS NOT NULL")
                 };
-                return Ok(format!("coalesce(jsonb_agg({d}{a}) FILTER (WHERE {keep}), '[]'::jsonb)"));
+                // Floats keep their fraction (E45).
+                let v = if !untyped && self.float_typed(&args[0]) { float_num(&a) } else { a.clone() };
+                return Ok(format!("coalesce(jsonb_agg({d}{v}) FILTER (WHERE {keep}), '[]'::jsonb)"));
             }
             "stdev" => {
                 let a = self.expr(&args[0], None)?;
@@ -4208,7 +4405,8 @@ impl Compiler {
             "abs" => format!("abs({})", a[0]),
             "ceil" => format!("ceil(({})::float8)", a[0]),
             "floor" => format!("floor(({})::float8)", a[0]),
-            "round" => format!("round(({})::numeric)", a[0]),
+            // A float, as Cypher's round is (E45); halves away from zero.
+            "round" => format!("(round(({})::numeric))::float8", a[0]),
             "sqrt" => format!("sqrt(({})::float8)", a[0]),
             "rand" => "random()".into(),
             // Neo4j 의 randomUUID(). PostgreSQL 13+ 는 gen_random_uuid() 를
@@ -4470,7 +4668,8 @@ fn query_stored_node_types(cond: &str, arg: i32) -> Vec<(i32, StoredNodeType)> {
                   SELECT jsonb_agg(jsonb_build_array(p.name, p.column_name,
                                      a.atttypid IN ('json'::regtype, 'jsonb'::regtype),
                                      CASE WHEN a.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype) THEN 'i'
-                                          WHEN a.atttypid IN ('text'::regtype, 'varchar'::regtype) THEN 's' END)
+                                          WHEN a.atttypid IN ('text'::regtype, 'varchar'::regtype) THEN 's'
+                                          WHEN a.atttypid IN ('float4'::regtype, 'float8'::regtype) THEN 'f' END)
                                    ORDER BY p.name)
                     FROM og_catalog.property p
                     JOIN pg_attribute a
@@ -4550,6 +4749,11 @@ impl StoredNodeType {
     pub(crate) fn table(&self) -> &str {
         &self.table
     }
+
+    /// Whether column `c` holds floats (E45).
+    fn is_float(&self, c: &str) -> bool {
+        self.col_kinds.iter().any(|(k, kind)| k == c && *kind == 'f')
+    }
 }
 
 /// The statement `og__node_json` / `og__node_prop` run for one node of type
@@ -4579,8 +4783,16 @@ pub(crate) fn stored_node_json(t: &StoredNodeType) -> String {
     // same call — never null, and a property of the same name, later in the
     // list, still wins over them as it does in og_node_json.
     for (i, chunk) in plain.chunks(JSON_PAIRS_PER_CALL - 2).enumerate() {
-        let mut pairs: Vec<String> =
-            chunk.iter().map(|(n, c, _)| format!("{}, {c}", sql_str(n))).collect();
+        let mut pairs: Vec<String> = chunk
+            .iter()
+            .map(|(n, c, _)| {
+                if t.is_float(c) {
+                    format!("{}, {}", sql_str(n), float_num(c))
+                } else {
+                    format!("{}, {c}", sql_str(n))
+                }
+            })
+            .collect();
         if i == 0 {
             pairs.insert(0, head.clone());
         }
@@ -4629,6 +4841,8 @@ pub(crate) fn stored_node_prop(t: &StoredNodeType, prop: &str) -> String {
         if n == prop {
             alts.push(if *is_json {
                 format!("NULLIF(to_jsonb({c}), 'null'::jsonb)")
+            } else if t.is_float(c) {
+                format!("to_jsonb({})", float_num(c))
             } else {
                 format!("to_jsonb({c})")
             });
@@ -4663,6 +4877,7 @@ pub(crate) fn stored_node_view(t: &StoredNodeType, prop: &str, num: bool) -> Str
         [] if prop != "_type" => format!("NULL::{ty}"),
         [(_, c, false)] if prop != "_type" => match col_kind(c) {
             Some(k) if k == kind => format!("{c}::{ty}"),
+            Some('f') => String::new(),
             Some(_) => format!("NULL::{ty}"),
             None => String::new(),
         },
@@ -4879,6 +5094,101 @@ fn pow_sql(l: &str, r: &str) -> String {
 /// (a numeric sum has the larger scale of the two).
 fn float_out(f: &str) -> String {
     format!("((({f}))::text::numeric + 0.0)")
+}
+
+/// `float_out` for a float8 `f` that is cheap to read more than once (a
+/// column of the select below, a table column, a literal), without the
+/// text round trip where it is not needed (E45): a fractional value is its
+/// shortest text, a whole one below 1e15 its int8 with one decimal, the
+/// rest (larger, NaN, ±Infinity) `float_out`. About half the cost of
+/// `float_out` per value; anything else goes through `float_out`, which
+/// evaluates `f` once.
+fn float_num(f: &str) -> String {
+    let plain = !f.is_empty()
+        && f.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '"' | ':'))
+        && !f.starts_with(|c: char| c.is_ascii_digit() || c == '.');
+    if !plain {
+        return float_out(f);
+    }
+    format!(
+        "(CASE WHEN {f} <> trunc({f}) THEN ({f})::text::numeric \
+         WHEN abs({f}) < 1e15 THEN ({f})::int8::numeric + 0.0 \
+         ELSE ({f})::text::numeric + 0.0 END)"
+    )
+}
+
+/// A sum of values typed at run time from its two parts (E45): `i`, the
+/// exact numeric sum of the integers, and `f`, the float8 sum of the floats
+/// — doubles added as the write path adds f64s. Only integers: their sum, an
+/// integer (0 for none). Any float: a float, the floats' sum plus the
+/// integers' (for a mix that is the doubles' sum up to rounding order). The
+/// split costs an integer test per value where summing every value twice,
+/// as numeric and as float8, made `sum(v + 1)` 50% slower.
+fn dyn_sum(i: &str, f: &str) -> String {
+    format!(
+        "(CASE WHEN {f} IS NULL THEN COALESCE({i}, 0) ELSE {} END)",
+        float_out(&format!("{f} + COALESCE({i}, 0)::float8"))
+    )
+}
+
+/// A declared column's value as a `jsonb_build_object` argument: as it is,
+/// a float with its fraction (E45).
+fn col_json(c: &str, dt: &str) -> String {
+    if matches!(dt, "float8" | "float4") {
+        float_num(c)
+    } else {
+        format!("to_jsonb({c})")
+    }
+}
+
+/// Cypher's `%` of two float8s, exactly the write path's f64 `%` (fmod); by
+/// zero is null. The numeric `%` it replaces worked on the float's 15-digit
+/// decimal (5.1 % 2 was 1.1, not 1.0999999999999996), and `x - y *
+/// trunc(x / y)` rounds the product (1 % 0.1 was 0.0). fmod's result is a
+/// double, `x - n*y` for n the truncated quotient; with the product split
+/// into the double `p` and its exact error `e` (Dekker's product, there is
+/// no fma in SQL), `(x - p) - e` is that double: `x - p` is exact (p lies
+/// within a factor of two of x). The quotient can round to the next
+/// integer, so n moves by one when the remainder comes out with the wrong
+/// sign or too big. Outside the range where the split cannot overflow,
+/// numeric `%` (E45).
+fn float_mod(l: &str, r: &str) -> String {
+    let rem = |n: &str| {
+        let s = |v: &str| format!("((134217729 * {v}) - ((134217729 * {v}) - {v}))");
+        let (nh, yh) = (s(n), s("m.y"));
+        let (nl, yl) = (format!("({n} - {nh})"), format!("(m.y - {yh})"));
+        let p = format!("({n} * m.y)");
+        format!("((m.x - {p}) - ((({nh} * {yh} - {p}) + {nh} * {yl} + {nl} * {yh}) + {nl} * {yl}))")
+    };
+    let guard = "abs(m.x) < 1e290 AND abs(m.y) < 1e290 AND abs(m.y) > 1e-290 AND abs(m.x) < 4e15 * abs(m.y)";
+    format!(
+        "(SELECT CASE WHEN m.y = 0 THEN NULL \
+           WHEN NOT ({guard}) THEN ((m.x)::numeric % (m.y)::numeric)::float8 \
+           WHEN sign(r0.r) * sign(m.x) < 0 THEN {} \
+           WHEN abs(r0.r) >= abs(m.y) THEN {} \
+           ELSE r0.r END \
+         FROM (SELECT ({l})::float8 AS x, ({r})::float8 AS y) m, \
+         LATERAL (SELECT CASE WHEN m.y <> 0 AND {guard} THEN trunc(m.x / m.y) END AS n) q, \
+         LATERAL (SELECT {} AS r) r0)",
+        rem("(q.n - sign(m.x) * sign(m.y))"),
+        rem("(q.n + sign(m.x) * sign(m.y))"),
+        rem("q.n"),
+    )
+}
+
+/// How run-time typed arithmetic hands back its value: jsonb, a numeric
+/// (an integer, or a float with its fraction), or a float8 when the result
+/// is always a float.
+/// `IntPart` and `FloatPart` split a sum (see `dyn_sum`): the value when it
+/// is an integer (numeric) / a float (float8), else null; only `IntPart`
+/// raises the type errors.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Out {
+    Json,
+    Numeric,
+    Float,
+    IntPart,
+    FloatPart,
 }
 
 pub fn sql_str(s: &str) -> String {

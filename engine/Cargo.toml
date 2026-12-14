@@ -22,7 +22,10 @@ pg_bench = ["dep:pgrx-bench"]
 [dependencies]
 pgrx = "=0.19.2"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# float_roundtrip: a float read back from a query result parses to the same
+# double (the default parser can be one ulp off: 1 % 0.1 printed as
+# 0.09999999999999996 instead of …95) (E45).
+serde_json = { version = "1", features = ["float_roundtrip"] }
 # The extension's only outbound network, for `genai.vector.encode`. A blocking
 # client with no runtime is the right shape here: a PostgreSQL backend is
 # already the thread doing the waiting, so an async stack would buy nothing and

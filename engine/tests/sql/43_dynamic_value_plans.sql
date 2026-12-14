@@ -108,11 +108,11 @@ BEGIN
     PERFORM pg_temp.rows($q$MATCH (m) RETURN m.k AS k ORDER BY m.x, m.k SKIP 3 LIMIT 4$q$,
                          $a${"k": 4} {"k": 5} {"k": 2} {"k": 10}$a$);
     PERFORM pg_temp.rows($q$MATCH (m) RETURN m.x AS x ORDER BY m.x$q$,
-                         $a${"x": []} {"x": [1, 2]} {"x": ""} {"x": "1"} {"x": "abc"} {"x": "zz"} {"x": false} {"x": true} {"x": -3} {"x": 1} {"x": 1} {"x": 2.5} {"x": 7.5} {"x": null} {"x": null} {"x": null}$a$);
+                         $a${"x": []} {"x": [1, 2]} {"x": ""} {"x": "1"} {"x": "abc"} {"x": "zz"} {"x": false} {"x": true} {"x": -3} {"x": 1} {"x": 1.0} {"x": 2.5} {"x": 7.5} {"x": null} {"x": null} {"x": null}$a$);
     PERFORM pg_temp.rows($q$MATCH (m) WITH m.x AS x, m.k AS k ORDER BY m.x DESC, m.k RETURN collect(k) AS ks$q$,
                          $a${"ks": [13, 15, 3, 6, 8, 1, 7, 14, 9, 10, 2, 5, 4, 16, 11, 17]}$a$);
     PERFORM pg_temp.rows($q$MATCH (m) WITH m.x AS x RETURN x ORDER BY x$q$,
-                         $a${"x": []} {"x": [1, 2]} {"x": ""} {"x": "1"} {"x": "abc"} {"x": "zz"} {"x": false} {"x": true} {"x": -3} {"x": 1} {"x": 1} {"x": 2.5} {"x": 7.5} {"x": null} {"x": null} {"x": null}$a$);
+                         $a${"x": []} {"x": [1, 2]} {"x": ""} {"x": "1"} {"x": "abc"} {"x": "zz"} {"x": false} {"x": true} {"x": -3} {"x": 1} {"x": 1.0} {"x": 2.5} {"x": 7.5} {"x": null} {"x": null} {"x": null}$a$);
     PERFORM pg_temp.rows($q$MATCH (m) RETURN DISTINCT m.x AS x ORDER BY m.x$q$,
                          $a${"x": []} {"x": [1, 2]} {"x": ""} {"x": "1"} {"x": "abc"} {"x": "zz"} {"x": false} {"x": true} {"x": -3} {"x": 1} {"x": 2.5} {"x": 7.5} {"x": null} {"x": null}$a$);
     PERFORM pg_temp.rows($q$MATCH (m) RETURN m.x AS x, count(*) AS c ORDER BY m.x$q$,

@@ -110,7 +110,7 @@ SELECT pg_temp.expect('ORDER BY v + 1', pg_temp.q('UNWIND [3, 1, 2] AS v RETURN 
 
 -- WITH-projected property values, parameters, map keys and list elements.
 SELECT pg_temp.expect('with property', pg_temp.q('MATCH (n:P) WITH n.p_id AS x, n.w AS w RETURN x + 1 AS a, w * 2 AS b ORDER BY a'),
-    '{"a": 2, "b": 3.0} {"a": 3, "b": 6} {"a": 4, "b": 9.0}');
+    '{"a": 2, "b": 3.0} {"a": 3, "b": 6.0} {"a": 4, "b": 9.0}');
 SELECT pg_temp.expect('with aggregate', pg_temp.q('MATCH (n:P) WITH count(n) AS c RETURN c * 10 AS r'), '{"r": 30}');
 SELECT pg_temp.expect('params', pg_temp.q('RETURN $x + 1 AS a, $x * 2 AS b, -$x AS c, $x / 2 AS d', '{"x": 7}'), '{"a": 8, "b": 14, "c": -7, "d": 3}');
 SELECT pg_temp.expect('float param', pg_temp.q('RETURN $x + 1 AS a, $x / 2 AS b', '{"x": 1.5}'), '{"a": 2.5, "b": 0.75}');
@@ -135,7 +135,7 @@ DO $$ BEGIN
     END IF;
 END $$;
 SELECT pg_temp.expect('declared column arithmetic', pg_temp.q('MATCH (n:P) WHERE n.p_id < 3 RETURN n.p_id + 1 AS a, n.w * 2 AS b, n.p_id / 2 AS c ORDER BY a'),
-    '{"a": 2, "b": 3, "c": 0} {"a": 3, "b": 6, "c": 1}');
+    '{"a": 2, "b": 3.0, "c": 0} {"a": 3, "b": 6.0, "c": 1}');
 SELECT pg_temp.expect('literal arithmetic', pg_temp.q('RETURN 1 + 2 AS r, 7 / 2 AS d, 2 ^ 3 AS p'), '{"d": 3, "p": 8.0, "r": 3}');
 
 \echo OG_TEST_END

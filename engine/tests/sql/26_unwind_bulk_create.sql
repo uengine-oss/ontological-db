@@ -227,7 +227,7 @@ SELECT pg_temp.expect('nothing left behind',
 SELECT og_cypher('bulk', 'UNWIND $rows AS r CREATE (:F {v: r.v})', '{"rows":[{"v":1},{"v":2.5},{"v":3}]}') \g /dev/null
 SELECT pg_temp.expect('int and float in one batch',
        (SELECT data_type FROM og_catalog.property WHERE type_id = og_type_id('bulk', 'F') AND name = 'v'), 'float8');
-SELECT pg_temp.expect('values', (SELECT string_agg(r->>'x', ',' ORDER BY (r->>'x')::float) FROM og_cypher('bulk', 'MATCH (f:F) RETURN f.v + 1 AS x') r), '2,3.5,4');
+SELECT pg_temp.expect('values', (SELECT string_agg(r->>'x', ',' ORDER BY (r->>'x')::float) FROM og_cypher('bulk', 'MATCH (f:F) RETURN f.v + 1 AS x') r), '2.0,3.5,4.0');
 
 \echo '=== 5. a temporal type ==='
 SELECT og_create_type('bulk', 'T', 'entity') \g /dev/null

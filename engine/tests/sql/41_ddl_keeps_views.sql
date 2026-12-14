@@ -215,7 +215,7 @@ SELECT count(*) FROM og_cypher('dk', 'MATCH (p:P {id: 1}) SET p.cnt = 1.5') \g /
 SELECT pg_temp.expect('promoted', (SELECT (pg_temp.cols('P') LIKE '%p_cnt:double precision%')::text), 'true');
 SELECT og_schema_apply('dk', '{"kind":"alter_property_type","type":"P","property":"amount","to":"float"}') \g /dev/null
 SELECT pg_temp.expect('altered', (SELECT (pg_temp.cols('P') LIKE '%p_num:double precision%')::text), 'true');
-SELECT pg_temp.expect('altered reads', pg_temp.cy('MATCH (p:P) RETURN sum(p.amount) AS c'), '3');
+SELECT pg_temp.expect('altered reads', pg_temp.cy('MATCH (p:P) RETURN sum(p.amount) AS c'), '3.0');
 
 -- 11. A second connection, through a loopback postgres_fdw foreign table whose
 --     remote query takes an advisory lock and keeps it until this transaction
