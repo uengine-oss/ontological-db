@@ -144,22 +144,11 @@ MATCH (d:Driver)-[:drives]->(v:Truck) RETURN d.name AS driver, v.plate AS plate 
 
 검산: `Truck` 은 v1과, 그 하위 `ElectricTruck` 인 v2입니다. Van인 v3은 빠집니다.
 
-**주의 — 숫자 리터럴은 문자열로 들어옵니다.** Turtle에 `"5000"^^xsd:integer` 로 적었지만 프로퍼티는 `text` 로 만들어졌습니다. (`xsd:date` 는 `date` 가 됩니다.) 그래서 숫자 비교는 그대로는 실패합니다.
+**숫자 리터럴은 숫자로 들어옵니다.** Turtle에 `"5000"^^xsd:integer` 로 적은 적재량은 `int8` 프로퍼티가 되고 값도 숫자로 저장됩니다. (`xsd:date` 는 `date` 가 됩니다.) 그래서 숫자 비교가 변환 없이 됩니다.
 
 ```cypher
-MATCH (v:Vehicle) WHERE v.payload >= 3000 RETURN v.plate
-```
-
-```text
-ERROR:  operator does not exist: text >= integer
-HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
-```
-
-지금은 Cypher에서 변환해서 씁니다.
-
-```cypher
-MATCH (v:Vehicle) WHERE toInteger(v.payload) >= 3000
-RETURN v.plate AS plate, toInteger(v.payload) AS kg ORDER BY kg DESC
+MATCH (v:Vehicle) WHERE v.payload >= 3000
+RETURN v.plate AS plate, v.payload AS kg ORDER BY kg DESC
 ```
 
 ```text
@@ -170,11 +159,24 @@ RETURN v.plate AS plate, toInteger(v.payload) AS kg ORDER BY kg DESC
 (2 rows)
 ```
 
-이제 씁니다. 김민수 기사에게 새 밴을 배정합니다.
+이제 씁니다. 김민수 기사에게 새 밴을 배정합니다. `payload` 는 정수 컬럼이므로 값도 숫자로 넣어야 합니다. 문자열 `'1000'` 을 넣으면 엔진이 컬럼을 문자열로 넓히지 않고 `OG_TYPE_MISMATCH` 로 거부하며, 변환 방법(`toInteger()`)과 타입 변경 방법을 함께 알려 줍니다.
 
 ```cypher
 MATCH (d:Driver {name: '김민수'})
 CREATE (v:Van {plate: '81바1004', payload: '1000'})
+RETURN v.plate AS plate
+```
+
+```text
+ERROR:  OG_TYPE_MISMATCH: cannot store a string value ("1000") in property 'payload' of 'Van': the column is int8 (integer). convert the value with toInteger(), or change the property's type: SELECT og_schema_apply('fleet', '{"kind":"alter_property_type","type":"Van","property":"payload","to":"string"}')
+DETAIL:  SET og.type_mismatch = 'text' restores the widening to text used before; it is transitional
+```
+
+숫자로 넣으면 저장됩니다.
+
+```cypher
+MATCH (d:Driver {name: '김민수'})
+CREATE (v:Van {plate: '81바1004', payload: 1000})
 CREATE (d)-[:drives]->(v)
 RETURN d.name AS driver, v.plate AS plate
 ```
@@ -220,7 +222,7 @@ SELECT line FROM regexp_split_to_table(og_dump_rdf('fleet', 'ntriples'), E'\n') 
 
 - 클래스, 인스턴스, 관계의 IRI는 들어온 그대로 나갑니다. 매핑되지 못한 `memberOf` 트리플도 **다시 나옵니다**.
 - 데이터 프로퍼티의 술어는 원래 IRI(`ex:plate`)가 아니라 `urn:og:prop:plate` 로 나갑니다.
-- 리터럴의 데이터타입(`^^xsd:integer`)과 언어 태그는 덤프에 붙지 않습니다.
+- 리터럴의 데이터타입(`^^xsd:integer`)과 언어 태그는 덤프에 붙지 않습니다. 그래서 덤프를 다시 넣은 그래프에서는 적재량이 숫자가 아니라 `text` 프로퍼티가 됩니다.
 
 즉 **구조는 왕복하지만 무손실 왕복은 아닙니다.** 덤프를 새 그래프에 다시 넣어 확인합니다. Cypher로 만든 밴(81바1004)까지 들어 있어서 차량은 4대입니다.
 

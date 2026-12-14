@@ -133,10 +133,11 @@ SELECT r->>'doctor' AS doctor, r->>'drug' AS drug_seen_by_nurse FROM og_cypher('
 둘을 잇는 환자 행이 조인에서 빠지므로 경로 전체가 없습니다. 이 동작을 위해 엔진이 따로 한 일은 없습니다.
 컴파일된 SQL 이 `Patient` 의 테이블을 조인하고, 그 테이블에 정책이 걸려 있을 뿐입니다.
 
-### 한계 — 라벨 없는 중간 노드와 레지스트리
+### 라벨 없는 중간 노드와 레지스트리
 
-정책은 `Patient` 의 **저장 테이블**에 걸려 있습니다. 패턴이 그 테이블을 조인하지 않으면 정책도 평가되지 않습니다.
-중간 노드의 라벨을 빼면 순회는 간선 레지스트리(`og_adj`)만으로 이어지고, 간호사에게도 경로가 남습니다.
+정책은 `Patient` 의 **저장 테이블**에 걸려 있습니다. 중간 노드의 라벨을 빼면 패턴이 그 테이블을 이름으로 조인하지 않지만, 결과는 같습니다.
+라벨 없는 노드는 노드·간선 레지스트리(`og_node`, `og_adj`)를 거쳐 읽히고, 레지스트리의 읽기 정책이 행 수준 보안이 걸린 타입의 행을
+그 노드가 자기 저장 테이블에서 보일 때만 보여 주기 때문입니다.
 
 ```sql run rows=1
 SET ROLE tutsec_nurse;
@@ -147,12 +148,9 @@ SELECT (SELECT count(*) FROM og_data.og_node) AS nodes_in_registry,
        (SELECT count(*) FROM og_data.n_1) + (SELECT count(*) FROM og_data.n_2) + (SELECT count(*) FROM og_data.n_3) AS nodes_visible;
 ```
 
-윤하늘의 이름은 여전히 비어 있습니다. 그러나 "서정신 의사에게 졸피뎀을 처방받은 `Patient` 가 한 명 있다"는
-**연결 사실**은 드러납니다. 노드·간선 레지스트리의 읽기에는 행 수준 보안이 없기 때문입니다.
-검산: 노드는 의사 2 + 약 3 + 환자 3 = 8 개이고, 간호사가 저장 테이블에서 읽을 수 있는 것은 7 개입니다.
-정리하면, 현재 구현에서 행 수준 보안이 숨기는 것은 **속성과, 그 타입을 이름으로 지나는 경로**입니다.
-어떤 id 가 존재하고 무엇과 이어져 있는지까지 숨겨 주지는 않습니다(README 의 "registry reads are still unrestricted").
-연결 사실 자체가 민감한 데이터라면 이 기능만으로는 부족합니다.
+검산: 남는 것은 김내과 의사의 두 경로뿐이고, 서정신 → 윤하늘 → 졸피뎀 경로는 라벨이 있을 때와 똑같이 없습니다.
+노드는 의사 2 + 약 3 + 환자 3 = 8 개인데, 간호사가 레지스트리 `og_node` 를 직접 세어도 저장 테이블과 같은 7 개입니다.
+숨긴 환자는 속성뿐 아니라 id 의 존재와 연결 사실로도 드러나지 않습니다. 간선 레지스트리(`og_edge`)도 양 끝 노드가 모두 보이는 간선만 보여 줍니다.
 
 ## 4단계. 쓰기 권한 — 타입·연산·속성 단위로
 
@@ -241,7 +239,7 @@ UPDATE og_data.n_3 SET __created_by = 'mallory', __actor = 'forged', __created_a
 ```sql run rows=3
 SELECT db_user, actor, reason, rows_out, substr(query, 12, 44) AS query
   FROM og_data.og_audit
- WHERE db_user <> 'dev' AND (query LIKE '%SET %' OR query LIKE '%CREATE %')
+ WHERE db_user LIKE 'tutsec\_%' AND (query LIKE '%SET %' OR query LIKE '%CREATE %')
  ORDER BY audit_id;
 ```
 
@@ -347,8 +345,6 @@ tutsec_nurse -> Neo.ClientError.Security.Unauthorized
 
 | 항목 | 현재 상태 | 이 문서에서 본 곳 |
 |---|---|---|
-| 레지스트리 읽기 제한 | 없음. 노드·간선의 존재, 타입, 연결은 읽기 역할 모두에게 보인다 | 3단계 "한계" |
-| 라벨 없는 패턴에 대한 행 수준 보안 | 속성은 가려지지만 경로는 남는다. 민감한 타입은 패턴에 라벨을 적어야 걸러진다 | 3단계 "한계" |
 | 슈퍼유저 | PostgreSQL 규칙대로 행 수준 보안을 건너뛴다. 애플리케이션을 슈퍼유저로 접속시키면 2~3단계는 적용되지 않는다 | 준비 |
 | 거부된 시도·원시 SQL 의 감사 | `og_audit` 에 남지 않는다. 거부된 문장은 트랜잭션과 함께 되돌려지고, 원시 SQL 은 엔진을 지나지 않는다 | 5단계 |
 | `actor`·`source`·`reason` | 세션이 주장하는 값. 위조할 수 없는 것은 `db_user`·`created_by` 다 | 5단계 |

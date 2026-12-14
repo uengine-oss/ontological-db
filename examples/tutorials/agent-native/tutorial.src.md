@@ -163,7 +163,7 @@ Neo4j가 그렇게 동작하고(아직 아무것도 쓰이지 않은 라벨을 �
 가까운 이름은 오류가 아니라 **NOTICE** 로 나갑니다. 아래는 같은 라벨을 `psql` 로 보내고 표준 오류까지 함께 찍은 것입니다(마지막 줄의 0이 행 수).
 
 ```sql run
-\! psql -XAtq -h localhost -p 28816 -d tut_agent_native -c "SELECT count(*) FROM og_cypher('shop', 'MATCH (c:Custmer) RETURN c.name')" 2>&1 | sed 's/^/psql> /'
+\! psql -XAtq -d tut_agent_native -c "SELECT count(*) FROM og_cypher('shop', 'MATCH (c:Custmer) RETURN c.name')" 2>&1 | sed 's/^/psql> /'
 ```
 
 그래서 위 표의 다섯째 줄처럼 `og_explain_error` 는 이 질의를 문제없다고 봅니다. [`docs/agents.md`](../agents.md) 에는 `UNKNOWN_LABEL` 코드와
@@ -311,12 +311,14 @@ SELECT pg_sleep(1.5);
 ```
 
 시간 제한은 PostgreSQL 세션 설정(`statement_timeout`)으로 걸리고, 실제로 듣습니다. 1초 제한에 1.5초짜리 문장이 취소됐습니다.
-`max_rows` 는 **강제되지 않습니다.** `og.max_rows` 라는 설정값으로 저장될 뿐 읽는 코드가 없습니다. 2행 제한을 걸었지만 4행이 옵니다.
+`max_rows` 도 듣습니다. `og.max_rows` 라는 세션 설정값으로 걸리고, `og_cypher`·`og_typeql` 이 이를 읽어 결과를 자릅니다. 오류가 아니라 절단이며, 잘렸다는 사실은 NOTICE(`og.max_rows = 2: the result was cut at 2 rows`)로 나갑니다. 4건의 주문 중 2행만 옵니다. 읽기 질의는 SQL에서 잘리므로 질의의 `ORDER BY` 가 그대로 지켜집니다.
 
-```sql run rows=4
+```sql run rows=2
 SELECT og_apply_role('analyst') AS applied;
 SELECT r->>'order_no' AS order_no FROM og_cypher('shop', 'MATCH (o:Order) RETURN o.order_no AS order_no ORDER BY order_no') r;
 ```
+
+세션 설정이므로 `RESET og.max_rows` 로 풀립니다. 보안 경계가 아니라 협조적인 편의 장치로 보십시오.
 
 `read_only: true` 는 쓰지 마십시오. 세션을 읽기 전용 트랜잭션으로 만드는데, `og_cypher` 는 읽기 질의에도 감사 행을 쓰므로 **읽기까지 막힙니다.**
 
@@ -378,7 +380,7 @@ SQL 연결이나 Studio의 HTTP API(`/api/schema`, `/api/diagnose`, `/api/explai
 | 방향 오류에 "반대 방향 N건" (FR-009) | 끊긴 지점과 일반 힌트까지 (3단계) |
 | 토큰 예산 | 타입 개수 상한으로 환산. 최소 8개 (1단계) |
 | 값 분포·대표 값 (FR-003), 질의 템플릿 (FR-006) | 없음. 인스턴스 수만 |
-| 결과 행 상한 `max_rows`, 방문 노드 상한 (T011) | 강제되지 않음 (7단계) |
+| 결과 행 상한 `max_rows`, 방문 노드 상한 (T011) | `max_rows` 는 결과를 자르고 NOTICE (`RESET` 으로 해제 가능). 방문 노드 상한은 없음 (7단계) |
 | 역할의 `read_only` | 읽기까지 막힘. `og_grant` 로 대신 (7단계) |
 | 실패한 질의의 감사 기록, 반복 실패 속도 제한 (T012) | 없음 (6단계) |
 | 결과의 출처 추적·추론 근거 (T014, T015) | 없음. 엔티티에 출처를 붙이는 `og_set_source` 만 있다 |
@@ -398,7 +400,7 @@ SELECT * FROM og_cypher('shop', $$MATCH …$$);
 SELECT og_diagnose_empty('shop', $$MATCH …$$);  -- 단계별 행 수, 끊긴 지점 또는 "WHERE 가 지웠다"
 -- 4. 과거를 본다 (타입에 이력을 켠 뒤부터). og_as_of 는 이력이 없으면 오류
 SELECT og_enable_history('shop', 'Order');  SELECT * FROM og_history(<id>);  SELECT og_as_of(<id>, <시각>);
--- 5. 운영자: 검토하고 제한한다. 감사에는 성공한 og_cypher 만 남는다. max_rows·read_only 는 기대하지 말 것
+-- 5. 운영자: 검토하고 제한한다. 감사에는 성공한 og_cypher 만 남는다. max_rows 는 결과를 자르고 NOTICE, read_only 는 기대하지 말 것
 SET og.actor = 'agent:…';  SELECT * FROM og_data.og_audit ORDER BY at DESC;
 SELECT og_create_role('analyst', '{"statement_timeout_ms": 5000, "work_mem_kb": 65536}');  SELECT og_apply_role('analyst');
 CREATE ROLE agent_ro;  SELECT og_grant('agent_ro', 'read');   -- 읽기 전용은 이쪽

@@ -212,7 +212,7 @@ MATCH (o:Order) RETURN total(o.amount)
 ```
 
 ```text
-ERROR:  cypher error: unknown function 'total'. supported: count, sum, avg, min, max, collect, id, elementId, labels, type, length, size, toUpper, toLower, trim, substring, replace, split, coalesce, abs, ceil, floor, round, sqrt, rand, toString, toInteger, toFloat, timestamp, datetime, exists, keys, vector.similarity, vector.distance, genai.vector.encode
+ERROR:  cypher error: unknown function 'total'. supported: count, sum, avg, min, max, collect, id, elementId, labels, type, length, size, head, last, range, toUpper, toLower, trim, substring, replace, split, coalesce, abs, ceil, floor, round, sqrt, rand, toString, toInteger, toFloat, timestamp, datetime, exists, keys, vector.similarity, vector.distance, genai.vector.encode
 ```
 
 ### 없는 라벨은 오류가 아니다
@@ -233,7 +233,7 @@ Neo4j가 그렇게 동작하고(아직 아무것도 쓰이지 않은 라벨을 �
 가까운 이름은 오류가 아니라 **NOTICE** 로 나갑니다. 아래는 같은 라벨을 `psql` 로 보내고 표준 오류까지 함께 찍은 것입니다(마지막 줄의 0이 행 수).
 
 ```sql
-\! psql -XAtq -h localhost -p 28816 -d tut_agent_native -c "SELECT count(*) FROM og_cypher('shop', 'MATCH (c:Custmer) RETURN c.name')" 2>&1 | sed 's/^/psql> /'
+\! psql -XAtq -d tut_agent_native -c "SELECT count(*) FROM og_cypher('shop', 'MATCH (c:Custmer) RETURN c.name')" 2>&1 | sed 's/^/psql> /'
 ```
 
 ```text
@@ -484,7 +484,7 @@ ERROR:  canceling statement due to statement timeout
 ```
 
 시간 제한은 PostgreSQL 세션 설정(`statement_timeout`)으로 걸리고, 실제로 듣습니다. 1초 제한에 1.5초짜리 문장이 취소됐습니다.
-`max_rows` 도 듣습니다. `og.max_rows` 라는 세션 설정값으로 걸리고, `og_cypher`·`og_typeql` 이 이를 읽어 결과를 자릅니다. 오류가 아니라 절단이며, 잘렸다는 사실은 NOTICE로 나갑니다. 4건의 주문 중 2행만 옵니다. 읽기 질의는 SQL에서 잘리므로 질의의 `ORDER BY` 가 그대로 지켜집니다.
+`max_rows` 도 듣습니다. `og.max_rows` 라는 세션 설정값으로 걸리고, `og_cypher`·`og_typeql` 이 이를 읽어 결과를 자릅니다. 오류가 아니라 절단이며, 잘렸다는 사실은 NOTICE(`og.max_rows = 2: the result was cut at 2 rows`)로 나갑니다. 4건의 주문 중 2행만 옵니다. 읽기 질의는 SQL에서 잘리므로 질의의 `ORDER BY` 가 그대로 지켜집니다.
 
 ```sql
 SELECT og_apply_role('analyst') AS applied;
@@ -497,7 +497,6 @@ SELECT r->>'order_no' AS order_no FROM og_cypher('shop', 'MATCH (o:Order) RETURN
  {"role": "analyst", "applied": {"max_rows": 2, "work_mem_kb": 4096, "statement_timeout_ms": 1000}}
 (1 row)
 
-NOTICE:  og.max_rows = 2: the result was cut at 2 rows
  order_no
 ----------
  O-1001

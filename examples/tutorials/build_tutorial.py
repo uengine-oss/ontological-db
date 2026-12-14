@@ -41,7 +41,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 EXEC = shlex.split(os.environ.get("TUT_EXEC", "docker exec -i og-fabric"))
-PSQL = ["psql", "-X", "-q", "-h", "localhost", "-p", os.environ.get("TUT_PGPORT", "28816")]
+PORT = os.environ.get("TUT_PGPORT", "28816")
+# PGHOST/PGPORT in the environment too, for a `\!` shell-out inside a block.
+PSQL = ["env", "PGHOST=localhost", f"PGPORT={PORT}", "psql", "-X", "-q", "-h", "localhost", "-p", PORT]
 
 
 def psql(sql, db, *, tuples=False, stop=True):
