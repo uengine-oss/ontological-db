@@ -500,24 +500,44 @@ fn random_uuid() -> String {
 
 /// Is `k` one of the identity fields of an entity value (not a plain map)?
 /// The same four names the read path takes off (D38).
+thread_local! {
+    /// (node type, sorted labels) -> answer, for the statement being run;
+    /// emptied by `clear_label_cache` when a statement starts.
+    static LABEL_CACHE: std::cell::RefCell<std::collections::HashMap<(i32, Vec<String>), bool>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Forget the label answers of the last statement.
+pub fn clear_label_cache() {
+    LABEL_CACHE.with(|c| c.borrow_mut().clear());
+}
+
 /// Whether the node `id` carries every label in `labels` (its type is each
-/// label's type or a subtype of it), in the node's own graph.
+/// label's type or a subtype of it), in the node's own graph. One catalog
+/// query per (type, labels) per statement.
 fn has_labels(id: i64, labels: &[String]) -> Result<bool, String> {
     let tid = ((id >> 36) & 262143) as i32;
     let mut want: Vec<String> = labels.to_vec();
     want.sort();
     want.dedup();
+    let key = (tid, want);
+    if let Some(b) = LABEL_CACHE.with(|c| c.borrow().get(&key).copied()) {
+        return Ok(b);
+    }
+    let (tid, want) = key;
     let n = want.len() as i64;
-    crate::spiu::one::<bool>(
+    let b = crate::spiu::one::<bool>(
         "SELECT COALESCE(bool_and($1 = ANY(og_subtypes(t.type_id))), false)
                 AND count(DISTINCT t.name) = $3
            FROM og_catalog.type s
            JOIN og_catalog.type t ON t.graph_id = s.graph_id AND t.name = ANY($2)
           WHERE s.type_id = $1",
-        &[tid.into(), want.into(), n.into()],
+        &[tid.into(), want.clone().into(), n.into()],
     )
     .map(|b| b.unwrap_or(false))
-    .map_err(|e| format!("label predicate failed: {e}"))
+    .map_err(|e| format!("label predicate failed: {e}"))?;
+    LABEL_CACHE.with(|c| c.borrow_mut().insert((tid, want), b));
+    Ok(b)
 }
 
 fn is_identity(v: &Value, k: &str) -> bool {

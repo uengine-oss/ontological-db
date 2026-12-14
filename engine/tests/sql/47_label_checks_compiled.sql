@@ -202,6 +202,20 @@ SELECT pg_temp.expect('new subtype, labels and _type',
        '{"l": ["Animal", "Dog", "Husky"], "m": {"x": 9, "_id": N, "name": "k1", "_type": "Husky"}, "n": "k1"}');
 SELECT pg_temp.expect('new subtype, OPTIONAL re-match',
        pg_temp.rows('MATCH (p:Animal) WITH p OPTIONAL MATCH (p)-[:K]->(m) WHERE m:Dog RETURN count(m) AS c'), '{"c": 5}');
+-- The write path answers `n:Label` too, by the hierarchy (two parents, and a
+-- subtype made after earlier statements of this session asked).
+SELECT pg_temp.expect('write path, subtype labels',
+       pg_temp.rows($$MATCH (n) WHERE n.name IN ['a1', 'd1', 'p1', 'k1', 'r1'] SET n.seen = 1
+                      RETURN n.name AS n, n:Animal AS a, n:Dog AS d, n:Pet AS p, n:Dog:Pet AS dp ORDER BY n$$),
+       '{"a": false, "d": false, "n": "r1", "p": false, "dp": false} | '
+       '{"a": true, "d": false, "n": "a1", "p": false, "dp": false} | {"a": true, "d": true, "n": "d1", "p": false, "dp": false} | '
+       '{"a": true, "d": true, "n": "k1", "p": false, "dp": false} | {"a": true, "d": true, "n": "p1", "p": true, "dp": true}');
+SELECT og_cypher('lb', $$MATCH (n) WHERE n.seen = 1 REMOVE n.seen$$);
+SELECT og_create_type('lb', 'Malamute', 'entity', ARRAY['Husky']);
+SELECT pg_temp.expect('write path, subtype made between statements',
+       pg_temp.rows($$CREATE (m:Malamute {name: 'm1'}) RETURN m:Dog AS d, m:Husky AS h, m:Cat AS c$$),
+       '{"c": false, "d": true, "h": true}');
+SELECT og_cypher('lb', $$MATCH (m:Malamute) DETACH DELETE m$$);
 SELECT og_cypher('lb', 'MATCH (n:Puppy) REMOVE n:Puppy SET n:Pup RETURN count(*)');
 SELECT pg_temp.expect('renamed type, _type and labels',
        regexp_replace(pg_temp.rows($$MATCH (n:Dog) WHERE n.name = 'p1' RETURN labels(n) AS l, n AS m$$), '"_id": [0-9]+', '"_id": N'),

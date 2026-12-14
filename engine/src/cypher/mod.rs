@@ -341,13 +341,18 @@ fn exec_json(sql: &str, params: &Value) -> Vec<Value> {
 // --------------------------------------------------------------------------
 
 fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
+    // Label answers are kept for one statement only: the hierarchy can change
+    // between statements, never inside one but by a schema command.
+    eval::clear_label_cache();
     // Schema commands stand alone — Cypher does not let them share a statement
     // with a pattern, so they are handled before any binding work.
     if let Some(Clause::Ddl(stmt)) = q.clauses.first() {
         if q.clauses.len() > 1 {
             error!("a schema command cannot be combined with other clauses");
         }
-        return crate::compat::ddl::run(graph, stmt, params);
+        let out = crate::compat::ddl::run(graph, stmt, params);
+        eval::clear_label_cache();
+        return out;
     }
 
     if q.union.is_some() {
