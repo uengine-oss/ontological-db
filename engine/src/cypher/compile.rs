@@ -204,6 +204,10 @@ pub struct Compiler {
     /// into SQL when the statement is assembled, because the FROM entry is
     /// written before the RETURN that decides which columns it needs.
     unlabelled: std::cell::RefCell<HashMap<String, UnlabelledNeeds>>,
+    /// Declared properties per type (`views::view_properties`), read once per
+    /// compile: every property read asks for them, and since D33 a comparison
+    /// asks several times (two catalog queries each).
+    type_props: std::cell::RefCell<HashMap<i32, std::rc::Rc<std::collections::BTreeMap<String, (String, String)>>>>,
     /// This graph's stored node types, looked up once per compile.
     unlabelled_types: Option<Vec<StoredNodeType>>,
     /// Variables the current MATCH's `WHERE` pins to explicit ids
@@ -296,6 +300,7 @@ impl Compiler {
             have_cut_probe: None,
             have_rls_walkers: None,
             unlabelled: std::cell::RefCell::new(HashMap::new()),
+            type_props: std::cell::RefCell::new(HashMap::new()),
             unlabelled_types: None,
             pinned_vars: Vec::new(),
             unlabelled_lookup: false,
@@ -2382,6 +2387,16 @@ impl Compiler {
     // ----------------------------------------------------------------------
 
     /// SQL for a property access, plus the column's SQL type when known.
+    /// [`views::view_properties`] of `tid`, kept for the rest of this compile.
+    fn type_props(&self, tid: i32) -> std::rc::Rc<std::collections::BTreeMap<String, (String, String)>> {
+        if let Some(p) = self.type_props.borrow().get(&tid) {
+            return p.clone();
+        }
+        let p = std::rc::Rc::new(views::view_properties(tid));
+        self.type_props.borrow_mut().insert(tid, p.clone());
+        p
+    }
+
     pub fn prop_sql(&self, alias: &str, tid: Option<i32>, prop: &str) -> (String, Option<String>) {
         // `_id` is the internal identifier. `id` is NOT: Neo4j exposes the
         // internal one as `id(n)` and treats `n.id` as an ordinary user
@@ -2391,7 +2406,7 @@ impl Compiler {
             return (format!("{alias}.id"), Some("int8".into()));
         }
         if let Some(t) = tid {
-            let props = views::view_properties(t);
+            let props = self.type_props(t);
             if let Some((col, dt)) = props.get(prop) {
                 return (format!("{alias}.{col}"), Some(dt.clone()));
             }
@@ -2428,7 +2443,7 @@ impl Compiler {
             return format!("to_jsonb({alias}.id)");
         }
         if let Some(t) = tid {
-            let props = views::view_properties(t);
+            let props = self.type_props(t);
             if let Some((col, _)) = props.get(prop) {
                 return format!("to_jsonb({alias}.{col})");
             }
@@ -2532,12 +2547,12 @@ impl Compiler {
     fn node_json(&self, alias: &str, tid: Option<i32>) -> String {
         match tid {
             Some(t) => {
-                let props = views::view_properties(t);
+                let props = self.type_props(t);
                 let mut pairs = vec![
                     format!("'_id', {alias}.id"),
                     format!("'_type', og_type_name({alias}.type_id)"),
                 ];
-                for (name, (col, _)) in &props {
+                for (name, (col, _)) in props.iter() {
                     pairs.push(format!("{}, to_jsonb({alias}.{col})", sql_str(name)));
                 }
                 // OPTIONAL MATCH 가 매치하지 못하면 조인 컬럼이 전부 NULL 이 된다.
@@ -2565,14 +2580,14 @@ impl Compiler {
     }
 
     fn rel_json(&self, alias: &str, tid: i32) -> String {
-        let props = views::view_properties(tid);
+        let props = self.type_props(tid);
         let mut pairs = vec![
             format!("'_id', {alias}.id"),
             format!("'_type', og_type_name({alias}.type_id)"),
             format!("'_src', {alias}.src"),
             format!("'_dst', {alias}.dst"),
         ];
-        for (name, (col, _)) in &props {
+        for (name, (col, _)) in props.iter() {
             pairs.push(format!("{}, to_jsonb({alias}.{col})", sql_str(name)));
         }
         // node_json 과 같은 이유 — 미매치 관계는 `{{}}` 가 아니라 NULL 이어야 한다.
