@@ -146,7 +146,7 @@ BEGIN
     PERFORM pg_temp.rows($q$MATCH (a:G) OPTIONAL MATCH (m {x: 1}) RETURN m.k AS k ORDER BY k$q$,
                          $a${"k": 1} {"k": 7}$a$);
     PERFORM pg_temp.rows($q$MATCH (n:A) WITH n.x AS x, n.k AS k RETURN sum(x * 2) AS s, sum(x / 3) AS d, collect(x % 4) AS m, collect(x - 1) AS n$q$,
-                         $a${"d": 2, "m": [1, -3, null, 2, 2], "n": [0, -4, null, 1, 9], "s": 20}$a$);
+                         $a${"d": 2, "m": [1, -3, 2, 2], "n": [0, -4, 1, 9], "s": 20}$a$);
     PERFORM pg_temp.rows($q$MATCH (n:A) WITH n.x AS x RETURN x ORDER BY x DESC$q$,
                          $a${"x": null} {"x": 10} {"x": 2} {"x": 1} {"x": -3}$a$);
     PERFORM pg_temp.rows($q$MATCH (n:A) WITH n.x AS x RETURN x * 2 AS y ORDER BY y$q$,
@@ -164,7 +164,7 @@ BEGIN
     PERFORM pg_temp.rows($q$UNWIND [1, 2.5, null, -4] AS v RETURN v * 2 AS r, v / 2 AS d, v - 1 AS s, v % 3 AS m$q$,
                          $a${"d": 0, "m": 1, "r": 2, "s": 0} {"d": 1.25, "m": 2.5, "r": 5.0, "s": 1.5} {"d": null, "m": null, "r": null, "s": null} {"d": -2, "m": -1, "r": -8, "s": -5}$a$);
     PERFORM pg_temp.rows($q$UNWIND [1, 2.5, null, -4] AS v WITH v * 2 AS w RETURN collect(w) AS ws$q$,
-                         $a${"ws": [2, 5.0, null, -8]}$a$);
+                         $a${"ws": [2, 5.0, -8]}$a$);
     PERFORM pg_temp.rows($q$UNWIND [3, 1, 'b', 'a', true, null, [1]] AS v RETURN v ORDER BY v$q$,
                          $a${"v": [1]} {"v": "a"} {"v": "b"} {"v": true} {"v": 1} {"v": 3} {"v": null}$a$);
     PERFORM pg_temp.rows($q$UNWIND [3, 1, 'b', 'a', true, null, [1]] AS v RETURN v ORDER BY v DESC LIMIT 4$q$,
