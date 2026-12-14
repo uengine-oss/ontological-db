@@ -353,6 +353,13 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
     if q.union.is_some() {
         error!("UNION cannot be combined with a write clause");
     }
+    // The clauses after a RETURN used to run, and their rows were not
+    // returned (D42); Cypher ends a query with its RETURN.
+    if let Some(i) = q.clauses.iter().position(|c| matches!(c, Clause::Return(_))) {
+        if i + 1 < q.clauses.len() {
+            error!("RETURN can only be the last clause of a query, not followed by {}", clause_name(&q.clauses[i + 1]));
+        }
+    }
 
     let gid = crate::catalog::types::graph_id(graph);
 
@@ -589,27 +596,13 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
         }
     }
 
-    // `UNWIND $rows AS r CREATE …` and `UNWIND … MATCH (a), (b) CREATE
-    // (a)-[:T]->(b)` write the whole batch set-based (D18) when the CREATE is
-    // the only write clause; see `bulk_create` for the shapes covered.
-    let bulk_done = !renamed
-        && envs.len() >= 2
-        && bulk_write_enabled()
-        && matches!(write_clauses.first(), Some(Clause::Create(_)))
-        && write_clauses[1..].iter().all(|c| matches!(c, Clause::Return(_)))
-        && match write_clauses.first() {
-            Some(Clause::Create(pats)) => bulk_create(graph, gid, pats, &mut envs, params, write_clauses.len() > 1),
-            _ => false,
-        };
-    let per_row_clauses: &[&Clause] = if bulk_done { &write_clauses[1..] } else { &write_clauses[..] };
-
     // What this statement wrote so far, per entity (D36): every row is read
     // before the first write, so a later row — or another variable naming
     // the same node — would otherwise see the entity as it was before.
     let mut written = Written::new();
     // RETURN is formed over every row (aggregates, DISTINCT, ORDER BY, SKIP,
     // LIMIT — D38); each row's values are taken as that row reaches it.
-    let mut returned = per_row_clauses.iter().find_map(|c| match c {
+    let mut returned = write_clauses.iter().find_map(|c| match c {
         Clause::Return(p) => Some(project::Projector::new(p)),
         _ => None,
     });
@@ -619,13 +612,37 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
     // (D38, E40: it was ignored, so `SET … WITH n LIMIT 1 SET …` wrote every
     // row twice over). A plain `WITH … WHERE` applies row by row.
     let barrier = |c: &&Clause| matches!(c, Clause::With { proj, .. } if project::Projector::is_barrier(proj));
+    // A reading clause after a write — `CREATE … WITH n MATCH (m) …` — splits
+    // them too: the writes before it run for every row, then it runs once, as
+    // SQL, over all the rows, and the clauses after it run for the rows it
+    // produced (D42, E43: it fell through to the catch-all below and was
+    // ignored, leaving its variables null).
+    let reading = |c: &&Clause| matches!(c, Clause::Match { .. } | Clause::Unwind { .. } | Clause::Call { .. });
     let mut rows = envs;
     let mut start = 0;
     loop {
-        let end = per_row_clauses[start..].iter().position(barrier).map_or(per_row_clauses.len(), |i| start + i);
+        let end = write_clauses[start..]
+            .iter()
+            .position(|c| barrier(&c) || reading(&c))
+            .map_or(write_clauses.len(), |i| start + i);
+        // `UNWIND $rows AS r CREATE …` and `UNWIND … MATCH (a), (b) CREATE
+        // (a)-[:T]->(b)` write the whole batch set-based (D18) when the
+        // CREATE is followed, up to the next point where every row is
+        // needed, by nothing but `WITH` and `RETURN` — which only read the
+        // rows; see `bulk_create` for the shapes covered.
+        let bulk_done = !renamed
+            && rows.len() >= 2
+            && matches!(write_clauses.get(start), Some(Clause::Create(_)))
+            && write_clauses[start + 1..end].iter().all(|c| matches!(c, Clause::Return(_) | Clause::With { .. }))
+            && bulk_write_enabled()
+            && match write_clauses[start] {
+                Clause::Create(pats) => bulk_create(graph, gid, pats, &mut rows, params, &write_clauses[start + 1..]),
+                _ => false,
+            };
+        let first = if bulk_done { start + 1 } else { start };
         let mut kept = Vec::with_capacity(rows.len());
         'rows: for mut env in rows {
-            for clause in &per_row_clauses[start..end] {
+            for clause in &write_clauses[first..end] {
                 if renamed && matches!(clause, Clause::Set(items) | Clause::Remove(items)
                     if items.iter().all(|i| matches!(i, SetOp::Label { .. })))
                 {
@@ -694,15 +711,51 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
                             }
                         }
                     }
-                    _ => {}
+                    // Nothing is skipped silently any more (D42): a clause
+                    // this loop does not carry out is refused.
+                    other => error!("{} cannot follow a write clause here", clause_name(other)),
                 }
             }
             kept.push(env);
         }
-        if end == per_row_clauses.len() {
+        if end == write_clauses.len() {
             break;
         }
-        let Clause::With { proj, where_ } = per_row_clauses[end] else { unreachable!() };
+        if reading(&write_clauses[end]) {
+            // Cypher puts a WITH between an updating clause and a reading one
+            // (Neo4j: "WITH is required between CREATE and MATCH"); without
+            // one it is not clear which rows the read continues.
+            if let Some(prev) = end.checked_sub(1).map(|i| write_clauses[i]) {
+                if matches!(prev, Clause::Create(_) | Clause::Merge { .. } | Clause::Set(_)
+                    | Clause::Remove(_) | Clause::Delete { .. })
+                {
+                    error!(
+                        "WITH is required between {} and {}",
+                        clause_name(prev),
+                        clause_name(write_clauses[end])
+                    );
+                }
+            }
+            let stop = write_clauses[end..]
+                .iter()
+                .position(|c| !(reading(c) || matches!(c, Clause::With { .. })))
+                .map_or(write_clauses.len(), |i| end + i);
+            if stop == write_clauses.len() {
+                error!(
+                    "a query cannot end with {}: it must end with RETURN or a write clause",
+                    clause_name(write_clauses[stop - 1])
+                );
+            }
+            for env in kept.iter_mut() {
+                if !written.is_empty() {
+                    catch_up(env, &written);
+                }
+            }
+            rows = read_after_write(graph, &write_clauses[end..stop], &write_clauses[stop..], kept, params);
+            start = stop;
+            continue;
+        }
+        let Clause::With { proj, where_ } = write_clauses[end] else { unreachable!() };
         let mut with = project::Projector::new(proj);
         for env in kept.iter_mut() {
             if !written.is_empty() {
@@ -737,6 +790,141 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
         },
         None => Vec::new(),
     }
+}
+
+/// The clause's keyword, for messages.
+fn clause_name(c: &Clause) -> &'static str {
+    match c {
+        Clause::Match { optional: true, .. } => "OPTIONAL MATCH",
+        Clause::Match { .. } => "MATCH",
+        Clause::Unwind { .. } => "UNWIND",
+        Clause::With { .. } => "WITH",
+        Clause::Return(_) => "RETURN",
+        Clause::Create(_) => "CREATE",
+        Clause::Merge { .. } => "MERGE",
+        Clause::Set(_) => "SET",
+        Clause::Remove(_) => "REMOVE",
+        Clause::Delete { detach: true, .. } => "DETACH DELETE",
+        Clause::Delete { .. } => "DELETE",
+        Clause::Call { .. } => "CALL",
+        Clause::Ddl(_) => "a schema command",
+    }
+}
+
+/// Reading clauses that follow a write — `MATCH`, `OPTIONAL MATCH`,
+/// `UNWIND`, `CALL` and the `WITH`s among them — over the rows the clauses
+/// before produced (D42).
+///
+/// The rows go to the read compiler as a parameter, `UNWIND $__og_rows`, and
+/// each variable in scope comes out of it under its own name, as a value
+/// carried through `WITH` does in a read query. A node variable the clauses
+/// use in a pattern is then looked up by its id, like any node carried
+/// through a `WITH`; so the read is the read path's own SQL: the same
+/// row-level security, the same `OPTIONAL MATCH`, `WHERE` and `WITH`. A
+/// variable the clauses only pass on keeps the value it had.
+///
+/// It runs after the writes before it have run for every row, in the same
+/// transaction: SPI runs it under a new command id, so it sees them (and the
+/// rows they deleted are gone from it). Rows come out in the order they came
+/// in unless a `WITH` among the clauses orders them.
+fn read_after_write(
+    graph: &str,
+    clauses: &[&Clause],
+    rest: &[&Clause],
+    rows: Vec<eval::Env>,
+    params: &Value,
+) -> Vec<eval::Env> {
+    if rows.is_empty() {
+        return rows;
+    }
+    const ROWS: &str = "__og_rows";
+    const ROW: &str = "__og_r";
+    const ORD: &str = "__og_i";
+    let mut names: Vec<String> = Vec::new();
+    for env in &rows {
+        for k in env.keys() {
+            if !names.contains(k) {
+                names.push(k.clone());
+            }
+        }
+    }
+    names.sort();
+    let payload: Vec<Value> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(i, env)| {
+            let mut m: Map<String, Value> = env.into_iter().collect();
+            m.insert(ORD.into(), json!(i));
+            Value::Object(m)
+        })
+        .collect();
+    let mut p = match params {
+        Value::Object(m) => m.clone(),
+        _ => Map::new(),
+    };
+    p.insert(ROWS.into(), Value::Array(payload));
+    let p = Value::Object(p);
+
+    let mut c = compile::Compiler::new(graph);
+    let carry = Clause::With {
+        proj: Projection {
+            items: std::iter::once(ORD.to_string())
+                .chain(names)
+                .map(|k| ReturnItem { expr: Expr::Prop(Box::new(Expr::Var(ROW.into())), k.clone()), alias: Some(k) })
+                .collect(),
+            ..Default::default()
+        },
+        where_: None,
+    };
+    // A node the clauses after the read use only by its id (`… MATCH (m …)
+    // CREATE (n)-[:R]->(m)`) comes out as its id, not as JSON built for it.
+    let mut slim: Vec<String> = Vec::new();
+    let compiled = (|| -> Result<compile::Compiled, String> {
+        c.compile_unwind(&Expr::Param(ROWS.into()), ROW)?;
+        c.compile_read_clause(&carry)?;
+        for cl in clauses {
+            c.compile_read_clause(cl)?;
+        }
+        let vars = c.bound_vars();
+        let ordered = vars.iter().any(|v| v == ORD) && !clauses.iter().any(|c| matches!(c, Clause::With { .. }));
+        for v in &vars {
+            if matches!(c.binding(v), Some(compile::Bind::Node { .. })) && !clauses_read(rest, v) {
+                slim.push(v.clone());
+            }
+        }
+        let proj = Projection {
+            items: vars
+                .into_iter()
+                .map(|v| {
+                    let expr = if slim.contains(&v) {
+                        Expr::Func { name: "id".into(), args: vec![Expr::Var(v.clone())], distinct: false }
+                    } else {
+                        Expr::Var(v.clone())
+                    };
+                    ReturnItem { expr, alias: Some(v) }
+                })
+                .collect(),
+            order: if ordered { vec![OrderItem { expr: Expr::Var(ORD.into()), desc: false }] } else { Vec::new() },
+            ..Default::default()
+        };
+        c.build_select_pub(&proj)
+    })()
+    .unwrap_or_else(|e| error!("cypher error: {e}"));
+    exec_json(&compiled.sql, &p)
+        .into_iter()
+        .map(|row| match row {
+            Value::Object(m) => m
+                .into_iter()
+                .filter(|(k, _)| !k.starts_with("__og_"))
+                .map(|(k, v)| {
+                    // An OPTIONAL MATCH that found nothing: null, not {_id: null}.
+                    let v = if slim.contains(&k) && !v.is_null() { json!({ "_id": v }) } else { v };
+                    (k, v)
+                })
+                .collect(),
+            _ => HashMap::new(),
+        })
+        .collect()
 }
 
 /// An expression's value on the write path: a Cypher type error is raised
@@ -1046,7 +1234,10 @@ fn bulk_write_enabled() -> bool {
 /// Covered: a CREATE clause whose patterns are each either a single new node
 /// `(n:L {…})` — its variable unbound — or one relationship between two nodes
 /// already bound `(a)-[r:T {…}]->(b)` (bound by the read part or by an earlier
-/// node pattern of the same clause), followed by nothing but `RETURN`.
+/// node pattern of the same clause), followed by nothing but `WITH` and
+/// `RETURN` up to the point where every row is needed anyway (a reading
+/// clause, an aggregating WITH, the end — see `run_write`); `rest` is every
+/// clause after it, which decides whether the created entities are read back.
 /// Each pattern becomes one `storage::create_nodes_bulk` /
 /// `create_edges_bulk` call over all rows. Anything else — `MERGE`, `SET`
 /// after the CREATE, a path through a new node, a path variable, an endpoint
@@ -1065,7 +1256,7 @@ fn bulk_create(
     pats: &[Pattern],
     envs: &mut [eval::Env],
     params: &Value,
-    returns: bool,
+    rest: &[&Clause],
 ) -> bool {
     enum Step<'a> {
         Node(&'a NodePat),
@@ -1135,7 +1326,7 @@ fn bulk_create(
                 let payloads: Vec<Value> = envs.iter().map(|env| props_json(&np.props, env, params)).collect();
                 let ids = crate::storage::create_nodes_bulk(tid, label, payloads);
                 if let Some(v) = &np.var {
-                    bind_bulk(envs, v, &ids, returns, "og_node_json");
+                    bind_bulk(envs, v, &ids, clauses_read(rest, v), "og_node_json");
                 }
             }
             Step::Edge(a, r, b) => {
@@ -1154,7 +1345,7 @@ fn bulk_create(
                 let payloads: Vec<Value> = envs.iter().map(|env| props_json(&r.props, env, params)).collect();
                 let ids = crate::storage::create_edges_bulk(tid, &r.types[0], src, dst, payloads);
                 if let Some(v) = &r.var {
-                    bind_bulk(envs, v, &ids, returns, "og_edge_json");
+                    bind_bulk(envs, v, &ids, clauses_read(rest, v), "og_edge_json");
                 }
             }
         }
@@ -1168,8 +1359,83 @@ fn expr_mentions(e: &Expr, var: &str) -> bool {
     format!("{e:?}").contains(&format!("Var({var:?})"))
 }
 
+/// Does `e` mention `var` in any way — as a variable, as the subject of a map
+/// projection, or inside a pattern? Conservative, from the debug form.
+fn mentions(e: &Expr, var: &str) -> bool {
+    let d = format!("{e:?}");
+    d.contains(&format!("Var({var:?})"))
+        || d.contains(&format!("var: {var:?}"))
+        || d.contains(&format!("var: Some({var:?})"))
+}
+
+/// Could `clauses` — everything after the point where `var` was bound — read
+/// more of the entity `var` names than its id? When not, the write path binds
+/// it to `{_id}` only and skips building its JSON (D42; the same rule decides
+/// whether a bulk CREATE reads its nodes back).
+///
+/// Only the id is read where the variable is an endpoint of a relationship a
+/// CREATE makes, a node of a MATCH pattern (matched again by its id, its
+/// properties then read from the table), or an item a WITH passes on under
+/// its own name; a WITH that does not pass it on ends its scope. Anything
+/// else that mentions it — an expression, RETURN, SET, MERGE, DELETE, `*` —
+/// counts as reading it.
+fn clauses_read(clauses: &[&Clause], var: &str) -> bool {
+    let in_expr = |e: &Expr| mentions(e, var);
+    let in_props = |props: &[(String, Expr)]| props.iter().any(|(_, e)| in_expr(e));
+    let in_pattern = |p: &Pattern| {
+        p.path_var.as_deref() == Some(var)
+            || p.elems.iter().any(|el| match el {
+                PatElem::Node(n) => in_props(&n.props),
+                PatElem::Rel(r) => r.var.as_deref() == Some(var) || in_props(&r.props),
+            })
+    };
+    for c in clauses {
+        match c {
+            Clause::Create(pats) => {
+                if pats.iter().any(|p| in_pattern(p)) {
+                    return true;
+                }
+            }
+            Clause::Match { patterns, where_, .. } => {
+                if patterns.iter().any(|p| in_pattern(p)) || where_.as_ref().is_some_and(|w| in_expr(w)) {
+                    return true;
+                }
+            }
+            Clause::With { proj, where_ } => {
+                let mut passed = false;
+                for i in &proj.items {
+                    match &i.expr {
+                        Expr::Star => return true,
+                        Expr::Var(v) if v == var && i.alias.as_deref().unwrap_or(v) == var => passed = true,
+                        e if in_expr(e) => return true,
+                        _ => {}
+                    }
+                }
+                let modifiers = proj.order.iter().map(|o| &o.expr).chain(&proj.skip).chain(&proj.limit).chain(where_);
+                if modifiers.into_iter().any(|e| in_expr(e)) {
+                    return true;
+                }
+                if !passed {
+                    return false;
+                }
+            }
+            other => {
+                let d = format!("{other:?}");
+                if d.contains("Star")
+                    || d.contains(&format!("Var({var:?})"))
+                    || d.contains(&format!("var: {var:?}"))
+                    || d.contains(&format!("var: Some({var:?})"))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Bind `var` to the created ids in every row: the full JSON (one query for
-/// all rows) when a `RETURN` will read it, otherwise only the id a later
+/// all rows) when a later clause will read it, otherwise only the id a later
 /// pattern needs.
 fn bind_bulk(envs: &mut [eval::Env], var: &str, ids: &[i64], full: bool, json_fn: &str) {
     let values: Vec<Value> = if full {

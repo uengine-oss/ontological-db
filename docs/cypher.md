@@ -178,14 +178,30 @@ SET n.y = 2` sets `x` on every node and `y` on one. (Before 2026-12-14 these
 modifiers were ignored after a write, an aggregate ignored the grouping keys,
 and `sum` of integers was a float.) A `WITH` without aggregates or modifiers
 applies row by row, so each row still sees the writes of the rows before it.
+A reading clause after a write — `MATCH`, `OPTIONAL MATCH`, `UNWIND`, `CALL`,
+and the `WITH`s between them — runs once, after the writes before it have run
+for every row, as the read path's SQL over all those rows: `CREATE (n:Y) WITH n
+MATCH (m:Z) CREATE (n)-[:R]->(m)` gives one row per Z, and so does the import
+shape `UNWIND $rows AS r CREATE (n:T {…}) WITH n, r MATCH (m:U {id: r.u})
+CREATE (n)-[:R]->(m)` (a row whose MATCH finds nothing goes no further; its
+`n` was created). The read sees the statement's own writes (created, changed
+and deleted entities), under the same row-level security as any read; a node
+variable used in its patterns is looked up again by id, a variable it only
+passes on keeps its value. Cypher's rules are enforced: a `WITH` is required
+between a write clause and a reading clause, a query cannot end with a reading
+clause, `RETURN` must be the last clause, and a schema command cannot follow a
+write. A `CALL` before the first write clause (`CALL db.labels() YIELD label
+CREATE …`) runs the same way. (Before 2026-12-14 these clauses were skipped
+without an error, so their variables were null.)
 
 **Bulk creation.** `UNWIND $rows AS r CREATE (n:L {…})` and
 `UNWIND $rows AS r MATCH (a …), (b …) CREATE (a)-[:T {…}]->(b)` are written
 set-based: one id range, one insert per table and one adjacency write per
 `(node, type, direction)` for the whole batch, and the type decision (below)
-made once over all rows. Covered: a single `CREATE` clause whose patterns are
-new single nodes or one relationship between already-bound nodes, optionally
-followed by `RETURN`. Anything else (`MERGE`, `SET` after the `CREATE`, a path
+made once over all rows. Covered: a `CREATE` clause whose patterns are
+new single nodes or one relationship between already-bound nodes, followed by
+nothing but `WITH` and `RETURN` up to the next reading clause, aggregating
+`WITH` or the end — so both `CREATE`s of the import shape above qualify. Anything else (`MERGE`, `SET` after the `CREATE`, a path
 through a new node, `OPTIONAL MATCH` endpoints) runs row by row as before; so
 does every write under `SET og.bulk_write = off`. Constraints, privileges, RLS,
 temporal columns and `og_cypher_stats()` counters behave the same either way,

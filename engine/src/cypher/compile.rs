@@ -1244,6 +1244,21 @@ impl Compiler {
         self.build_select(proj)
     }
 
+    /// One read clause, as a read query compiles it — for the write path,
+    /// which runs the `MATCH` / `OPTIONAL MATCH` / `UNWIND` / `CALL` / `WITH`
+    /// that follow a write over the rows the write produced (D42).
+    pub fn compile_read_clause(&mut self, clause: &Clause) -> CResult<()> {
+        match clause {
+            Clause::Match { patterns, optional, where_ } => {
+                self.compile_match(patterns, *optional, where_.as_ref())
+            }
+            Clause::Unwind { expr, alias } => self.compile_unwind(expr, alias),
+            Clause::Call { name, args, yields } => self.compile_call(name, args, yields),
+            Clause::With { proj, where_ } => self.compile_with(proj, where_.as_ref()),
+            _ => Err("only a reading clause can be compiled here".into()),
+        }
+    }
+
     // ----------------------------------------------------------------------
     // Read query compilation
     // ----------------------------------------------------------------------
