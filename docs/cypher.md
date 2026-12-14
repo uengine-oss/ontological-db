@@ -50,7 +50,18 @@ p = (a)-[:KNOWS]->(b)        -- path variable
 ```
 
 A label matches the type **and all of its subtypes**. That is resolved once at
-compile time through the interval index, so it costs nothing per row.
+compile time through the interval index, so it costs nothing per row. The same
+holds for a label as a predicate — `WHERE n:Label`, `n:A OR n:B`, `RETURN
+n:Label`, in `CASE`, after `WITH`: it compiles to `type_id = ANY(<the type and
+its subtypes>)`. For a type with up to 16 types below it (itself included), a
+node's `_type`, `labels(n)` of a labelled node or of one carried through
+`WITH`, and `type(r)` of a typed relationship are constants on the type id too.
+(Before 2026-12-14 each was a catalog query per row: `og_is_subtype` about
+50 µs, `labels()` 60 µs, `_type` 2 µs.) The lists are part of the schema
+version the compiled SQL is cached under, so a new subtype, a renamed type or
+a new parent is seen by the next run of the same query. `labels(n)` lists the type and its
+supertypes in ascending type id, that is in creation order, root first (before
+2026-12-14 a chain of about 30 came in an arbitrary hash order).
 
 An unlabelled node (`(a)`) matches every node stored in the graph's own tables
 — not mapped or virtual types, which register no node ids. It compiles to one
@@ -573,7 +584,11 @@ A node the role cannot see is gone from every place a query could meet it:
 - a node matched again after `WITH` (or from an `_id` in `UNWIND`) is looked
   up in this graph's nodes and checked the same way, so a role needs rights on
   this graph only (before 2026-12-14 it could fail with "permission denied"
-  on another graph's table);
+  on another graph's table). A node that a pattern of the same statement
+  bound and `WITH` carried (`MATCH (p:P) WITH p MATCH (p)-[:K]->(m)`) is not
+  looked up again: the role was shown it by the same policies in the same
+  statement, so its `_id` is used as it is. An `_id` from a parameter, an
+  `UNWIND`ed list or a procedure is always looked up;
 - `OPTIONAL MATCH` gives one null row only when nothing visible matches, so a
   node with 2 visible and 3 hidden neighbours gives 2 rows and one with only
   hidden neighbours gives 1 — the answers of the graph without those nodes

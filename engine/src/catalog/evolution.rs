@@ -643,18 +643,23 @@ fn role_of(rid: i32, role: &str) -> (i32, i32) {
 fn role_violations(rid: i32, ordinal: i32, role_id: i32, player: i32) -> (i64, Vec<i64>) {
     let subs = labeling::og_subtypes(rid);
     let list = subs.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
+    // The player's type and its subtypes, listed once rather than tested per
+    // edge with `og_is_subtype` (a catalog query each, E44). Read in this
+    // transaction just before the scan, so it sees the same hierarchy the
+    // per-row test did.
+    let players = labeling::og_subtypes(player).iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
     let sql = match ordinal {
         0 | 1 => {
             let end = if ordinal == 0 { "src" } else { "dst" };
             format!(
                 "SELECT e.id FROM og_data.og_edge e
                   WHERE e.type_id = ANY(ARRAY[{list}]::int4[])
-                    AND NOT og_is_subtype(og_id_type(e.{end}), {player})"
+                    AND NOT og_id_type(e.{end}) = ANY('{{{players}}}'::int4[])"
             )
         }
         _ => format!(
             "SELECT rp.edge_id FROM og_data.og_role_player rp
-              WHERE rp.role_id = {role_id} AND NOT og_is_subtype(og_id_type(rp.player_id), {player})"
+              WHERE rp.role_id = {role_id} AND NOT og_id_type(rp.player_id) = ANY('{{{players}}}'::int4[])"
         ),
     };
     let n = count(&format!("SELECT count(*) FROM ({sql}) v"));

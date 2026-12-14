@@ -206,10 +206,19 @@ SELECT og_disable_rls('h', 'R');
 \echo '=== a labelled re-match lists the subtypes when compiled; a new subtype recompiles ==='
 SELECT pg_temp.expect('labelled re-match before the subtype',
        pg_temp.rows('full', 'MATCH (p) WITH p MATCH (p:P) RETURN count(*) AS n'), '{"n": 6}');
+-- The label predicate lists the subtypes too (D43).
+SELECT pg_temp.expect('label predicate after WITH before the subtype',
+       pg_temp.rows('full', 'MATCH (p) WITH p WHERE p:P RETURN count(*) AS n'), '{"n": 6}');
+SELECT pg_temp.expect('label predicate before the subtype',
+       pg_temp.rows('full', 'MATCH (p) RETURN count(CASE WHEN p:P THEN 1 END) AS n'), '{"n": 6}');
 SELECT og_create_type('full', 'SubP', 'entity', ARRAY['P']);
 SELECT og_cypher('full', $$CREATE (:SubP {name: 's1', x: 1}) RETURN 1$$);
 SELECT pg_temp.expect('labelled re-match sees the new subtype',
        pg_temp.rows('full', 'MATCH (p) WITH p MATCH (p:P) RETURN count(*) AS n'), '{"n": 7}');
+SELECT pg_temp.expect('label predicate after WITH sees the new subtype',
+       pg_temp.rows('full', 'MATCH (p) WITH p WHERE p:P RETURN count(*) AS n'), '{"n": 7}');
+SELECT pg_temp.expect('label predicate sees the new subtype',
+       pg_temp.rows('full', 'MATCH (p) RETURN count(CASE WHEN p:P THEN 1 END) AS n'), '{"n": 7}');
 SELECT pg_temp.expect('labelled re-match, WHERE, subtype',
        pg_temp.rows('full', 'MATCH (p) WITH p MATCH (p:P) WHERE p.x = 1 RETURN p.name AS p'),
        '{"p": "a"} | {"p": "b"} | {"p": "h1"} | {"p": "s1"}');

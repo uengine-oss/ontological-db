@@ -183,6 +183,10 @@ pub struct Compiler {
     /// The type each node alias was bound to — a virtual relationship joins on
     /// the endpoints' columns, so it has to know whose columns they are.
     alias_tid: HashMap<String, Option<i32>>,
+    /// `WITH` columns (by their SQL) that carry a node a pattern of this
+    /// statement bound: its `_id` is a node of this graph the role was shown
+    /// — see `bind_node`.
+    carried_nodes: std::collections::HashSet<String>,
     /// Node storage tables of this graph that have row-level security on,
     /// looked up once per compile. See [`Compiler::visible`].
     rls_nodes: Option<Vec<(i32, String)>>,
@@ -309,6 +313,7 @@ impl Compiler {
             optional: None,
             reachability_only: false,
             alias_tid: HashMap::new(),
+            carried_nodes: Default::default(),
             rls_nodes: None,
             unwind_params: HashMap::new(),
             max_var_length: crate::cypher::max_var_length(),
@@ -1377,6 +1382,23 @@ impl Compiler {
         } else {
             proj.items.iter().map(|i| self.carried_type(&i.expr)).collect()
         };
+        // Which columns are a node this statement's patterns bound (directly,
+        // or carried through an earlier WITH) — see `bind_node`.
+        let nodes: Vec<bool> = if carried.is_empty() {
+            Vec::new()
+        } else {
+            proj.items
+                .iter()
+                .map(|i| match &i.expr {
+                    Expr::Var(v) => match self.binds.get(v) {
+                        Some(Bind::Node { .. }) => true,
+                        Some(Bind::Scalar { sql }) => self.carried_nodes.contains(sql),
+                        _ => false,
+                    },
+                    _ => false,
+                })
+                .collect()
+        };
 
         // Names the segment exported, in the order the SELECT produced them.
         let cols: Vec<String> = inner.columns.clone();
@@ -1396,6 +1418,9 @@ impl Compiler {
             if let Some(t) = t {
                 self.sql_typed_scalars.insert(format!("{alias}.{q}"), Some(*t));
             }
+        }
+        for (q, _) in quoted.iter().zip(&nodes).filter(|(_, n)| **n) {
+            self.carried_nodes.insert(format!("{alias}.{q}"));
         }
 
         // `WITH … WHERE` filters what the horizon produced, so it is compiled
@@ -1939,14 +1964,33 @@ impl Compiler {
                 // under `og_node`'s row-level policy it could not be an index
                 // condition and each probe was a scan of `og_node` (minutes
                 // for 20,000 rows). `_n.id = _k.id` is.
-                let rel = format!(
-                    "(SELECT _n.* FROM (SELECT (({sql}) ->> '_id')::int8 AS id OFFSET 0) _k \
-                      JOIN og_data.og_node _n ON _n.id = _k.id \
-                      JOIN og_catalog.type _t ON _t.type_id = _n.type_id \
-                      WHERE _t.graph_id = {} \
-                      OFFSET 0) {alias}",
-                    self.gid
-                );
+                //
+                // A column a WITH of this statement filled from a node a
+                // pattern bound needs no lookup at all: that node is in this
+                // graph, and visible to the role — its row came through the
+                // same policies, in the same statement and snapshot, and its
+                // properties are already in the row. The lookup would answer
+                // what is known, at 1 µs a row (4 µs under `og_node`'s
+                // policy). The type is the identifier's (`id::id_type`, a
+                // node cannot change type). A null node (an OPTIONAL MATCH
+                // that found nothing) still gives no row.
+                let rel = if self.carried_nodes.contains(&sql) {
+                    format!(
+                        "(SELECT _k.id, {} AS type_id \
+                          FROM (SELECT (({sql}) ->> '_id')::int8 AS id OFFSET 0) _k \
+                          WHERE _k.id IS NOT NULL) {alias}",
+                        types::id_type_sql("_k.id")
+                    )
+                } else {
+                    format!(
+                        "(SELECT _n.* FROM (SELECT (({sql}) ->> '_id')::int8 AS id OFFSET 0) _k \
+                          JOIN og_data.og_node _n ON _n.id = _k.id \
+                          JOIN og_catalog.type _t ON _t.type_id = _n.type_id \
+                          WHERE _t.graph_id = {} \
+                          OFFSET 0) {alias}",
+                        self.gid
+                    )
+                };
                 let ahead = self.optional.as_ref().and_then(|s| s.joins.iter().map(|(_, i)| *i).min());
                 if self.from.is_empty() {
                     self.from.push(rel);
@@ -2735,7 +2779,7 @@ impl Compiler {
                 let props = self.type_props(t);
                 let mut pairs = vec![
                     format!("'_id', {alias}.id"),
-                    format!("'_type', og_type_name({alias}.type_id)"),
+                    format!("'_type', {}", type_name_sql(&format!("{alias}.type_id"), t)),
                 ];
                 for (name, (col, _)) in props.iter() {
                     pairs.push(format!("{}, to_jsonb({alias}.{col})", sql_str(name)));
@@ -2768,7 +2812,7 @@ impl Compiler {
         let props = self.type_props(tid);
         let mut pairs = vec![
             format!("'_id', {alias}.id"),
-            format!("'_type', og_type_name({alias}.type_id)"),
+            format!("'_type', {}", type_name_sql(&format!("{alias}.type_id"), tid)),
             format!("'_src', {alias}.src"),
             format!("'_dst', {alias}.dst"),
         ];
@@ -2891,6 +2935,11 @@ impl Compiler {
                 // join alias; resolve its type through the node table then.
                 let type_id = match self.binds.get(v).cloned() {
                     Some(Bind::Node { alias, .. }) => format!("{alias}.type_id"),
+                    // A node this statement bound: its type is its id's (see
+                    // `bind_node`).
+                    Some(Bind::Scalar { sql }) if self.carried_nodes.contains(&sql) => {
+                        types::id_type_sql(&format!("(({sql}) ->> '_id')::int8"))
+                    }
                     Some(Bind::Scalar { sql }) => format!(
                         "(SELECT _lp.type_id FROM og_data.og_node _lp \
                           WHERE _lp.id = (({sql}) ->> '_id')::int8)"
@@ -2900,7 +2949,20 @@ impl Compiler {
                 let (want, matchable) = self.resolve_label_match(labels)?;
                 match (matchable, want) {
                     (false, _) => "false".to_string(),
-                    (true, Some(w)) => format!("og_is_subtype({type_id}, {w})"),
+                    // The type and its subtypes, listed now rather than asked
+                    // of the catalog per row with `og_is_subtype` (about 50 µs
+                    // a call, E44). The hierarchy is part of the schema
+                    // version the compiled SQL is cached under. Null in, null
+                    // out, as before.
+                    (true, Some(w)) => {
+                        let ids = crate::catalog::labeling::og_subtypes(w);
+                        if ids.is_empty() {
+                            format!("(CASE WHEN {type_id} IS NULL THEN NULL ELSE false END)")
+                        } else {
+                            let list = ids.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
+                            format!("({type_id} = ANY('{{{list}}}'::int4[]))")
+                        }
+                    }
                     (true, None) => "true".to_string(),
                 }
             }
@@ -4016,17 +4078,36 @@ impl Compiler {
                 // constants here — a CASE on the type id instead of a
                 // catalog walk per row (about 60µs a row, D31). Any other
                 // type id (none expected) still takes the per-row walk.
-                if let Some(Bind::Node { tid: None, .. }) = self.binds.get(v) {
+                // So is a node carried through WITH (E44): its type id is
+                // its identifier's, one of the same stored types.
+                if let Some(Bind::Node { tid: None, .. } | Bind::Scalar { .. }) = self.binds.get(v) {
                     let types = self.stored_node_types();
                     if !types.is_empty() {
                         if schema_changed_in_this_transaction(self.gid) {
                             views::mark_uncacheable();
                         }
+                        let mut known: HashMap<i32, Option<String>> =
+                            types.iter().map(|t| (t.tid, Some(t.name.clone()))).collect();
                         let arms: Vec<String> = types
                             .iter()
-                            .map(|t| format!("WHEN {} THEN {}", t.tid, type_labels_json(t.tid)))
+                            .map(|t| format!("WHEN {} THEN {}", t.tid, type_labels_json_in(t.tid, &mut known)))
                             .collect();
                         return Ok(format!("(CASE {tid} {} ELSE {per_row} END)", arms.join(" ")));
+                    }
+                }
+                // A labelled binding is its type or one of its subtypes: the
+                // same constants, for a hierarchy of up to 16 types (E44).
+                if let Some(Bind::Node { tid: Some(t), .. }) = self.binds.get(v) {
+                    if let Some(subs) = crate::catalog::labeling::subtype_names(*t, 16) {
+                        if !subs.is_empty() {
+                            let mut known: HashMap<i32, Option<String>> =
+                                subs.iter().map(|(s, n)| (*s, Some(n.clone()))).collect();
+                            let arms: Vec<String> = subs
+                                .iter()
+                                .map(|(s, _)| format!("WHEN {s} THEN {}", type_labels_json_in(*s, &mut known)))
+                                .collect();
+                            return Ok(format!("(CASE {tid} {} ELSE {per_row} END)", arms.join(" ")));
+                        }
                     }
                 }
                 per_row
@@ -4036,7 +4117,12 @@ impl Compiler {
                     return Err("type() expects a pattern variable".into());
                 };
                 let tid = self.type_id_sql(v, "type")?;
-                format!("og_type_name({tid})")
+                match self.binds.get(v) {
+                    // A typed relationship: its type and subtypes' names as
+                    // constants, not a catalog lookup per row (E44).
+                    Some(Bind::Rel { alias: Some(_), tid: Some(t), .. }) => type_name_sql(&tid, *t),
+                    _ => format!("og_type_name({tid})"),
+                }
             }
             "toupper" | "upper" => format!("upper(({})::text)", a[0]),
             "tolower" | "lower" => format!("lower(({})::text)", a[0]),
@@ -4315,12 +4401,54 @@ fn id_pinned_vars(e: &Expr) -> Vec<String> {
     out
 }
 
+/// The name of the type in `col`, an element bound to type `tid` — so of
+/// `tid` or one of its subtypes. Those names are written in as constants, a
+/// CASE on the type id, instead of `og_type_name` per row (about 2 µs a row,
+/// a third of what `WITH n` costs a row, E44); a deep hierarchy (more than
+/// 16 types) and a type the CASE does not list still ask the catalog.
+fn type_name_sql(col: &str, tid: i32) -> String {
+    let per_row = format!("og_type_name({col})");
+    match crate::catalog::labeling::subtype_names(tid, 16) {
+        Some(names) if !names.is_empty() => {
+            let arms: Vec<String> =
+                names.iter().map(|(t, n)| format!("WHEN {t} THEN {}", sql_str(n))).collect();
+            format!("(CASE {col} {} ELSE {per_row} END)", arms.join(" "))
+        }
+        _ => per_row,
+    }
+}
+
 /// `labels(n)` for a node of type `tid`, as the per-row expression computes
 /// it: the names of `og_supertypes(tid)`, in that order.
 fn type_labels_json(tid: i32) -> String {
-    let names: Vec<serde_json::Value> = crate::catalog::labeling::og_supertypes(tid)
+    type_labels_json_in(tid, &mut HashMap::new())
+}
+
+/// [`type_labels_json`], with the type names already looked up in `known`.
+fn type_labels_json_in(tid: i32, known: &mut HashMap<i32, Option<String>>) -> String {
+    let sups = crate::catalog::labeling::og_supertypes(tid);
+    // The names not known yet, in one query rather than one per type.
+    let missing: Vec<i32> = sups.iter().copied().filter(|t| !known.contains_key(t)).collect();
+    if missing.len() > 1 {
+        let found: Vec<(i32, String)> = pgrx::spi::Spi::connect(|client| {
+            client
+                .select(
+                    "SELECT type_id, name FROM og_catalog.type WHERE type_id = ANY($1)",
+                    None,
+                    &[missing.clone().into()],
+                )
+                .map(|rows| {
+                    rows.filter_map(|r| Some((r.get::<i32>(1).ok()??, r.get::<String>(2).ok()??))).collect()
+                })
+                .unwrap_or_default()
+        });
+        for t in &missing {
+            known.insert(*t, found.iter().find(|(f, _)| f == t).map(|(_, n)| n.clone()));
+        }
+    }
+    let names: Vec<serde_json::Value> = sups
         .into_iter()
-        .map(|t| match types::try_type_name(t) {
+        .map(|t| match known.entry(t).or_insert_with(|| types::try_type_name(t)).clone() {
             Some(n) => serde_json::Value::String(n),
             None => serde_json::Value::Null,
         })
