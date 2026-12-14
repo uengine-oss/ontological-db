@@ -347,8 +347,9 @@ fn exec_json_owned(sql: &str, params: Value) -> Vec<Value> {
 
 fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
     // Label answers are kept for one statement only: the hierarchy can change
-    // between statements, never inside one but by a schema command.
-    eval::clear_label_cache();
+    // between statements, never inside one but by a schema command. So are
+    // role checks and `SET n:Label` answers (D44); see `statement_scope`.
+    let _scope = crate::storage::statement_scope();
     // Schema commands stand alone — Cypher does not let them share a statement
     // with a pattern, so they are handled before any binding work.
     if let Some(Clause::Ddl(stmt)) = q.clauses.first() {
@@ -356,7 +357,7 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
             error!("a schema command cannot be combined with other clauses");
         }
         let out = crate::compat::ddl::run(graph, stmt, params);
-        eval::clear_label_cache();
+        crate::storage::forget_statement_answers();
         return out;
     }
 
@@ -2050,18 +2051,13 @@ fn apply_set(items: &[SetOp], env: &mut eval::Env, params: &Value, written: &mut
                     error!("SET/REMOVE refers to unbound variable '{var}'");
                 };
                 let Some(id) = entity.get("_id").and_then(|x| x.as_i64()) else { continue };
-                let tid = crate::id::id_type(id);
-                let gid = crate::spiu::one::<i32>(
-                    "SELECT graph_id FROM og_catalog.type WHERE type_id = $1",
-                    &[tid.into()],
-                )
-                .ok()
-                .flatten()
-                .unwrap_or(0);
 
                 for l in labels {
-                    let already = crate::catalog::types::try_type_id(gid, l)
-                        .is_some_and(|want| crate::catalog::labeling::og_is_subtype(tid, want));
+                    // The node's type is the label's type of its graph, or a
+                    // subtype of it: the `n:Label` answer, kept per (type,
+                    // label) for the statement (D44: three catalog queries
+                    // per row).
+                    let already = eval::has_labels(id, std::slice::from_ref(l)).unwrap_or_else(|e| error!("{e}"));
                     if already {
                         continue;
                     }

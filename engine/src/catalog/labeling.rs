@@ -247,6 +247,8 @@ pub fn record_schema_version(graph_id: i32, description: &str) {
         &[graph_id.into(), description.into()],
     )
     .expect("failed to bump schema version");
+    // Answers a write statement kept about the hierarchy and roles (D44).
+    crate::storage::forget_statement_answers();
 }
 
 // --------------------------------------------------------------------------

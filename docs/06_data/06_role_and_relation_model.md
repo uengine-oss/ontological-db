@@ -120,6 +120,9 @@ fn validate_roles(tid: i32, rel_type: &str, src: i64, dst: i64) {
   → [`02_identifier_encoding.md`](02_identifier_encoding.md)의 이득이 여기서 실현된다.
 - 서브타입 판정은 `og_is_subtype()` = 구간 범위 비교 한 번
   (`engine/src/catalog/labeling.rs:232-244`).
+- Cypher 쓰기 문장 안에서는 (관계 타입, 시작 타입, 끝 타입) 조합마다 한 번만 검사하고, 통과한 조합을
+  문장이 끝날 때까지 기억한다(D44, `storage::statement_scope`). 문장 안의 스키마 변경은 기억을 지운다.
+  SQL에서 부른 `og_create_edge()`는 호출마다 검사한다.
 
 ### n항 참여자 추가 시
 

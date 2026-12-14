@@ -210,6 +210,16 @@ query's (per graph, clauses and schema version), so the import shape above
 takes no longer as one statement than as two (`CREATE` the nodes, then `MATCH`
 both ends and `CREATE` the relationships).
 
+Answers that depend only on types are asked once per write statement, not per
+row: whether a node's type carries a label (`SET n:L`, `REMOVE n:L`, `n:L` in
+an expression after a write) and whether a relationship's endpoint types are
+the role players its type declares. A schema change inside the statement —
+a label set that places a declared type under a new parent, say — forgets
+them; a role or hierarchy change in another statement is always seen.
+`og_create_edge()` called from SQL checks the roles on every call. (Before
+2026-12-14, 20,000 `SET n:L` took 0.7 s rather than 0.07 s, and a label check
+asked before such a change inside the statement kept its old answer.)
+
 **Bulk creation.** `UNWIND $rows AS r CREATE (n:L {…})` and
 `UNWIND $rows AS r MATCH (a …), (b …) CREATE (a)-[:T {…}]->(b)` are written
 set-based: one id range, one insert per table and one adjacency write per

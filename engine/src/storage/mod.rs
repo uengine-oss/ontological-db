@@ -1286,8 +1286,68 @@ pub fn create_edges_bulk(tid: i32, rel_type: &str, src: Vec<i64>, dst: Vec<i64>,
     ids
 }
 
+thread_local! {
+    /// How many Cypher write statements are running on this backend (see
+    /// [`statement_scope`]); the caches below are used only while it is not 0.
+    static SCOPE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The top-level statement the scope was taken in: should a scope ever
+    /// outlive its statement without being dropped, nothing kept is used.
+    static SCOPE_STMT: std::cell::Cell<i64> = const { std::cell::Cell::new(i64::MIN) };
+    /// (relation type, source type, target type) whose role player types
+    /// passed `validate_roles` in the running statement. Only passes are kept:
+    /// a failure raises and ends the statement.
+    static ROLES_OK: std::cell::RefCell<std::collections::HashSet<(i32, i32, i32)>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+/// While the returned guard lives, catalog answers that depend only on type
+/// ids (the role check of a relation's endpoint types) are kept, so a write
+/// statement asks each once rather than once per row (D44). Taken by the Cypher
+/// write path for one statement; dropped — also when the statement fails — at
+/// its end. Outside it (`og_create_edge` called from SQL, row by row in its own
+/// statements) nothing is kept: a role or hierarchy change between two calls
+/// is seen. A schema change inside the statement forgets what was kept
+/// (`forget_statement_answers`, from `record_schema_version`).
+pub fn statement_scope() -> StatementScope {
+    SCOPE_DEPTH.with(|d| d.set(d.get() + 1));
+    SCOPE_STMT.with(|s| s.set(unsafe { pg_sys::GetCurrentStatementStartTimestamp() }));
+    forget_statement_answers();
+    StatementScope(())
+}
+
+pub struct StatementScope(());
+
+impl Drop for StatementScope {
+    fn drop(&mut self) {
+        SCOPE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        forget_statement_answers();
+    }
+}
+
+/// Forget every answer kept for the running statement: the role checks here
+/// and the write path's label answers (`cypher::eval`).
+pub fn forget_statement_answers() {
+    ROLES_OK.with(|c| c.borrow_mut().clear());
+    crate::cypher::eval::clear_label_cache();
+}
+
 /// Enforce role player types declared on the relation — spec 002 FR-017.
+/// Within a Cypher write statement each (relation type, endpoint types) is
+/// checked once (`statement_scope`).
 fn validate_roles(tid: i32, rel_type: &str, src: i64, dst: i64) {
+    let key = (tid, id::id_type(src), id::id_type(dst));
+    let scoped = SCOPE_DEPTH.with(|d| d.get() > 0)
+        && SCOPE_STMT.with(|s| s.get()) == unsafe { pg_sys::GetCurrentStatementStartTimestamp() };
+    if scoped && ROLES_OK.with(|c| c.borrow().contains(&key)) {
+        return;
+    }
+    validate_roles_uncached(tid, rel_type, src, dst);
+    if scoped {
+        ROLES_OK.with(|c| c.borrow_mut().insert(key));
+    }
+}
+
+fn validate_roles_uncached(tid: i32, rel_type: &str, src: i64, dst: i64) {
     let roles: Vec<(String, i32, i32)> = Spi::connect(|client| {
         client
             .select(

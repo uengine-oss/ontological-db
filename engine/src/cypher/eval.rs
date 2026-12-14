@@ -515,7 +515,7 @@ pub fn clear_label_cache() {
 /// Whether the node `id` carries every label in `labels` (its type is each
 /// label's type or a subtype of it), in the node's own graph. One catalog
 /// query per (type, labels) per statement.
-fn has_labels(id: i64, labels: &[String]) -> Result<bool, String> {
+pub(crate) fn has_labels(id: i64, labels: &[String]) -> Result<bool, String> {
     let tid = ((id >> 36) & 262143) as i32;
     let mut want: Vec<String> = labels.to_vec();
     want.sort();
