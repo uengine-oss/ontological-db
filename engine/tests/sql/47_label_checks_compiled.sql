@@ -211,7 +211,15 @@ SELECT pg_temp.expect('write path, subtype labels',
        '{"a": false, "d": false, "n": "r1", "p": false, "dp": false} | '
        '{"a": true, "d": false, "n": "a1", "p": false, "dp": false} | {"a": true, "d": true, "n": "d1", "p": false, "dp": false} | '
        '{"a": true, "d": true, "n": "k1", "p": false, "dp": false} | {"a": true, "d": true, "n": "p1", "p": true, "dp": true}');
-SELECT og_cypher('lb', $$MATCH (n) WHERE n.seen = 1 REMOVE n.seen$$);
+-- labels() on the write path lists the supertypes too, as the read path does
+-- (it was the concrete type alone: p1 was ["Puppy"]).
+SELECT pg_temp.expect('write path labels() = read path labels()',
+       pg_temp.rows($$MATCH (n) WHERE n.name IN ['a1', 'd1', 'p1', 'k1', 'r1'] SET n.seen = 2
+                      RETURN n.name AS n, labels(n) AS l ORDER BY n$$),
+       pg_temp.rows($$MATCH (n) WHERE n.name IN ['a1', 'd1', 'p1', 'k1', 'r1'] RETURN n.name AS n, labels(n) AS l ORDER BY n$$));
+SELECT pg_temp.expect('write path labels() of a subtype',
+       pg_temp.rows($$MATCH (n {name: 'p1'}) SET n.seen = 3 RETURN size(labels(n)) AS c$$), '{"c": 4}');
+SELECT og_cypher('lb', $$MATCH (n) WHERE n.seen IS NOT NULL REMOVE n.seen$$);
 SELECT og_create_type('lb', 'Malamute', 'entity', ARRAY['Husky']);
 SELECT pg_temp.expect('write path, subtype made between statements',
        pg_temp.rows($$CREATE (m:Malamute {name: 'm1'}) RETURN m:Dog AS d, m:Husky AS h, m:Cat AS c$$),

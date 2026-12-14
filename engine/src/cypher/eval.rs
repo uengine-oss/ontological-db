@@ -507,9 +507,35 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
+thread_local! {
+    /// node type -> its labels() list, for the statement being run; emptied
+    /// with LABEL_CACHE.
+    static LABELS_OF: std::cell::RefCell<std::collections::HashMap<i32, Value>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// labels() of the node `id`: its type and supertypes, in the order and form
+/// the read path writes (og_supertypes, og_type_name).
+fn node_labels(id: i64) -> Result<Value, String> {
+    let tid = ((id >> 36) & 262143) as i32;
+    if let Some(v) = LABELS_OF.with(|c| c.borrow().get(&tid).cloned()) {
+        return Ok(v);
+    }
+    let v = crate::spiu::one::<pgrx::JsonB>(
+        "SELECT to_jsonb(ARRAY(SELECT og_type_name(t) FROM unnest(og_supertypes($1)) AS t))",
+        &[tid.into()],
+    )
+    .map_err(|e| format!("labels() failed: {e}"))?
+    .map(|j| j.0)
+    .unwrap_or(Value::Null);
+    LABELS_OF.with(|c| c.borrow_mut().insert(tid, v.clone()));
+    Ok(v)
+}
+
 /// Forget the label answers of the last statement.
 pub fn clear_label_cache() {
     LABEL_CACHE.with(|c| c.borrow_mut().clear());
+    LABELS_OF.with(|c| c.borrow_mut().clear());
 }
 
 /// Whether the node `id` carries every label in `labels` (its type is each
@@ -594,9 +620,15 @@ fn func(name: &str, a: &[Value]) -> Result<Value, String> {
         // Cypher's labels() is a list. On the write path the bound row carries
         // only the concrete type name, so the list is that one name — enough for
         // `x IN labels(n)` inside ON MATCH SET, which is where this is reached.
-        "labels" => match a[0].get("_type") {
-            Some(t) => json!([t]),
-            None => Value::Null,
+        // Cypher's labels() is a list: the node's type and every supertype,
+        // as the read path gives it (before, only the concrete type: a Dog
+        // under Animal was ["Dog"] here and ["Animal", "Dog"] when read).
+        "labels" => match (a[0].get("_id").and_then(Value::as_i64), a[0].get("_src")) {
+            (Some(id), None) => node_labels(id)?,
+            _ => match a[0].get("_type") {
+                Some(t) => json!([t]),
+                None => Value::Null,
+            },
         },
         // The property names, not the identity fields (D38: `_id`, `_type`
         // were listed), in the order the read path lists them.
