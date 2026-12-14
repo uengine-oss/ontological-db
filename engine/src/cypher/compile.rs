@@ -229,9 +229,13 @@ pub struct Compiler {
     /// read checks row-level security). Joined on an id a hop produced, such
     /// a node is always there — see [`Compiler::regroup_optional`].
     id_lookups: HashMap<String, bool>,
-    /// SQL of the values a procedure yields as plain SQL scalars (text, a
-    /// number), not jsonb like every other scalar binding (D34).
-    sql_typed_scalars: std::collections::HashSet<String>,
+    /// Scalar bindings whose type is known at compile time, by their SQL.
+    /// `None`: a value a procedure yields as a plain SQL scalar (text, a
+    /// number), not jsonb like every other scalar binding (D34). `Some(t)`: a
+    /// `WITH` column — jsonb, as every column crossing the horizon is — whose
+    /// expression had SQL type `t` (`int8`, `text` or `bool`), so it holds only
+    /// values of that type or null (D41).
+    sql_typed_scalars: HashMap<String, Option<&'static str>>,
     /// Set by `bind_node` when it put a bound variable's lookup ahead of the
     /// open OPTIONAL clause's joins rather than at the end of `from` (D39).
     rebound_ahead: bool,
@@ -246,6 +250,10 @@ struct UnlabelledNeeds {
     whole: bool,
     /// `labels(n)` (column `og_l`) — a constant per branch.
     labels: bool,
+    /// Properties read as a number (`true`, numeric) or a string (`false`,
+    /// text) — NULL when the value is anything else; the i-th is column
+    /// `og_v{i}` (D41).
+    views: Vec<(String, bool)>,
 }
 
 /// A node type whose rows live in a table of this database — what `og_node`
@@ -259,6 +267,10 @@ pub(crate) struct StoredNodeType {
     /// (property name, physical column, column is json/jsonb), declared on
     /// this type and present in its table — exactly what `og_node_json` maps.
     props: Vec<(String, String, bool)>,
+    /// Columns of an integer type (`'i'`, always a JSON number) or of text
+    /// or varchar (`'s'`, always a JSON string) — what a branch can read a
+    /// property at without building its jsonb first (D41).
+    col_kinds: Vec<(String, char)>,
 }
 
 /// The joins and predicates of one OPTIONAL MATCH.
@@ -514,6 +526,22 @@ impl Compiler {
         format!("{alias}.og_p{i}")
     }
 
+    /// Property `prop` of an unlabelled binding as a number (`num`) or a
+    /// string, NULL when its value is anything else — registering the column
+    /// `og_v{i}` the union projects for it (D41).
+    fn unlabelled_view(&self, alias: &str, prop: &str, num: bool) -> String {
+        let mut m = self.unlabelled.borrow_mut();
+        let needs = m.get_mut(alias).expect("unlabelled binding");
+        let i = match needs.views.iter().position(|(p, n)| p == prop && *n == num) {
+            Some(i) => i,
+            None => {
+                needs.views.push((prop.to_string(), num));
+                needs.views.len() - 1
+            }
+        };
+        format!("{alias}.og_v{i}")
+    }
+
     /// Node types of this graph stored in tables here — the types `og_node`
     /// has rows for. A mapped type (a view over a source table) and a virtual
     /// one (a foreign table) register no node ids, so they never matched an
@@ -592,6 +620,9 @@ impl Compiler {
             for i in 0..needs.props.len() {
                 cols.push(format!("NULL::jsonb AS og_p{i}"));
             }
+            for (i, (_, num)) in needs.views.iter().enumerate() {
+                cols.push(format!("NULL::{} AS og_v{i}", if *num { "numeric" } else { "text" }));
+            }
             return format!("(SELECT {} WHERE false)", cols.join(", "));
         }
         let branches: Vec<String> = types
@@ -606,6 +637,9 @@ impl Compiler {
                 }
                 for (i, p) in needs.props.iter().enumerate() {
                     cols.push(format!("{} AS og_p{i}", stored_node_prop(t, p)));
+                }
+                for (i, (p, num)) in needs.views.iter().enumerate() {
+                    cols.push(format!("{} AS og_v{i}", stored_node_view(t, p, *num)));
                 }
                 // No WHERE in a branch: PostgreSQL flattens a UNION ALL into
                 // an append relation only when its branches have none, and
@@ -1321,6 +1355,13 @@ impl Compiler {
     fn compile_with(&mut self, proj: &Projection, where_: Option<&Expr>) -> CResult<()> {
         let inner = self.build_tabular(proj)?;
         let alias = self.fresh("w");
+        // The SQL type each column had before it crossed as jsonb, where the
+        // compiler knows it (D41) — read against the bindings before the horizon.
+        let carried: Vec<Option<&'static str>> = if proj.items.iter().any(|i| matches!(i.expr, Expr::Star)) {
+            Vec::new()
+        } else {
+            proj.items.iter().map(|i| self.carried_type(&i.expr)).collect()
+        };
 
         // Names the segment exported, in the order the SELECT produced them.
         let cols: Vec<String> = inner.columns.clone();
@@ -1336,6 +1377,11 @@ impl Compiler {
                 (name.clone(), Bind::Scalar { sql: format!("{alias}.{q}") })
             })
             .collect();
+        for (q, t) in quoted.iter().zip(&carried) {
+            if let Some(t) = t {
+                self.sql_typed_scalars.insert(format!("{alias}.{q}"), Some(*t));
+            }
+        }
 
         // `WITH … WHERE` filters what the horizon produced, so it is compiled
         // against the new bindings, not the old ones.
@@ -1404,7 +1450,7 @@ impl Compiler {
                     )
                 })?;
             if !found.is_element {
-                self.sql_typed_scalars.insert(found.sql.clone());
+                self.sql_typed_scalars.insert(found.sql.clone(), None);
             }
             self.binds.insert(as_name, Bind::Scalar { sql: found.sql.clone() });
         }
@@ -1432,7 +1478,19 @@ impl Compiler {
                 }
                 continue;
             }
-            let sql = self.expr_for_output(&item.expr)?;
+            let sql = match &item.expr {
+                // Arithmetic decided at run time whose result can only be a
+                // number (or null, or an error) is projected as the numeric
+                // itself: `jsonb_build_object` renders it as `to_jsonb` did,
+                // without a jsonb built per row first (D41). `+` may be a
+                // string or a list.
+                Expr::Binary(op @ (BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod), l, r)
+                    if self.arith_is_dynamic(*op, l, r) =>
+                {
+                    self.dyn_arith_numeric(*op, l, r)?
+                }
+                _ => self.expr_for_output(&item.expr)?,
+            };
             let name = item.alias.clone().unwrap_or_else(|| item.expr.default_alias());
             if has_agg && !item.expr.is_aggregate() {
                 group_by.push(sql.clone());
@@ -1471,28 +1529,45 @@ impl Compiler {
 
         let mut order_cols = Vec::new();
         let mut order_by = Vec::new();
+        // Whether a sort key is computed over a column of the (then fenced)
+        // inner SELECT rather than inside it (D41).
+        let mut fenced = false;
         for (i, o) in proj.order.iter().enumerate() {
             let mut names_an_aggregate = false;
             // A value typed only at run time sorts on its JSON value: as text
             // `10` came before `9` (D33). Values of different types sort in
-            // Cypher's order — lists, strings, booleans, numbers, then null —
-            // through a rank column ahead of the value.
+            // Cypher's order — lists, strings, booleans, numbers, then null.
             if !matches!(&o.expr, Expr::Var(v) if !self.binds.contains_key(v))
                 && self.dynamic_operand(&o.expr)
             {
                 let j = self.as_json(&o.expr)?;
-                let rank = format!(
-                    "(CASE jsonb_typeof({j}) WHEN 'object' THEN 0 WHEN 'array' THEN 1 \
-                     WHEN 'string' THEN 2 WHEN 'boolean' THEN 3 WHEN 'number' THEN 4 END)"
-                );
                 if has_agg && !o.expr.is_aggregate() && !group_by.contains(&j) {
                     group_by.push(j.clone());
                 }
                 let dir = if o.desc { " DESC" } else { "" };
-                order_cols.push(format!("{rank} AS o{i}r"));
-                order_cols.push(format!("{j} AS o{i}"));
-                order_by.push(format!("o{i}r{dir}"));
-                order_by.push(format!("o{i}{dir}"));
+                // A WITH column of a known type holds only that type or null:
+                // its own value is the key (D41).
+                if let Some(key) = self.carried_sort_key(&o.expr, &j) {
+                    order_cols.push(format!("{key} AS o{i}"));
+                    order_by.push(format!("t.o{i}{dir}"));
+                    continue;
+                }
+                // The value is read once, in the inner SELECT (a column already
+                // projected when it is the same expression), and the keys are
+                // computed over that column above an `OFFSET 0` fence. Computed
+                // inside, each key re-evaluated the value — a flattened
+                // `to_jsonb(column)` per key per row — and a rank plus a jsonb
+                // comparison per pair made `ORDER BY m.p_id` 2-4x slower than a
+                // text sort (D41).
+                let v = match cols.iter().enumerate().find(|(k, c)| **c == format!("{j} AS c{k}")) {
+                    Some((k, _)) => format!("t.c{k}"),
+                    None => {
+                        order_cols.push(format!("{j} AS o{i}"));
+                        format!("t.o{i}")
+                    }
+                };
+                fenced = true;
+                order_by.extend(json_sort_keys(&v).into_iter().map(|k| format!("{k}{dir}")));
                 continue;
             }
             let sql = match &o.expr {
@@ -1509,7 +1584,7 @@ impl Compiler {
                 group_by.push(sql.clone());
             }
             order_cols.push(format!("{sql} AS o{i}"));
-            order_by.push(format!("o{i}{}", if o.desc { " DESC" } else { "" }));
+            order_by.push(format!("t.o{i}{}", if o.desc { " DESC" } else { "" }));
         }
 
         let from = if self.from.is_empty() {
@@ -1536,14 +1611,15 @@ impl Compiler {
             .join(", ");
         let distinct = if proj.distinct { "DISTINCT " } else { "" };
 
+        let fence = if fenced { "\n OFFSET 0" } else { "" };
         let inner = format!(
-            "SELECT {distinct}{select_list}{from}{where_clause}{group}"
+            "SELECT {distinct}{select_list}{from}{where_clause}{group}{fence}"
         );
 
         let order = if order_by.is_empty() {
             String::new()
         } else {
-            format!("\n ORDER BY {}", order_by.iter().map(|o| format!("t.{o}")).collect::<Vec<_>>().join(", "))
+            format!("\n ORDER BY {}", order_by.join(", "))
         };
         let limit = match &proj.limit {
             Some(e) => format!("\n LIMIT {}", self.expr(e, Some("int8"))?),
@@ -1560,6 +1636,14 @@ impl Compiler {
             format!("WITH RECURSIVE {}\n", self.ctes.join(",\n"))
         };
 
+        // Sorting on keys over a fenced column and keeping a few rows: sort
+        // and cut below the projection, so the result row (a jsonb object) is
+        // built for the rows kept rather than for every row sorted; the outer
+        // ORDER BY only orders those again (D41).
+        if fenced && proj.limit.is_some() {
+            let inner = format!("SELECT * FROM (\n{inner}\n) t{order}{limit}{skip}");
+            return Ok((with, inner, order, names));
+        }
         Ok((with, inner, format!("{order}{limit}{skip}"), names))
     }
 
@@ -1594,10 +1678,28 @@ impl Compiler {
         // which is a count (bigint) before it could compile a comparison. One
         // representation for all of them is what makes the binding after a WITH
         // the same kind of thing as any other scalar binding.
+        // A property (`expr_for_output`) and a jsonb scalar binding (UNWIND,
+        // an earlier WITH) are jsonb already; wrapping them again copied every
+        // value once more (D41).
+        let is_json = |i: usize| {
+            !proj.items.iter().any(|it| matches!(it.expr, Expr::Star))
+                && proj.items.get(i).is_some_and(|it| match &it.expr {
+                    Expr::Prop(..) => true,
+                    Expr::Var(v) => matches!(self.binds.get(v),
+                        Some(Bind::Scalar { sql }) if !matches!(self.sql_typed_scalars.get(sql), Some(None))),
+                    _ => false,
+                })
+        };
         let projected: Vec<String> = names
             .iter()
             .enumerate()
-            .map(|(i, n)| format!("to_jsonb(t.c{i}) AS {}", quote_ident(n)))
+            .map(|(i, n)| {
+                if is_json(i) {
+                    format!("t.c{i} AS {}", quote_ident(n))
+                } else {
+                    format!("to_jsonb(t.c{i}) AS {}", quote_ident(n))
+                }
+            })
             .collect();
         Ok(Compiled {
             sql: format!(
@@ -2069,6 +2171,12 @@ impl Compiler {
             // text it met an integer as `text = integer`, and `{k: 1}` matched
             // a stored '1'.
             if ty.is_none() {
+                // A filter, so NULL and false are alike: an unlabelled node's
+                // branch reads the property as the constant's kind (D41).
+                if let Some((view, c)) = self.unlabelled_view_const(alias, tid, k, v) {
+                    self.constrain(format!("{view} = {c}"));
+                    continue;
+                }
                 let lj = self.prop_sql_json(alias, tid, k);
                 let rj = self.as_json(v)?;
                 self.constrain(format!("{lj} = {rj}"));
@@ -3323,7 +3431,7 @@ impl Compiler {
     fn dynamic_value(&self, e: &Expr) -> bool {
         match e {
             Expr::Var(v) => matches!(self.binds.get(v),
-                Some(Bind::Scalar { sql }) if !self.sql_typed_scalars.contains(sql)),
+                Some(Bind::Scalar { sql }) if !matches!(self.sql_typed_scalars.get(sql), Some(None))),
             Expr::Prop(base, _) => match &**base {
                 Expr::Var(v) if matches!(self.binds.get(v), Some(Bind::Scalar { .. })) => true,
                 _ => self.untyped_prop(e),
@@ -3379,11 +3487,73 @@ impl Compiler {
             Expr::Lit(Lit::Int(_)) => Some(true),
             Expr::Lit(Lit::Float(_)) => Some(false),
             Expr::Neg(a) => self.static_int(a),
+            Expr::Var(_) if self.carried(e) == Some("int8") => Some(true),
             _ => match self.type_of(e).as_deref() {
                 Some("int8" | "int4" | "int2") => Some(true),
                 Some("float8" | "float4") => Some(false),
                 _ => None,
             },
+        }
+    }
+
+    /// The SQL type a `WITH` column held before it crossed as jsonb (D41).
+    fn carried(&self, e: &Expr) -> Option<&'static str> {
+        match e {
+            Expr::Var(v) => match self.binds.get(v) {
+                Some(Bind::Scalar { sql }) => self.sql_typed_scalars.get(sql).copied().flatten(),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The SQL type a `WITH` item's value is known to have, kept only where
+    /// its jsonb form is always that JSON type: integers (always a JSON
+    /// number), text (a string), bool. Not floats — `to_jsonb` writes NaN as
+    /// the string "NaN" — nor anything else (D41).
+    fn carried_type(&self, e: &Expr) -> Option<&'static str> {
+        let int_or = |t: &str| match t {
+            "int8" | "int4" | "int2" => Some("int8"),
+            "text" => Some("text"),
+            "bool" => Some("bool"),
+            _ => None,
+        };
+        match e {
+            Expr::Lit(Lit::Int(_)) => Some("int8"),
+            Expr::Lit(Lit::Str(_)) => Some("text"),
+            Expr::Lit(Lit::Bool(_)) => Some("bool"),
+            Expr::Prop(..) => self.type_of(e).as_deref().and_then(int_or),
+            Expr::Var(_) => self.carried(e),
+            Expr::Func { name, args, .. }
+                if name.eq_ignore_ascii_case("count") && args.len() == 1 =>
+            {
+                Some("int8")
+            }
+            _ => None,
+        }
+    }
+
+    /// An `ORDER BY` key for a `WITH` column of a known type: the value
+    /// itself, at that type. Its only other value is null, which sorts last
+    /// as the type rank's null did (D41).
+    fn carried_sort_key(&self, e: &Expr, j: &str) -> Option<String> {
+        Some(match self.carried(e)? {
+            "int8" => format!("({j})::int8"),
+            "text" => format!("({j} #>> '{{}}')"),
+            _ => format!("({j})::bool"),
+        })
+    }
+
+    /// A number known at compile time to be one whose jsonb form is a JSON
+    /// number: a numeric literal, an integer column, an integer `WITH`
+    /// column (D41).
+    fn number_known(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Lit(Lit::Int(_) | Lit::Float(_)) => true,
+            Expr::Neg(a) => self.number_known(a),
+            Expr::Prop(..) => matches!(self.type_of(e).as_deref(), Some("int8" | "int4" | "int2")),
+            Expr::Var(_) => self.carried(e) == Some("int8"),
+            _ => false,
         }
     }
 
@@ -3446,6 +3616,13 @@ impl Compiler {
             BinOp::Pow => float_out(&pow_sql(&lf, &rf)),
             _ => format!("({ln} {sym} {rn})"),
         };
+        // Both sides known to be numbers (a `WITH` column of an integer
+        // column, a literal): the number arm is the only one that can apply,
+        // and null propagates through it. The CASE read each side once more
+        // per arm — re-evaluating a flattened `to_jsonb(column)` (D41).
+        if self.number_known(l) && self.number_known(r) {
+            return Ok(if numeric { num } else { format!("to_jsonb({num})") });
+        }
         let (tl, tr) = (format!("jsonb_typeof({lj})"), format!("jsonb_typeof({rj})"));
         let num = if numeric { num } else { format!("to_jsonb({num})") };
         let mut arms = vec![format!("WHEN {tl} = 'number' AND {tr} = 'number' THEN {num}")];
@@ -3528,6 +3705,34 @@ impl Compiler {
     /// booleans with booleans; any other pairing is null, as in Cypher —
     /// jsonb's own cross-type order (string < number < boolean) is not.
     fn compare_json(&mut self, op: BinOp, l: &Expr, r: &Expr) -> CResult<String> {
+        // An unlabelled node's property ordered against a number or string
+        // constant: its branch reads it as a number (or string), NULL for any
+        // other type — the same unknown the JSON comparison gives — without
+        // building a jsonb per row (D41).
+        if let Some(s) = match op {
+            BinOp::Lt => Some(("<", ">")),
+            BinOp::Le => Some(("<=", ">=")),
+            BinOp::Gt => Some((">", "<")),
+            BinOp::Ge => Some((">=", "<=")),
+            _ => None,
+        } {
+            for (a, b, sym) in [(l, r, s.0), (r, l, s.1)] {
+                let Expr::Prop(base, p) = a else { continue };
+                let Expr::Var(v) = &**base else { continue };
+                let Some(Bind::Node { alias, tid }) = self.binds.get(v).cloned() else { continue };
+                if let Some((view, c)) = self.unlabelled_view_const(&alias, tid, p, b) {
+                    if !c.ends_with("::numeric") {
+                        return Ok(format!("({view} {sym} {c})"));
+                    }
+                    // The path comparison answers false, not unknown, for a
+                    // JSON null; the jsonb is read only when the view is NULL.
+                    let j = self.unlabelled_prop(&alias, p);
+                    return Ok(format!(
+                        "COALESCE({view} {sym} {c}, CASE WHEN {j} = 'null'::jsonb THEN false END)"
+                    ));
+                }
+            }
+        }
         let lj = self.as_json(l)?;
         let rj = self.as_json(r)?;
         // A JSON null — a parameter's, an unwound element's — is null, so
@@ -3576,6 +3781,27 @@ impl Compiler {
             ),
         };
         Ok(format!("(CASE WHEN {guard} THEN {lj} {sym} {rj} END)"))
+    }
+
+    /// Property `prop` of node `alias`, when it is an unlabelled node read
+    /// through the union, read as the kind of constant `b` (a number or a
+    /// string), with `b` at that SQL type (D41).
+    fn unlabelled_view_const(&self, alias: &str, tid: Option<i32>, prop: &str, b: &Expr) -> Option<(String, String)> {
+        if tid.is_some() || !self.is_unlabelled(alias) || prop == "_id" {
+            return None;
+        }
+        match b {
+            Expr::Lit(Lit::Str(x)) => Some((self.unlabelled_view(alias, prop, false), sql_str(x))),
+            Expr::Lit(Lit::Int(_) | Lit::Float(_)) => {
+                let c = format!("{}::numeric", sql_str(&const_json(b)?));
+                Some((self.unlabelled_view(alias, prop, true), c))
+            }
+            Expr::Neg(n) if matches!(&**n, Expr::Lit(Lit::Int(_) | Lit::Float(_))) => {
+                let c = format!("{}::numeric", sql_str(&const_json(b)?));
+                Some((self.unlabelled_view(alias, prop, true), c))
+            }
+            _ => None,
+        }
     }
 
     fn func(&mut self, name: &str, args: &[Expr], distinct: bool) -> CResult<String> {
@@ -4099,7 +4325,9 @@ fn query_stored_node_types(cond: &str, arg: i32) -> Vec<(i32, StoredNodeType)> {
                            AND a.attnum > 0 AND NOT a.attisdropped),
                 COALESCE((
                   SELECT jsonb_agg(jsonb_build_array(p.name, p.column_name,
-                                     a.atttypid IN ('json'::regtype, 'jsonb'::regtype))
+                                     a.atttypid IN ('json'::regtype, 'jsonb'::regtype),
+                                     CASE WHEN a.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype) THEN 'i'
+                                          WHEN a.atttypid IN ('text'::regtype, 'varchar'::regtype) THEN 's' END)
                                    ORDER BY p.name)
                     FROM og_catalog.property p
                     JOIN pg_attribute a
@@ -4119,12 +4347,20 @@ fn query_stored_node_types(cond: &str, arg: i32) -> Vec<(i32, StoredNodeType)> {
             .select(&sql, None, &[arg.into()])
             .map(|rows| {
                 rows.filter_map(|r| {
-                    let props = r
+                    let listed = r
                         .get::<pgrx::JsonB>(5)
                         .ok()
                         .flatten()
                         .and_then(|j| j.0.as_array().cloned())
-                        .unwrap_or_default()
+                        .unwrap_or_default();
+                    let col_kinds = listed
+                        .iter()
+                        .filter_map(|p| {
+                            let k = p.get(3)?.as_str()?.chars().next()?;
+                            Some((p.get(1)?.as_str()?.to_string(), k))
+                        })
+                        .collect();
+                    let props = listed
                         .into_iter()
                         .filter_map(|p| {
                             Some((
@@ -4142,6 +4378,7 @@ fn query_stored_node_types(cond: &str, arg: i32) -> Vec<(i32, StoredNodeType)> {
                             table: r.get::<String>(3).ok().flatten()?,
                             has_ext: r.get::<bool>(4).ok().flatten().unwrap_or(false),
                             props,
+                            col_kinds,
                         },
                     ))
                 })
@@ -4259,6 +4496,41 @@ pub(crate) fn stored_node_prop(t: &StoredNodeType, prop: &str) -> String {
     }
 }
 
+/// Property `prop` of one branch's node as a number (`num`: numeric) or a
+/// string (text), NULL when `stored_node_prop` would give anything else (D41).
+/// An integer or text column is read as it is, `__ext` taking precedence as
+/// there; any other case goes through that jsonb.
+pub(crate) fn stored_node_view(t: &StoredNodeType, prop: &str, num: bool) -> String {
+    let (ty, want, kind) = if num { ("numeric", "number", 'i') } else { ("text", "string", 's') };
+    let read = |j: &str| {
+        if num {
+            format!("({j})::numeric")
+        } else {
+            format!("({j} #>> '{{}}')")
+        }
+    };
+    let cols: Vec<&(String, String, bool)> = t.props.iter().filter(|(n, _, _)| n == prop).collect();
+    let col_kind = |c: &str| t.col_kinds.iter().find(|(k, _)| k == c).map(|(_, k)| *k);
+    let col = match cols.as_slice() {
+        [] if prop != "_type" => format!("NULL::{ty}"),
+        [(_, c, false)] if prop != "_type" => match col_kind(c) {
+            Some(k) if k == kind => format!("{c}::{ty}"),
+            Some(_) => format!("NULL::{ty}"),
+            None => String::new(),
+        },
+        _ => String::new(),
+    };
+    if col.is_empty() {
+        let j = stored_node_prop(t, prop);
+        return format!("(CASE WHEN jsonb_typeof({j}) = '{want}' THEN {} END)", read(&j));
+    }
+    if !t.has_ext {
+        return col;
+    }
+    let e = format!("(__ext -> {})", sql_str(prop));
+    format!("(CASE WHEN {e} IS NULL THEN {col} WHEN jsonb_typeof({e}) = '{want}' THEN {} END)", read(&e))
+}
+
 pub fn quote_ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
@@ -4267,6 +4539,28 @@ pub fn quote_ident(s: &str) -> String {
 /// `doc.key` for a jsonb document, read out at the SQL type the context asks
 /// for: text by default (`->>`), jsonb as is (`->`), anything else cast from
 /// the text.
+/// The `ORDER BY` keys of a jsonb value `v` in Cypher's order — maps, lists,
+/// strings, booleans, numbers, then null — each type in its own order (D33).
+/// The first key decides alone between two numbers (numeric, the order jsonb
+/// gives numbers) and puts every other type below them; then the type rank,
+/// a text key that decides between two strings (the collation order jsonb
+/// gives strings), and the value for the rest (D41). As one rank and one
+/// jsonb key, every pair of rows was a jsonb comparison.
+fn json_sort_keys(v: &str) -> [String; 4] {
+    [
+        format!(
+            "(CASE jsonb_typeof({v}) WHEN 'number' THEN ({v})::numeric WHEN 'string' THEN '-Infinity' \
+             WHEN 'boolean' THEN '-Infinity' WHEN 'array' THEN '-Infinity' WHEN 'object' THEN '-Infinity' END)"
+        ),
+        format!(
+            "(CASE jsonb_typeof({v}) WHEN 'object' THEN 0 WHEN 'array' THEN 1 \
+             WHEN 'string' THEN 2 WHEN 'boolean' THEN 3 WHEN 'number' THEN 4 END)"
+        ),
+        format!("(CASE WHEN jsonb_typeof({v}) = 'string' THEN {v} #>> '{{}}' END)"),
+        v.to_string(),
+    ]
+}
+
 fn json_key(doc: &str, key: &str, hint: Option<&str>) -> String {
     let k = sql_str(key);
     match hint {

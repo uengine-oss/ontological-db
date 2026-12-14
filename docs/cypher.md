@@ -286,8 +286,14 @@ Parameters). (Before 2026-12-14 an unlabelled `(m {x: 1})` or `MERGE
 (n:NewLabel {x: 1})` failed with `text = integer`, `WHERE m.x = 1` failed on
 the first string value, `m.k IN [1, 2]` found nothing, `ORDER BY m.x` sorted
 as text, and a declared bigint matched `'1'`.) The unlabelled form scans every
-type's table; `(m {p_id: 7})` on 20,000 nodes takes about 5 ms against 0.7 ms
-for `(m:P {p_id: 7})`, which uses the index.
+type's table; `(m {p_id: 7})` on 20,000 nodes takes about 1.4 ms against 0.7 ms
+for `(m:P {p_id: 7})`, which uses the index. Against a number or string
+constant each type's table reads the property as that kind directly (an
+integer or text column without building its JSON), so `MATCH (m) WHERE m.p_id
+< 5000` takes 1.6 ms (6 ms before 2026-12-14's D41). `ORDER BY` on such a value
+reads it once and sorts numbers on a numeric key; with a `LIMIT` the result
+rows are built only for the rows kept (`MATCH (m) RETURN m.p_id ORDER BY m.p_id
+DESC LIMIT 10`: 14 ms, 30 ms before D41).
 
 Arithmetic follows the operands' types. On declared columns and literals it is
 plain SQL. On a value whose type is known only at run time — a variable from
@@ -323,9 +329,13 @@ relationship list its properties only — not `_id`, `_type`, `_src`, `_dst`
 `_dst`); `keys()` lists names shortest first, then by bytes. A returned node or
 relationship (`RETURN n`) still carries `_id` and `_type` (and `_src`, `_dst`):
 that is the wire format.
-Per-value dispatch costs: `WITH n.p_id AS x RETURN sum(x * 2)` on 20,000
-nodes 7.7 → 15 ms; `UNWIND $xs AS v RETURN v * 2` on 100,000 values
-190 → 204 ms.
+A `WITH` column keeps the type of an integer, text or boolean property,
+literal or `count` it was projected from, so arithmetic and `ORDER BY` on it
+need no per-value dispatch: `WITH n.p_id AS x RETURN sum(x * 2)` on 20,000
+nodes takes 6 ms (14 ms with dispatch). A float column is not carried this way
+(its JSON may be the string "NaN"). `UNWIND $xs AS v RETURN v * 2` on 100,000
+values takes about 188 ms (about 170 ms when `v * 2` compiled to bigint
+arithmetic, which failed on non-integers).
 
 ### Functions
 
