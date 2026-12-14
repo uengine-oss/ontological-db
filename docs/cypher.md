@@ -150,7 +150,7 @@ without it. Fenced, an anchor of 500 nodes took
 |---|---|
 | `CREATE` | nodes and relationships; exactly one label/type per new element |
 | `MERGE` | match-or-create, with `ON CREATE SET` / `ON MATCH SET` |
-| `SET` | `a.prop = expr`, `a = {…}`, `a += {…}` |
+| `SET` | `a.prop = expr`, `a += {…}` (merge), `a = {…}` (replace: properties the map does not name are cleared; before 2026-12-14 it merged like `+=`) |
 | `REMOVE` | `a.prop` |
 | `DELETE` / `DETACH DELETE` | plain `DELETE` refuses a node that still has relationships |
 
@@ -160,6 +160,13 @@ A row whose `OPTIONAL MATCH` found nothing reaches the write clauses with that
 variable null: `SET`/`REMOVE` on it and `DELETE` of it do nothing, while
 `CREATE` or `MERGE` with it as an endpoint is an error (before 2026-12-14 such
 a row was dropped, as under `MATCH`).
+A write is visible to the rest of its statement: a later item or clause,
+`RETURN`, another variable bound to the same entity, and every later row (rows
+run one after the other, so `UNWIND [1, 2, 3] AS i MATCH (n …) SET n.c =
+coalesce(n.c, 0) + i RETURN n.c` gives 1, 3, 6). Before 2026-12-14 only
+`SET a.prop` was seen, and only by the same variable in the same row.
+Arithmetic in write clauses follows Cypher: integer with integer stays an
+integer (division truncates), anything with null is null.
 
 **Bulk creation.** `UNWIND $rows AS r CREATE (n:L {…})` and
 `UNWIND $rows AS r MATCH (a …), (b …) CREATE (a)-[:T {…}]->(b)` are written

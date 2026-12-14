@@ -174,9 +174,15 @@ BEGIN
     IF (r->>'a')::int <> 40 OR (r->>'b')::int <> 41 OR r->>'s' IS DISTINCT FROM 'm' THEN
         RAISE EXCEPTION 'SET n += {..}, n.b, n:U stored %', r;
     END IF;
-    PERFORM og_cypher('sb', 'MATCH (n:U {k: "u2"}) SET n = {t: "r"}');
-    IF og_cypher('sb', 'MATCH (n:U {k: "u2"}) RETURN n.t AS t')->>'t' IS DISTINCT FROM 'r' THEN
+    -- `=` replaces: what the map does not name is cleared (D36; it used to
+    -- merge like `+=`).
+    PERFORM og_cypher('sb', 'MATCH (n:U {k: "u2"}) SET n = {k: "u2", t: "r"}');
+    r := og_cypher('sb', 'MATCH (n:U {k: "u2"}) RETURN n.t AS t, n.a AS a, n.s AS s');
+    IF r->>'t' IS DISTINCT FROM 'r' THEN
         RAISE EXCEPTION 'SET n = {..} did not write its map';
+    END IF;
+    IF r->>'a' IS NOT NULL OR r->>'s' IS NOT NULL THEN
+        RAISE EXCEPTION 'SET n = {..} kept properties it does not name: %', r;
     END IF;
 END $$;
 

@@ -34,10 +34,10 @@ pub fn eval(e: &Expr, env: &Env, params: &Value) -> Result<Value, String> {
             Value::Object(m)
         }
         Expr::Neg(a) => match eval(a, env, params)? {
-            Value::Number(n) => n
-                .as_f64()
-                .map(|f| json!(-f))
-                .unwrap_or(Value::Null),
+            Value::Number(n) => match n.as_i64().and_then(i64::checked_neg) {
+                Some(i) => json!(i),
+                None => n.as_f64().map(|f| json!(-f)).unwrap_or(Value::Null),
+            },
             _ => Value::Null,
         },
         Expr::Not(a) => json!(!truthy(&eval(a, env, params)?)),
@@ -174,12 +174,46 @@ fn num(v: &Value) -> Option<f64> {
     }
 }
 
+/// Integer arithmetic for two integers, as Cypher does it (D36): `n.c + 1`
+/// read back by `RETURN` is 2, not 2.0, and a SET of it keeps an `int8`
+/// column `int8` — a float here promoted the column to `float8`. Division
+/// truncates. None when an operand is not an integer, or on overflow (then
+/// the float arithmetic below answers, as before).
+fn int_arith(op: BinOp, a: &Value, b: &Value) -> Option<Value> {
+    use BinOp::*;
+    let (Value::Number(x), Value::Number(y)) = (a, b) else { return None };
+    let (x, y) = (x.as_i64()?, y.as_i64()?);
+    let r = match op {
+        Add => x.checked_add(y),
+        Sub => x.checked_sub(y),
+        Mul => x.checked_mul(y),
+        Div | Mod if y == 0 => return Some(Value::Null),
+        Div => x.checked_div(y),
+        Mod => x.checked_rem(y),
+        _ => None,
+    };
+    r.map(|i| json!(i))
+}
+
 fn binary(op: BinOp, a: &Value, b: &Value) -> Value {
     use BinOp::*;
+    if matches!(op, Add | Sub | Mul | Div | Mod | Pow) && (a.is_null() || b.is_null()) {
+        // Arithmetic on null is null. `n.c + 1` with c unset used to give
+        // the string "1" (D36).
+        return Value::Null;
+    }
+    if let Some(v) = int_arith(op, a, b) {
+        return v;
+    }
     match op {
         Add => match (num(a), num(b)) {
             (Some(x), Some(y)) => json!(x + y),
-            _ => json!(format!("{}{}", as_str(a), as_str(b))),
+            _ => match (a, b) {
+                (Value::Array(x), Value::Array(y)) => Value::Array(x.iter().chain(y).cloned().collect()),
+                (Value::Array(x), y) => Value::Array(x.iter().chain([y]).cloned().collect()),
+                (x, Value::Array(y)) => Value::Array([x].into_iter().chain(y).cloned().collect()),
+                _ => json!(format!("{}{}", as_str(a), as_str(b))),
+            },
         },
         Sub | Mul | Div | Mod | Pow => match (num(a), num(b)) {
             (Some(x), Some(y)) => json!(match op {
@@ -271,6 +305,11 @@ fn random_uuid() -> String {
         .unwrap_or_default()
 }
 
+/// Is `k` one of the identity fields of an entity value (not a plain map)?
+fn is_identity(v: &Value, k: &str) -> bool {
+    k.starts_with('_') && v.get("_id").is_some()
+}
+
 fn func(name: &str, a: &[Value]) -> Result<Value, String> {
     Ok(match name.to_ascii_lowercase().as_str() {
         "toupper" | "upper" => json!(as_str(&a[0]).to_uppercase()),
@@ -303,6 +342,15 @@ fn func(name: &str, a: &[Value]) -> Result<Value, String> {
             Value::Object(o) => json!(o.keys().collect::<Vec<_>>()),
             _ => Value::Null,
         },
+        // A node or relationship carries our identity fields (`_id`, `_type`,
+        // `_src`, …) beside its properties, as the read path's properties()
+        // leaves them out (D36: `SET … RETURN properties(n)` was null).
+        "properties" => match &a[0] {
+            Value::Object(o) => Value::Object(
+                o.iter().filter(|(k, _)| !is_identity(&a[0], k)).map(|(k, v)| (k.clone(), v.clone())).collect(),
+            ),
+            _ => Value::Null,
+        },
         // `SET n.created_at = datetime()` is the single most common write-clause
         // function there is. Returning null here — which is what happened before
         // — loses the value silently, which is worse than refusing it.
@@ -313,4 +361,30 @@ fn func(name: &str, a: &[Value]) -> Result<Value, String> {
         "datetime" => json!(now_iso()),
         other => return Err(format!("function '{other}' is not available in a write clause")),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integer_arithmetic_stays_integer() {
+        assert_eq!(binary(BinOp::Add, &json!(1), &json!(2)), json!(3));
+        assert!(binary(BinOp::Add, &json!(1), &json!(2)).is_i64());
+        assert_eq!(binary(BinOp::Div, &json!(7), &json!(2)), json!(3));
+        assert_eq!(binary(BinOp::Mod, &json!(7), &json!(4)), json!(3));
+        assert_eq!(binary(BinOp::Div, &json!(7), &json!(0)), Value::Null);
+        assert_eq!(binary(BinOp::Add, &json!(1.5), &json!(1)), json!(2.5));
+        assert_eq!(binary(BinOp::Div, &json!(7), &json!(2.0)), json!(3.5));
+        // overflow falls back to float arithmetic
+        assert!(binary(BinOp::Add, &json!(i64::MAX), &json!(1)).is_f64());
+    }
+
+    #[test]
+    fn arithmetic_on_null_is_null() {
+        assert_eq!(binary(BinOp::Add, &Value::Null, &json!(1)), Value::Null);
+        assert_eq!(binary(BinOp::Mul, &json!(2), &Value::Null), Value::Null);
+        assert_eq!(binary(BinOp::Add, &json!("a"), &json!("b")), json!("ab"));
+        assert_eq!(binary(BinOp::Add, &json!([1]), &json!([2])), json!([1, 2]));
+    }
 }

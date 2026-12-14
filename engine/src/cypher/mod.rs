@@ -554,7 +554,19 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
     // `REMOVE n:Old SET n:New` — renaming a class. Recognised across the two
     // clauses and applied once to the catalog, before the per-row loop, because
     // it is a schema change and not a per-node one. See `rename_label`.
-    let renamed = rename_label(gid, &write_clauses);
+    let rename = rename_label(gid, &write_clauses);
+    let renamed = rename.is_some();
+    // The rows were read under the old name; `RETURN labels(n)` after the
+    // rename names the new one (D36).
+    if let Some((old, new)) = &rename {
+        for env in envs.iter_mut() {
+            for v in env.values_mut() {
+                if v.get("_src").is_none() && v.get("_type").and_then(Value::as_str) == Some(old.as_str()) {
+                    v["_type"] = json!(new);
+                }
+            }
+        }
+    }
 
     // `UNWIND $rows AS r CREATE …` and `UNWIND … MATCH (a), (b) CREATE
     // (a)-[:T]->(b)` write the whole batch set-based (D18) when the CREATE is
@@ -571,12 +583,19 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
     let per_row_clauses: &[&Clause] = if bulk_done { &write_clauses[1..] } else { &write_clauses[..] };
 
     let mut out = Vec::new();
+    // What this statement wrote so far, per entity (D36): every row is read
+    // before the first write, so a later row — or another variable naming
+    // the same node — would otherwise see the entity as it was before.
+    let mut written = Written::new();
     for env in envs.iter_mut() {
         for clause in per_row_clauses {
             if renamed && matches!(clause, Clause::Set(items) | Clause::Remove(items)
                 if items.iter().all(|i| matches!(i, SetOp::Label { .. })))
             {
                 continue;
+            }
+            if !written.is_empty() {
+                catch_up(env, &written);
             }
             match clause {
                 Clause::Create(pats) => {
@@ -585,10 +604,10 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
                     }
                 }
                 Clause::Merge { pattern, on_create, on_match } => {
-                    merge_pattern(graph, gid, pattern, on_create, on_match, env, params);
+                    merge_pattern(graph, gid, pattern, on_create, on_match, env, params, &mut written);
                 }
-                Clause::Set(items) => apply_set(items, env, params),
-                Clause::Remove(items) => apply_set(items, env, params),
+                Clause::Set(items) => apply_set(items, env, params, &mut written),
+                Clause::Remove(items) => apply_set(items, env, params, &mut written),
                 Clause::Delete { exprs, detach } => {
                     for e in exprs {
                         let v = eval::eval(e, env, params).unwrap_or(Value::Null);
@@ -1180,6 +1199,7 @@ fn merge_pattern(
     on_match: &[SetOp],
     env: &mut eval::Env,
     params: &Value,
+    written: &mut Written,
 ) {
     // Try to find it first, with the pattern's inline properties as the key.
     // The key has to be resolved against `env` before compiling — see
@@ -1234,14 +1254,14 @@ fn merge_pattern(
                     for (k, v) in m {
                         env.insert(k, v);
                     }
-                    apply_set(on_match, env, params);
+                    apply_set(on_match, env, params, written);
                     return;
                 }
             }
         }
     }
     create_pattern(graph, gid, p, env, params);
-    apply_set(on_create, env, params);
+    apply_set(on_create, env, params, written);
 }
 
 /// Recognise `REMOVE n:Old SET n:New` and carry it out as a rename.
@@ -1255,7 +1275,7 @@ fn merge_pattern(
 /// The narrow shape is deliberate: it applies only when the removed label is a
 /// real type and the added one is free. Anything else is a genuine retype and is
 /// refused by `apply_set` with that said plainly.
-fn rename_label(gid: i32, clauses: &[&Clause]) -> bool {
+fn rename_label(gid: i32, clauses: &[&Clause]) -> Option<(String, String)> {
     let mut removed: Option<(&str, &str)> = None; // (var, label)
     let mut added: Option<(&str, &str)> = None;
 
@@ -1268,28 +1288,29 @@ fn rename_label(gid: i32, clauses: &[&Clause]) -> bool {
         for item in items {
             if let SetOp::Label { var, labels } = item {
                 if labels.len() != 1 {
-                    return false;
+                    return None;
                 }
                 let slot = if is_remove { &mut removed } else { &mut added };
                 if slot.is_some() {
-                    return false;
+                    return None;
                 }
                 *slot = Some((var.as_str(), labels[0].as_str()));
             }
         }
     }
 
-    let (Some((rv, old)), Some((av, new))) = (removed, added) else { return false };
+    let (Some((rv, old)), Some((av, new))) = (removed, added) else { return None };
     if rv != av {
-        return false;
+        return None;
     }
+    let renamed = Some((old.to_string(), new.to_string()));
     let Some(old_id) = crate::catalog::types::try_type_id(gid, old) else {
         // Already renamed — a repeat of the same statement, which must not fail.
-        return crate::catalog::types::try_type_id(gid, new).is_some();
+        return renamed.filter(|_| crate::catalog::types::try_type_id(gid, new).is_some());
     };
     if crate::catalog::types::try_type_id(gid, new).is_some() {
         // Both exist: this is a move between types, not a rename.
-        return false;
+        return None;
     }
 
     Spi::run_with_args(
@@ -1311,7 +1332,7 @@ fn rename_label(gid: i32, clauses: &[&Clause]) -> bool {
     )
     .unwrap_or_else(|e| error!("failed to move indexes from '{old}' to '{new}': {e}"));
     crate::catalog::labeling::bump_schema_version(gid, &format!("rename {old} -> {new}"));
-    true
+    renamed
 }
 
 /// The property writes of one `SET` / `REMOVE` clause, one entry per entity.
@@ -1371,7 +1392,55 @@ impl PendingWrites {
     }
 }
 
-fn apply_set(items: &[SetOp], env: &mut eval::Env, params: &Value) {
+/// Entities this statement has written, by id: the value a variable bound to
+/// one of them must have from then on (D36). See `catch_up`.
+type Written = HashMap<i64, Value>;
+
+/// Rebind every variable of `env` that names an entity written since the row
+/// was read.
+fn catch_up(env: &mut eval::Env, written: &Written) {
+    for v in env.values_mut() {
+        if let Some(w) = v.get("_id").and_then(Value::as_i64).and_then(|id| written.get(&id)) {
+            *v = w.clone();
+        }
+    }
+}
+
+/// Apply a property change to entity `id` as the statement sees it: in every
+/// variable of the row bound to it, and in `written` for the rows after this
+/// one. A null value removes the key, as a later read would show it.
+fn see_write(
+    env: &mut eval::Env,
+    written: &mut Written,
+    id: i64,
+    replace: bool,
+    props: &Map<String, Value>,
+) {
+    let mut last = None;
+    for v in env.values_mut() {
+        if v.get("_id").and_then(Value::as_i64) != Some(id) {
+            continue;
+        }
+        if let Value::Object(e) = v {
+            if replace {
+                e.retain(|k, _| k.starts_with('_'));
+            }
+            for (k, x) in props {
+                if x.is_null() {
+                    e.remove(k);
+                } else {
+                    e.insert(k.clone(), x.clone());
+                }
+            }
+            last = Some(v.clone());
+        }
+    }
+    if let Some(v) = last {
+        written.insert(id, v);
+    }
+}
+
+fn apply_set(items: &[SetOp], env: &mut eval::Env, params: &Value, written: &mut Written) {
     let mut pending = PendingWrites::default();
     for item in items {
         match item {
@@ -1382,36 +1451,41 @@ fn apply_set(items: &[SetOp], env: &mut eval::Env, params: &Value) {
                 let Some(id) = entity.get("_id").and_then(|x| x.as_i64()) else { continue };
                 let v = eval::eval(value, env, params).unwrap_or(Value::Null);
                 let mut m = Map::new();
-                m.insert(prop.clone(), v.clone());
+                m.insert(prop.clone(), v);
+                see_write(env, written, id, false, &m);
                 pending.add(id, entity.get("_src").is_some(), m);
-                if let Some(Value::Object(e)) = env.get_mut(var) {
-                    e.insert(prop.clone(), v);
-                }
             }
-            SetOp::Map { var, value, merge: _ } => {
+            SetOp::Map { var, value, merge } => {
                 let Some(entity) = env.get(var).cloned() else {
                     error!("SET refers to unbound variable '{var}'");
                 };
                 let Some(id) = entity.get("_id").and_then(|x| x.as_i64()) else { continue };
                 let v = eval::eval(value, env, params).unwrap_or(Value::Null);
-                // `SET a = {..}` is meant to replace, and used to write `{}`
-                // first to that end. The storage layer treats an empty payload
-                // as nothing to do, so that write never cleared anything and
-                // `=` has behaved as `+=`. It is queued the same way here so
-                // the behaviour does not change underneath this batching; if
-                // replacement is implemented, it has to clear the entity's
-                // pending keys too, not just the stored ones.
-                //
-                // A value that is not a map (`SET n += null`) carried no keys
-                // to the storage layer either, so only the entity is queued.
-                let m = match v {
-                    Value::Object(m) => m,
+                // A value that is not a map (`SET n += null`) carries no keys;
+                // a node or relationship (`SET n = m`) carries its properties.
+                let mut m: Map<String, Value> = match v {
+                    Value::Object(m) => m.into_iter().filter(|(k, _)| !k.starts_with('_')).collect(),
                     _ => Map::new(),
                 };
+                // `SET a = {..}` replaces: every property of the entity the
+                // map does not name is cleared (D36). The storage layer only
+                // ever merges — `=` used to behave as `+=` — so the clearing
+                // is written as nulls. The entity's bound value holds every
+                // stored property and every one queued earlier in this
+                // clause, so both are cleared.
+                if !*merge {
+                    if let Some(Value::Object(e)) = env.get(var) {
+                        for k in e.keys() {
+                            if !k.starts_with('_') && !m.contains_key(k) {
+                                m.insert(k.clone(), Value::Null);
+                            }
+                        }
+                    }
+                }
+                // The write is visible to the rest of the statement: a later
+                // item, a later clause, `RETURN n.x` (D36).
+                see_write(env, written, id, !*merge, &m);
                 pending.add(id, entity.get("_src").is_some(), m);
-                // `env` is deliberately not updated here, as before: a later
-                // item reading `n.x` after `SET n += {x: …}` sees the value
-                // bound when the clause started.
             }
             SetOp::Label { var, labels } => {
                 // Adding a label the node already carries — its own type or one
