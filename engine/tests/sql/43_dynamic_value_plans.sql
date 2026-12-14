@@ -185,7 +185,8 @@ BEGIN
     BEGIN
         PERFORM og_cypher('u', 'UNWIND [1, ''a''] AS v RETURN v * 2 AS r');
         RAISE EXCEPTION 'string * number did not fail';
-    EXCEPTION WHEN invalid_text_representation THEN
+    -- 22000 since D44 (og__type_error); the class catches the old cast's 22P02 too.
+    EXCEPTION WHEN data_exception THEN
         IF SQLERRM NOT LIKE '%Cypher type error: cannot apply * to string and number%' THEN RAISE; END IF;
     END;
 END $$;

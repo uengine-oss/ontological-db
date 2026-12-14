@@ -978,3 +978,29 @@ CREATE FUNCTION og__node_prop(id int8, type_id int4, prop text, epoch int8) RETU
 LANGUAGE c STABLE STRICT AS 'MODULE_PATHNAME', 'og__node_prop';
 GRANT EXECUTE ON FUNCTION og__node_json(int8, int4, int8) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION og__node_prop(int8, int4, text, int8) TO PUBLIC;
+
+-- Values typed only at run time (D44; cypher/value_fn.rs): `l op r` over two
+-- jsonb values, the sum of jsonb values or of `l op r` over the rows, a float
+-- as a JSON number that keeps its fraction, and the Cypher type error. The
+-- Cypher compiler uses them where it used a CASE over jsonb_typeof, when the
+-- database has them. They compute on their arguments only and read nothing,
+-- so they are open to all.
+CREATE FUNCTION og__arith(l jsonb, r jsonb, op int4) RETURNS jsonb
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE AS 'MODULE_PATHNAME', 'og__arith';
+CREATE FUNCTION og__float_json(x float8) RETURNS jsonb
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE AS 'MODULE_PATHNAME', 'og__float_json';
+CREATE FUNCTION og__type_error(message text) RETURNS text
+LANGUAGE c IMMUTABLE PARALLEL SAFE AS 'MODULE_PATHNAME', 'og__type_error';
+CREATE FUNCTION og__sum_step(internal, jsonb) RETURNS internal
+LANGUAGE c IMMUTABLE PARALLEL SAFE AS 'MODULE_PATHNAME', 'og__sum_step';
+CREATE FUNCTION og__sum_step(internal, jsonb, jsonb, int4) RETURNS internal
+LANGUAGE c IMMUTABLE PARALLEL SAFE AS 'MODULE_PATHNAME', 'og__sum_op_step';
+CREATE FUNCTION og__sum_final(internal) RETURNS numeric
+LANGUAGE c IMMUTABLE PARALLEL SAFE AS 'MODULE_PATHNAME', 'og__sum_final';
+CREATE AGGREGATE og__sum(jsonb) (SFUNC = og__sum_step, STYPE = internal, FINALFUNC = og__sum_final);
+CREATE AGGREGATE og__sum(jsonb, jsonb, int4) (SFUNC = og__sum_step, STYPE = internal, FINALFUNC = og__sum_final);
+GRANT EXECUTE ON FUNCTION og__arith(jsonb, jsonb, int4) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION og__float_json(float8) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION og__type_error(text) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION og__sum(jsonb) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION og__sum(jsonb, jsonb, int4) TO PUBLIC;

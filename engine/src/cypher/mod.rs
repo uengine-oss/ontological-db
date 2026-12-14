@@ -14,6 +14,7 @@ pub mod lexer;
 pub mod node_read;
 pub mod parser;
 pub mod project;
+pub mod value_fn;
 pub mod views;
 
 use ast::*;
@@ -717,7 +718,7 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
                         }
                         let next: eval::Env = match project::Projector::project_row(proj, &env, params) {
                             Ok(m) => m.into_iter().collect(),
-                            Err(e) => error!("{e}"),
+                            Err(e) => value_fn::raise(&e),
                         };
                         if let Some(w) = where_ {
                             if ev(w, &next, params) != Value::Bool(true) {
@@ -729,7 +730,7 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
                     Clause::Return(_) => {
                         if let Some(r) = returned.as_mut() {
                             if let Err(e) = r.push(&env, params) {
-                                error!("{e}");
+                                value_fn::raise(&e);
                             }
                         }
                     }
@@ -784,12 +785,12 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
                 catch_up(env, &written);
             }
             if let Err(e) = with.push(env, params) {
-                error!("{e}");
+                value_fn::raise(&e);
             }
         }
         let formed = match with.finish(params) {
             Ok(v) => v,
-            Err(e) => error!("{e}"),
+            Err(e) => value_fn::raise(&e),
         };
         rows = Vec::with_capacity(formed.len());
         for m in formed {
@@ -808,7 +809,7 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
     match returned {
         Some(r) => match r.finish(params) {
             Ok(v) => v.into_iter().map(Value::Object).collect(),
-            Err(e) => error!("{e}"),
+            Err(e) => value_fn::raise(&e),
         },
         None => Vec::new(),
     }
@@ -1055,7 +1056,7 @@ fn clauses_name(clauses: &[&Clause], var: &str) -> bool {
 fn ev(e: &Expr, env: &eval::Env, params: &Value) -> Value {
     match eval::eval_or_null(e, env, params) {
         Ok(v) => v,
-        Err(m) => error!("{m}"),
+        Err(m) => value_fn::raise(&m),
     }
 }
 

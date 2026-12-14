@@ -355,7 +355,10 @@ integers divides as integers toward zero; `+` concatenates
 strings (also a string with a number or a boolean: `'a' + 1` is `'a1'`, `'a' +
 true` is `'atrue'`) and lists; null propagates (`[1] + null` is null); anything
 else fails with `Cypher type error: cannot apply + to boolean and number`, on
-literals and declared columns too. `x / 0` and `x % 0` are null, as on
+literals and declared columns too, on both paths as SQLSTATE 22000 with no
+other text (before D44 the read path wrapped it in `invalid input syntax for
+type integer: "…"` with the compiled SQL as context; a database whose SQL
+predates `og__type_error` still does). `x / 0` and `x % 0` are null, as on
 columns. `sum` of integers is an integer, `avg` a float,
 and `min`/`max` over mixed values follow Cypher's order — strings, then
 booleans, then numbers — so `min` of `[1, 'a']` is `'a'` and `max` is 1; lists
@@ -369,12 +372,19 @@ from — a float literal, a float column, a parameter or unwound value with a
 fraction, `toFloat`, `avg`, `round`, `ceil`, `floor`, `sqrt`, `^` — and any
 arithmetic with a float is the double's: `0.1 + 0.2` is 0.30000000000000004
 from literals, columns and parameters alike, `sum` of floats adds doubles,
-`5.1 % 2` is 1.0999999999999996 (fmod). A float always comes back with a
+`5.1 % 2` is 1.0999999999999996 (fmod, also far outside the divisor's
+magnitude, where the read path used to take the decimal's remainder). A float always comes back with a
 fraction: `RETURN 2.5 * 2` is 5.0, a float column holding 2 is 2.0 in `RETURN
-n.f`, in `RETURN n`, in lists, maps and `collect`. Digits are the shortest that
+n.f`, in `RETURN n`, in lists, maps and `collect`, through `CASE` and
+`coalesce` (a `CASE` or `coalesce` with both an integer and a float among its
+results gives each as it is: `coalesce(n.f, 0)` is 7.0 or 0), and through a
+key of a map carried by `WITH` or `UNWIND` (`[m.f]`, `collect(m.f)`). Digits are the shortest that
 read back as the same double. Two limits of the JSON result: a float of 1e16 or
 more comes back without a fraction (`1e16` is 10000000000000000), and NaN and
-±Infinity come back as the strings "NaN", "Infinity". A column that once held
+±Infinity have no JSON number: what would be one is null, on both paths —
+`toFloat('NaN')`, `sqrt(-1)` (as 0 to a negative power, a negative number to a
+fraction and `x / 0` are). (Before D44 the read path gave the strings "NaN",
+"Infinity" and failed on `sqrt(-1)`.) A column that once held
 integers and was promoted to `float8` returns them as floats (2.0). (Before
 2026-12-14 a whole float on the read path came back as an integer — `RETURN 2.5
 * 2` was 5, `n.f` of 2.0 was 2 —, values typed at run time were computed as
@@ -384,7 +394,9 @@ after a write clause, `RETURN $p` was a string ("3"), and `round`, `ceil`,
 
 `^` is always a float, on any operands: `2 ^ 3` is 8.0 (before 2026-12-14 the
 read path gave 8); 0 to a negative power and a negative number to a fraction
-are null. `sum` of nothing is 0 (it was null), `avg` is a float, `collect`
+are null. `sum` with a float adds every value as a double in order, as the
+write path does (before D44 the read path added the floats and the integers
+apart). `sum` of nothing is 0 (it was null), `avg` is a float, `collect`
 skips nulls (an `OPTIONAL MATCH` miss or a missing property was collected as
 null). Comparisons follow
 Cypher on every operand: with a null they are null (`$a = $b` with a null
@@ -400,13 +412,13 @@ A `WITH` column keeps the type of an integer, text or boolean property,
 literal or `count` it was projected from, so arithmetic and `ORDER BY` on it
 need no per-value dispatch: `WITH n.p_id AS x RETURN sum(x * 2)` on 20,000
 nodes takes 6 ms (14 ms with dispatch). A float column is not carried this way
-(its JSON may be the string "NaN"). `UNWIND $xs AS v RETURN v * 2` on 100,000
-values takes about 200 ms (about 170 ms when `v * 2` compiled to bigint
-arithmetic, which failed on non-integers): each value is tested for a
-fraction, since an integer and a float compute differently. The same test
-makes `sum` over such values (integers summed exactly, floats as doubles) about
-30% slower than a plain numeric sum: `UNWIND $xs AS v RETURN sum(v + 1)` takes
-75 ms against 58 ms before 2026-12-14 (third round).
+(its JSON may be the string "NaN"). Arithmetic and `sum` over values typed
+at run time go through `og__arith` and the `og__sum` aggregate, which read each
+value's jsonb once (D44): `UNWIND $xs AS v RETURN v * 2` on 100,000 values
+takes about 170 ms (190 ms with the per-value CASE it replaced), `RETURN
+sum(v + 1)` 50 ms (74 ms), `sum(v)` of floats 51 ms (82 ms). A float result
+becomes JSON through `og__float_json`. A database whose SQL predates these
+helpers gets the CASE forms (same answers, slower) until it is migrated.
 
 ### Functions
 
