@@ -2891,6 +2891,27 @@ impl Compiler {
                     return Ok(format!("({ls} IN ({}))", vs.join(", ")));
                 }
             }
+            // A declared column (or `id(n)`) against a list parameter: `IN` a
+            // sub-select of the parameter's elements at the column's type, which
+            // the planner makes a semi-join — a hash of the list, or the
+            // column's index per element. As jsonb containment it was a filter
+            // evaluated per row: 300 ids took 62–65 ms on 20,000 nodes against
+            // 1.1 ms for the same literal list (D35).
+            if let Expr::Param(p) = r {
+                let ty = match l {
+                    Expr::Func { name, args, .. }
+                        if name.eq_ignore_ascii_case("id") && matches!(args.as_slice(), [Expr::Var(_)]) =>
+                    {
+                        Some("int8".to_string())
+                    }
+                    Expr::Prop(..) => self.type_of(l),
+                    _ => None,
+                };
+                if let Some(sub) = ty.as_deref().filter(|t| *t != "jsonb").and_then(|t| param_elems(p, t)) {
+                    let ls = self.expr(l, ty.as_deref())?;
+                    return Ok(format!("({ls} IN ({sub}))"));
+                }
+            }
             let rs = self.expr(r, Some("jsonb"))?;
             // An untyped property read as text became a JSON string, which no
             // number in the list contains: `m.k IN [1, 2]` found nothing (D33).
@@ -2899,6 +2920,13 @@ impl Compiler {
             // for an equal element instead.
             if self.dynamic_operand(l) {
                 let lj = self.as_json(l)?;
+                // Against a list parameter, a semi-join on jsonb equality (which
+                // is containment for a scalar and the element test for a list or
+                // map): the parameter is read once, not per row (D35).
+                if let Expr::Param(p) = r {
+                    let sub = param_elems(p, "jsonb").expect("jsonb has an element form");
+                    return Ok(format!("({lj} IN ({sub}))"));
+                }
                 let e = self.fresh("in");
                 return Ok(format!(
                     "(CASE WHEN jsonb_typeof({lj}) IN ('array', 'object') \
@@ -4189,6 +4217,44 @@ fn sql_kind(t: &str) -> Option<&'static str> {
         "bool" => Some("boolean"),
         _ => None,
     }
+}
+
+/// The elements of list parameter `p` that can equal a value of a column of
+/// SQL type `t`, as a sub-select of `t` values (D35): numbers for a number
+/// column (whole ones within bigint's range for an integer column), strings
+/// for text, booleans for bool, any non-null element for a jsonb value —
+/// exactly the elements the jsonb containment this replaces could match, so
+/// the answer is the same. The parameter is read
+/// as `x IN $p` read it before: a string holding JSON is parsed, a scalar is a
+/// list of one, null or missing is no elements. Uncorrelated and in FROM, so
+/// it is read once per execution whether the plan is custom or generic. None
+/// for other column types (dates are compared as before).
+fn param_elems(p: &str, t: &str) -> Option<String> {
+    let (filter, elem) = match t {
+        // A CASE, not AND: the cast must not run on an element that is not a
+        // number, and AND does not promise an order.
+        "int8" | "int4" | "int2" => (
+            "CASE WHEN jsonb_typeof(e) = 'number' THEN (e)::numeric = trunc((e)::numeric) \
+             AND (e)::numeric BETWEEN -9223372036854775808 AND 9223372036854775807 END",
+            "(e)::numeric::int8",
+        ),
+        "float8" | "float4" => ("jsonb_typeof(e) = 'number'", "(e)::float8"),
+        "numeric" => ("jsonb_typeof(e) = 'number'", "(e)::numeric"),
+        "text" => ("jsonb_typeof(e) = 'string'", "(e #>> '{}')"),
+        "bool" => ("jsonb_typeof(e) = 'boolean'", "(e)::bool"),
+        // A value typed only at run time (an unlabelled node's property):
+        // compared as jsonb, so every element but null can match.
+        "jsonb" => ("jsonb_typeof(e) <> 'null'", "e"),
+        _ => return None,
+    };
+    let k = sql_str(p);
+    let src = format!(
+        "(CASE jsonb_typeof({PARAM} -> {k}) WHEN 'string' THEN ({PARAM} ->> {k})::jsonb ELSE {PARAM} -> {k} END)"
+    );
+    Some(format!(
+        "SELECT {elem} FROM jsonb_array_elements(CASE jsonb_typeof({src}) WHEN 'array' THEN {src} \
+         ELSE jsonb_build_array({src}) END) AS _in(e) WHERE {filter}"
+    ))
 }
 
 /// `sql_kind`, plus `temporal` for the date and time columns.

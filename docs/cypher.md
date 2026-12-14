@@ -300,7 +300,17 @@ SELECT og_cypher('kb',
 ```
 
 A parameter is cast to the declared type of the column it is compared against,
-so the index stays usable. (So `{"v": "7"}` still matches a bigint 7 — the one
+so the index stays usable. `n.k IN $list` against a declared column (or
+`id(n) IN $ids`) reads the list once per execution as a sub-select of the
+elements of the column's kind, which the planner joins to (a hash of the list,
+or the column's index): 300 ids on 20,000 nodes take about 2 ms, as the same
+list written literally does (before 2026-12-14 it was a containment test per
+row: 62–70 ms, and 730 ms in a generic plan). The answer is the one
+containment gave: only elements of the column's kind match, null elements
+match nothing, a scalar parameter is a list of one, a string holding JSON is
+parsed, and a missing, null or map parameter matches nothing. A property with
+no declared column (an unlabelled node) is joined to the list by JSON value the
+same way. (So `{"v": "7"}` still matches a bigint 7 — the one
 place a declared column does not apply Cypher's `7 <> '7'`; against a property
 without a column the parameter's JSON value is compared.) A parameter can never change the structure of a
 query, which makes injection structurally impossible rather than filtered.
