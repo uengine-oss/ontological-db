@@ -648,6 +648,7 @@ pub(crate) fn map_relation(
 
     // 3. The type and its properties, declared while its table is still a table.
     let gid = types::graph_id(graph);
+    crate::catalog::labeling::lock_graph_catalog(gid);
     let tid = match types::try_type_id(gid, type_name) {
         Some(t) => t,
         None => types::create_type_inner(graph, type_name, "entity", &[], false),
@@ -696,6 +697,12 @@ pub(crate) fn map_relation(
         .flatten()
         .unwrap_or(false);
     let kind = if is_view { "VIEW" } else { "TABLE" };
+    // The union views of the type and its ancestors read the storage being
+    // replaced: lock them with it, take them off it before the drop so the
+    // `CASCADE` takes none of them, and rebuild them over the new view in place
+    // afterwards (D37). Before, the bump below dropped every view of the graph.
+    let views = crate::cypher::views::begin_change(gid, &[tid], &[tid], crate::cypher::views::rls_registry_needs(&[tid]));
+    crate::cypher::views::refresh_views_without(&views, &[tid]);
     Spi::run(&format!("DROP {kind} IF EXISTS {table} CASCADE"))
         .unwrap_or_else(|e| error!("failed to drop storage of '{type_name}': {e}"));
     Spi::run(&format!(
@@ -719,7 +726,8 @@ pub(crate) fn map_relation(
         &[tid.into(), ftable.as_str().into(), key_column.into(), JsonB(Value::Object(pmap.clone())).into()],
     )
     .expect("mapping registration failed");
-    crate::catalog::labeling::bump_schema_version(gid, &format!("virtual type {type_name} → {remote}"));
+    crate::catalog::labeling::record_schema_version(gid, &format!("virtual type {type_name} → {remote}"));
+    crate::cypher::views::refresh_views(&views);
 
     JsonB(json!({
         "type": type_name, "type_id": tid,
@@ -744,6 +752,7 @@ fn og_create_virtual_rel(
     dst_prop: &str,
 ) -> i32 {
     let gid = types::graph_id(graph);
+    crate::catalog::labeling::lock_graph_catalog(gid);
     let s = types::type_id(gid, src_type);
     let d = types::type_id(gid, dst_type);
     let mut declared = Vec::with_capacity(2);
@@ -785,7 +794,8 @@ fn og_create_virtual_rel(
         &[rid.into(), s.into(), src_prop.into(), d.into(), dst_prop.into()],
     )
     .expect("virtual relationship registration failed");
-    crate::catalog::labeling::bump_schema_version(
+    // Catalog rows only; no union view reads `virtual_rel` (D37).
+    crate::catalog::labeling::record_schema_version(
         gid,
         &format!("virtual relationship {src_type}.{src_prop} -[{rel_name}]-> {dst_type}.{dst_prop}"),
     );

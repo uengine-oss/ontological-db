@@ -306,12 +306,32 @@ fn run_read(graph: &str, query: &str, params: &Value, cap: Option<usize>) -> Vec
     }
 }
 
+/// Run compiled SQL and collect its one jsonb column.
+///
+/// The statement is parsed first — which takes its locks, waiting for any
+/// schema change holding the views or tables it reads — and only then given a
+/// snapshot (D37). SPI in a transaction that has written nothing runs on the
+/// snapshot of the calling statement, taken before that wait; a schema change
+/// that rewrote a table meanwhile (the int8 -> float8 promotion) left the
+/// rewritten rows invisible to it, so a read waiting on a promotion returned
+/// an empty type, and a write waiting on one matched nothing and wrote nothing.
 fn exec_json(sql: &str, params: &Value) -> Vec<Value> {
     Spi::connect(|client| {
-        let table = client
-            .select(sql, None, &[JsonB(params.clone()).into()])
+        let stmt = client
+            .prepare(sql, &[pgrx::PgOid::BuiltIn(pgrx::PgBuiltInOids::JSONBOID)])
             .unwrap_or_else(|e| error!("cypher execution failed: {e}\n--- compiled SQL ---\n{sql}"));
-        table.filter_map(|r| r.get::<JsonB>(1).ok().flatten().map(|j| j.0)).collect()
+        let fresh = unsafe { pg_sys::GetCurrentTransactionIdIfAny() } == pg_sys::InvalidTransactionId;
+        if fresh {
+            unsafe { pg_sys::PushActiveSnapshot(pg_sys::GetTransactionSnapshot()) };
+        }
+        let table = client
+            .select(&stmt, None, &[JsonB(params.clone()).into()])
+            .unwrap_or_else(|e| error!("cypher execution failed: {e}\n--- compiled SQL ---\n{sql}"));
+        let rows: Vec<Value> = table.filter_map(|r| r.get::<JsonB>(1).ok().flatten().map(|j| j.0)).collect();
+        if fresh {
+            unsafe { pg_sys::PopActiveSnapshot() };
+        }
+        rows
     })
 }
 
@@ -686,8 +706,87 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
 /// variable's type does not declare (any type of the graph, when the variable
 /// has no label); when a float literal goes into an `int8` column. Keys of a
 /// `SET n += $map` parameter are read from the parameter.
+///
+/// D37 closes the forms this used to miss, whose growth then happened after the
+/// read part had locked the tables it needed (two such writes deadlocked):
+/// * `SET n += <map>` where the map is not a literal or a direct parameter —
+///   an `UNWIND $rows AS row … SET n += row` (or `row.props`) reads the keys
+///   and values of every element of the parameter; any other map expression
+///   counts as growth, since its keys are unknown until it runs;
+/// * a float parameter (or a float field of an `UNWIND`ed parameter, or an
+///   expression over one, or `toFloat()`) into an `int8` column — the
+///   promotion;
+/// * a variable without a label: the key must be declared on *every* stored
+///   type of the graph, not just on some type, and not as `int8` when the value
+///   may be a float — the row may be of any of them;
+/// * `SET n:New` naming a label that does not exist (`REMOVE n:Old SET n:New`
+///   renames a type).
+/// What remains unforeseeable (a value read from a float property into an
+/// `int8` one, say) takes the lock where the schema grows; if this transaction
+/// already holds a table of the graph by then and another session is changing
+/// the schema, that is a clean 40001 (`schema_lock::lock_graph_catalog`).
 fn write_may_grow_schema(gid: i32, q: &Query, params: &Value) -> bool {
     use crate::catalog::types::try_type_id;
+    // `UNWIND $p AS alias`: the elements the alias takes, for reading keys and
+    // value kinds before anything runs.
+    let unwound: HashMap<String, Vec<Value>> = q
+        .clauses
+        .iter()
+        .filter_map(|c| match c {
+            Clause::Unwind { expr: Expr::Param(p), alias } => match params.get(p) {
+                Some(Value::Array(a)) => Some((alias.clone(), a.clone())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let is_float = |v: &Value| matches!(v, Value::Number(n) if n.is_f64());
+    // Could this expression evaluate to a non-integral number?
+    fn may_be_float(e: &Expr, params: &Value, unwound: &HashMap<String, Vec<Value>>) -> bool {
+        let fl = |v: &Value| matches!(v, Value::Number(n) if n.is_f64());
+        match e {
+            Expr::Lit(Lit::Float(_)) => true,
+            Expr::Param(p) => params.get(p).is_some_and(fl),
+            Expr::Prop(base, key) => match base.as_ref() {
+                Expr::Var(a) => unwound.get(a).is_some_and(|rows| rows.iter().any(|r| r.get(key).is_some_and(fl))),
+                Expr::Param(p) => params.get(p).and_then(|m| m.get(key)).is_some_and(fl),
+                _ => false,
+            },
+            Expr::Binary(_, a, b) => may_be_float(a, params, unwound) || may_be_float(b, params, unwound),
+            Expr::Neg(a) => may_be_float(a, params, unwound),
+            Expr::Case { whens, else_, .. } => {
+                whens.iter().any(|(_, t)| may_be_float(t, params, unwound))
+                    || else_.as_ref().is_some_and(|x| may_be_float(x, params, unwound))
+            }
+            Expr::Func { name, args, .. } => {
+                matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "tofloat" | "rand" | "sqrt" | "exp" | "log" | "log10" | "avg" | "pi" | "e" | "sin" | "cos"
+                        | "tan" | "atan" | "atan2" | "asin" | "acos" | "radians" | "degrees" | "haversin"
+                ) || (matches!(name.to_ascii_lowercase().as_str(), "coalesce" | "abs" | "round" | "ceil" | "floor" | "sign" | "max" | "min" | "sum")
+                    && args.iter().any(|a| may_be_float(a, params, unwound)))
+            }
+            _ => false,
+        }
+    }
+    // A value as `keys_grow` judges it: a float stands for itself, anything
+    // else for "not a float".
+    let as_judged = |e: &Expr| -> Expr {
+        if may_be_float(e, params, &unwound) {
+            Expr::Lit(Lit::Float(0.5))
+        } else {
+            Expr::Lit(Lit::Null)
+        }
+    };
+    let keys_of = |v: &Value| -> Vec<(String, Expr)> {
+        match v {
+            Value::Object(m) => m
+                .iter()
+                .map(|(k, x)| (k.clone(), if is_float(x) { Expr::Lit(Lit::Float(0.5)) } else { Expr::Lit(Lit::Null) }))
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
     let mut props: HashMap<i32, Vec<(String, String)>> = HashMap::new();
     let mut declared = |tid: i32| -> Vec<(String, String)> {
         props
@@ -711,6 +810,8 @@ fn write_may_grow_schema(gid: i32, q: &Query, params: &Value) -> bool {
     };
     // label (most specific) each variable is written or matched under
     let mut var_type: HashMap<String, Option<i32>> = HashMap::new();
+    // Variables bound by a relationship pattern (the rest are nodes).
+    let mut rel_vars: Vec<String> = Vec::new();
     let type_of = |labels: &[String]| -> Result<Option<i32>, ()> {
         let mut last = None;
         for l in labels {
@@ -725,7 +826,7 @@ fn write_may_grow_schema(gid: i32, q: &Query, params: &Value) -> bool {
         let d = declared(tid);
         keys.iter().any(|(k, v)| match d.iter().find(|(n, _)| n == k) {
             None => true,
-            Some((_, dt)) => dt == "int8" && matches!(v, Expr::Lit(Lit::Float(_))),
+            Some((_, dt)) => dt == "int8" && matches!(as_judged(v), Expr::Lit(Lit::Float(_))),
         })
     };
     let mut patterns: Vec<(&Pattern, bool)> = Vec::new();
@@ -775,6 +876,7 @@ fn write_may_grow_schema(gid: i32, q: &Query, params: &Value) -> bool {
                     };
                     if let Some(v) = &rp.var {
                         var_type.entry(v.clone()).or_insert(t);
+                        rel_vars.push(v.clone());
                     }
                     if *writes {
                         if let Some(t) = t {
@@ -793,12 +895,40 @@ fn write_may_grow_schema(gid: i32, q: &Query, params: &Value) -> bool {
             SetOp::Map { var, value, .. } => match value {
                 Expr::Map(items) => (var, items.clone()),
                 Expr::Param(name) => match params.get(name) {
-                    Some(Value::Object(m)) => (var, m.keys().map(|k| (k.clone(), Expr::Lit(Lit::Null))).collect()),
+                    Some(v @ Value::Object(_)) => (var, keys_of(v)),
+                    // Not a map: the write itself refuses it.
                     _ => continue,
                 },
-                _ => continue,
+                // `UNWIND $rows AS row … SET n += row` / `+= row.props`: every
+                // element's keys (D37).
+                Expr::Var(a) if unwound.contains_key(a) => {
+                    let mut ks: Vec<(String, Expr)> = Vec::new();
+                    for r in &unwound[a] {
+                        ks.extend(keys_of(r));
+                    }
+                    (var, ks)
+                }
+                Expr::Prop(base, field) if matches!(base.as_ref(), Expr::Var(a) if unwound.contains_key(a)) => {
+                    let Expr::Var(a) = base.as_ref() else { unreachable!() };
+                    let mut ks: Vec<(String, Expr)> = Vec::new();
+                    for r in &unwound[a] {
+                        if let Some(m) = r.get(field) {
+                            ks.extend(keys_of(m));
+                        }
+                    }
+                    (var, ks)
+                }
+                // Keys unknown until it runs (D37: this used to count as "no").
+                _ => return true,
             },
-            SetOp::Label { .. } => continue,
+            SetOp::Label { labels, .. } => {
+                // `SET n:New` with a label that does not exist yet is the
+                // second half of a rename (`rename_label`), a schema change.
+                if labels.iter().any(|l| try_type_id(gid, l).is_none()) {
+                    return true;
+                }
+                continue;
+            }
         };
         match var_type.get(var).copied().flatten() {
             Some(t) => {
@@ -807,12 +937,28 @@ fn write_may_grow_schema(gid: i32, q: &Query, params: &Value) -> bool {
                 }
             }
             None => {
-                // No label to go by: a key no type of the graph declares.
+                // No label to go by: the row may be of any stored type of the
+                // graph, so a key some stored type does not declare — or
+                // declares as `int8` while the value may be a float — may grow
+                // it (D37; this used to ask only whether *some* type had it).
+                let floats: Vec<bool> =
+                    keys.iter().map(|(_, v)| matches!(as_judged(v), Expr::Lit(Lit::Float(_)))).collect();
+                // Stored types of the variable's kind: relationship types for a
+                // relationship variable, node types otherwise.
                 let known = crate::spiu::one::<bool>(
-                    "SELECT bool_and(EXISTS (SELECT 1 FROM og_catalog.property p JOIN og_catalog.type t USING (type_id)
-                                              WHERE t.graph_id = $1 AND p.name = k))
-                       FROM unnest($2::text[]) k",
-                    &[gid.into(), keys.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>().into()],
+                    "SELECT NOT EXISTS (
+                       SELECT 1 FROM og_catalog.type t, unnest($2::text[], $3::bool[]) AS u(k, fl)
+                        WHERE t.graph_id = $1 AND t.storage_table IS NOT NULL
+                          AND (t.storage_table LIKE 'og_data.e\\_%') = $4
+                          AND NOT EXISTS (SELECT 1 FROM og_catalog.property p
+                                           WHERE p.type_id = t.type_id AND p.name = u.k
+                                             AND NOT (u.fl AND p.data_type = 'int8')))",
+                    &[
+                        gid.into(),
+                        keys.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>().into(),
+                        floats.into(),
+                        rel_vars.contains(var).into(),
+                    ],
                 )
                 .ok()
                 .flatten()
@@ -1313,6 +1459,14 @@ fn rename_label(gid: i32, clauses: &[&Clause]) -> Option<(String, String)> {
         return None;
     }
 
+    // A schema change: the catalog lock (taken before the read part, since
+    // `write_may_grow_schema` sees the new label), then the alias views it
+    // replaces (D37). The union views are named by type id and do not change.
+    crate::catalog::labeling::lock_graph_catalog(gid);
+    crate::catalog::schema_lock::lock_all_or_nothing(&[
+        crate::catalog::schema_lock::Need::Relation(crate::catalog::types::alias_view_name(old)),
+        crate::catalog::schema_lock::Need::Relation(crate::catalog::types::alias_view_name(new)),
+    ]);
     Spi::run_with_args(
         "UPDATE og_catalog.type SET name = $2 WHERE type_id = $1",
         &[old_id.into(), new.into()],
@@ -1331,7 +1485,7 @@ fn rename_label(gid: i32, clauses: &[&Clause]) -> Option<(String, String)> {
         &[gid.into(), old.into(), new.into()],
     )
     .unwrap_or_else(|e| error!("failed to move indexes from '{old}' to '{new}': {e}"));
-    crate::catalog::labeling::bump_schema_version(gid, &format!("rename {old} -> {new}"));
+    crate::catalog::labeling::record_schema_version(gid, &format!("rename {old} -> {new}"));
     renamed
 }
 

@@ -273,6 +273,16 @@ materialise하며, 그것들은 Cypher에게 **노드**다(`engine/src/cypher/vi
 > 카탈로그 잠금 → 필요한 뷰·테이블의 `ACCESS EXCLUSIVE`를 한꺼번에(전부 아니면 하나도
 > 없이) → DDL. 뷰가 없을 때 읽는 쪽은 뷰별 생성 잠금을 잡은 한 세션만 만들고, 나머지는
 > 뷰 본문을 그대로 끼워 읽는다.
+>
+> **2026-12-14 갱신(D37).** 이제 `og_create_graph`를 뺀 어떤 경로도 그래프의 뷰를 전부
+> 지우지 않는다. 인덱스 생성, RLS 켜기·끄기, 스키마 진화 단계, 라벨 채택, 매핑·가상 타입,
+> 시간·스탬프 켜기, 역할·규칙, 타입 삭제, `og_relabel`, TypeQL `define`, 라벨 이름 바꾸기도
+> 같은 순서(카탈로그 잠금 → 영향받는 뷰·테이블 한꺼번에 → DDL → 제자리 재생성,
+> `views::begin_change`)를 따른다. 사라진 속성·하위 타입의 열은 `NULL::<타입>`으로 뷰에
+> 남겨 OID를 유지한다. 열 타입이 바뀌어 뷰를 다시 만들어야 할 때 그 뷰 위에 사용자 뷰가
+> 있으면 `CASCADE`로 지우지 않고 거부한다(`views::refuse_user_views`). 이미 그래프의
+> 관계를 잡은 트랜잭션이 다른 세션의 스키마 변경 중에 카탈로그 잠금이 필요하면 기다리지
+> 않고 SQLSTATE 40001로 실패한다(`schema_lock::lock_graph_catalog`).
 
 ```rust
 pub fn bump_schema_version(graph_id: i32, description: &str) {

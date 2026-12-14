@@ -35,12 +35,13 @@ pub const CATALOG_LOCK_NS: i32 = 0x6F67_0001u32 as i32;
 ///
 /// Re-entrant — Postgres counts advisory locks per transaction, so a caller
 /// that already holds it (type creation, which then relabels) may take it again.
+///
+/// The same lock `pg_advisory_xact_lock(CATALOG_LOCK_NS, graph_id)` takes.
+/// A transaction that already holds one of the graph's relations does not wait
+/// for another session's schema change; it fails with SQLSTATE 40001 (D37, see
+/// `schema_lock::lock_graph_catalog`).
 pub fn lock_graph_catalog(graph_id: i32) {
-    Spi::run_with_args(
-        "SELECT pg_advisory_xact_lock($1, $2)",
-        &[CATALOG_LOCK_NS.into(), graph_id.into()],
-    )
-    .expect("failed to take the graph catalog lock");
+    crate::catalog::schema_lock::lock_graph_catalog(graph_id);
 }
 
 /// Spacing between successive labels. Inserting a type between a parent and its
@@ -139,10 +140,17 @@ fn assign(
 /// Called on any structural change to the hierarchy. For large ontologies this
 /// is the fallback path — [`insert_between`] handles the common case without
 /// touching existing labels.
+///
+/// Every union view of the graph that exists is locked before and rebuilt in
+/// place after (D37) — this is the hand-run repair, whose effect on the
+/// hierarchy is not known in advance. The schema-change paths use
+/// [`relabel_graph_keep_views`] and rebuild the views they affect themselves.
 pub fn relabel_graph(graph_id: i32) {
+    let views = crate::cypher::views::begin_graph_change(graph_id, Vec::new());
     if relabel_labels(graph_id) {
-        bump_schema_version(graph_id, "relabel");
+        record_schema_version(graph_id, "relabel");
     }
+    crate::cypher::views::refresh_views(&views);
 }
 
 /// [`relabel_graph`] for a change that rebuilds the union views it affects
@@ -214,6 +222,10 @@ fn relabel_labels(graph_id: i32) -> bool {
     true
 }
 
+/// Record a schema version and drop every union view of the graph. Since D37
+/// only `og_create_graph` uses it (a new graph has no views); every other
+/// schema change locks the views it affects up front and rebuilds them in place
+/// (`views::begin_change` / `refresh_views`) with [`record_schema_version`].
 pub fn bump_schema_version(graph_id: i32, description: &str) {
     // Generated per-type union views encode the descendant set, so any schema
     // change invalidates them (spec 003 / cypher::views) — but only this

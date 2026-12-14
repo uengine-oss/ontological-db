@@ -54,6 +54,10 @@ pub fn attr_table(tid: i32) -> String {
 // --------------------------------------------------------------------------
 
 pub fn run_define(gid: i32, defs: &[Definition]) -> SResult<()> {
+    // A definition can add types anywhere in the hierarchy, so every union
+    // view of the graph that exists is locked first, all at once, and rebuilt
+    // in place at the end (D37) — instead of all being dropped afterwards.
+    let views = crate::cypher::views::begin_graph_change(gid, Vec::new());
     ensure_has_type(gid);
 
     // Pass 1 — shells.
@@ -123,7 +127,8 @@ pub fn run_define(gid: i32, defs: &[Definition]) -> SResult<()> {
         }
     }
 
-    labeling::bump_schema_version(gid, "typeql define");
+    labeling::record_schema_version(gid, "typeql define");
+    crate::cypher::views::refresh_views(&views);
     Ok(())
 }
 

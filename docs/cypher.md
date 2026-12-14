@@ -210,11 +210,34 @@ union views a change affects — the changed type's and its ancestors' — are
 rebuilt in place before the write commits (`CREATE OR REPLACE VIEW` when only
 columns were added, so objects depending on them survive); other views are not
 touched, and readers running meanwhile wait for the change or read the view's
-body inline, never failing with "relation does not exist". A promotion
-(`int8` → `float8`) still has to drop and rebuild the views over the column, and
-a user view built on one of them goes with it. `og_add_property` with exactly
-the declaration that already exists does nothing; a different declaration of
-the same name is refused.
+body inline, never failing with "relation does not exist". `og_add_property`
+with exactly the declaration that already exists does nothing; a different
+declaration of the same name is refused.
+
+**Other schema changes (since 2026-12-14).** `og_create_index`,
+`og_enable_rls` / `og_disable_rls`, the `og_schema_*` phases, label adoption,
+`og_map_table` / `og_materialize_mapping`, virtual types, `og_enable_temporal`,
+`og_enable_stamping`, `og_add_role` / `og_add_rule`, `og_drop_type`,
+`og_relabel`, TypeQL `define` and the `REMOVE n:Old SET n:New` rename no longer
+drop the graph's union views. Each takes the graph's lock, then everything it
+will change at once, and rebuilds the affected views in place, keeping their
+OIDs: a dropped property or subtype stays in the view as a column of NULLs
+(the compiler never selects it). Only a column that changes type — a promotion
+or `alter_property_type` — needs the view dropped and built again; if a view
+of your own is defined on that union view, the change is now **refused**
+naming it (before, it was dropped with `CASCADE`). Drop your view, repeat, and
+create it again.
+
+The up-front check also recognises `SET n += row` / `SET n += row.field` over
+an `UNWIND $param`, any other computed map (counted as growth), a float
+parameter (or float field of an unwound parameter, or `toFloat()`) into an
+`int8` column, a variable without a label writing a key that not every stored
+type declares, and `SET n:New` for a new label. A transaction that has already
+read or written a graph and then grows its schema while another session is
+changing it fails at once with SQLSTATE `40001` (`OG_SCHEMA_BUSY`); retry the
+transaction, or change the schema at its start. A read or write that waited for
+a schema change sees what that change committed (before, a read that waited
+for a promotion saw the type empty).
 
 ### Expressions
 

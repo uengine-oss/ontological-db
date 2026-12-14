@@ -84,10 +84,16 @@ pub fn guard_current_only(gid: i32, what: &str) {
 #[pg_extern]
 fn og_enable_temporal(graph: &str, type_name: &str) {
     let gid = types::graph_id(graph);
+    labeling::lock_graph_catalog(gid);
     let tid = types::type_id(gid, type_name);
     if !matches!(types::type_kind(tid), 'e' | 'r') {
         error!("only entity and relation types can be temporal");
     }
+    // The union views of the subtypes and their ancestors gain the history
+    // branches; lock them and the tables first, all at once, and rebuild them
+    // in place below (D37) instead of dropping every view of the graph.
+    let subs = labeling::og_subtypes(tid);
+    let views = crate::cypher::views::begin_change(gid, &subs, &subs, Vec::new());
     Spi::run_with_args(
         "INSERT INTO og_catalog.temporal (type_id) VALUES ($1) ON CONFLICT DO NOTHING",
         &[tid.into()],
@@ -101,7 +107,8 @@ fn og_enable_temporal(graph: &str, type_name: &str) {
     for sub in labeling::og_subtypes(tid) {
         enable_table(sub);
     }
-    labeling::bump_schema_version(gid, &format!("enable temporal on {type_name}"));
+    labeling::record_schema_version(gid, &format!("enable temporal on {type_name}"));
+    crate::cypher::views::refresh_views(&views);
 }
 
 /// Attach versioning to one concrete type's storage. Idempotent; also called

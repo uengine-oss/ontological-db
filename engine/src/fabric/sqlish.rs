@@ -858,8 +858,9 @@ fn og_drop_virtual(graph: &str, name: &str, relationship: bool) -> String {
     if let Some(rels) = used {
         error!("virtual relationships still join on '{name}' ({rels}); drop them first");
     }
-    let table = types::storage_table(tid).unwrap_or_default();
-    Spi::run(&format!("DROP VIEW IF EXISTS {table} CASCADE")).unwrap_or_else(|e| error!("{e}"));
+    // `og_drop_type` drops the storage view itself, after taking the
+    // ancestors' union views off it (D37); dropping it here first took those
+    // views along.
     Spi::run_with_args("SELECT og_drop_type($1, $2, false)", &[graph.into(), name.into()])
         .unwrap_or_else(|e| error!("{e}"));
     // A node defined by a query owned its view; nothing else should read it.

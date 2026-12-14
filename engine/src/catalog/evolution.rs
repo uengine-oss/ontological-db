@@ -191,13 +191,10 @@ fn refresh_alias_views(tid: i32) {
 }
 
 fn drop_alias_views(tid: i32) {
-    // Scoped to this graph. Upstream called `drop_all_views()` here; that
-    // function no longer exists because a schema change must not invalidate
-    // another graph's views (540dcfb) — doing so makes an unrelated project's
-    // next query rebuild its views for no reason it can see.
-    if let Some(gid) = crate::cypher::views::graph_of_type(tid) {
-        crate::cypher::views::drop_views_for_graph(gid);
-    }
+    // Only the alias views (`SELECT *` over the table). The union views are
+    // not dropped any more (D37): the phase locked them up front
+    // (`begin_phase`) and rebuilds them in place when it ends; a change that
+    // retypes a column they select drops and rebuilds them itself.
     for sub in labeling::og_subtypes(tid) {
         if let Some(name) = types::try_type_name(sub) {
             types::drop_alias_view(&name);
@@ -207,6 +204,32 @@ fn drop_alias_views(tid: i32) {
 
 fn type_of(c: &Change) -> i32 {
     types::type_id(c.gid, s(&c.spec, "type"))
+}
+
+/// Start a phase that changes structure (D37): the graph's catalog lock, then
+/// — all at once or none — the union views this change can affect (those of
+/// the type, its subtypes and their ancestors, plus a new parent's) and the
+/// tables, history tables and alias views of the type and its subtypes.
+/// Returns the union views to rebuild in place when the phase ends
+/// (`end_phase`). Before, each phase ran its DDL first and then dropped every
+/// view of the graph.
+fn begin_phase(c: &Change) -> Vec<(i32, bool)> {
+    labeling::lock_graph_catalog(c.gid);
+    let Some(tid) = c.report.get("type_id").and_then(Value::as_i64).map(|v| v as i32) else {
+        // alter_role: catalog rows only.
+        return Vec::new();
+    };
+    let subs = labeling::og_subtypes(tid);
+    let mut view_tids = subs.clone();
+    if let Some(pid) = c.report.get("parent_id").and_then(Value::as_i64) {
+        view_tids.push(pid as i32);
+    }
+    crate::cypher::views::begin_change(c.gid, &view_tids, &subs, Vec::new())
+}
+
+fn end_phase(c: &Change, what: &str, views: &[(i32, bool)]) {
+    labeling::record_schema_version(c.gid, &format!("schema change {} {what}", c.id));
+    crate::cypher::views::refresh_views(views);
 }
 
 // --------------------------------------------------------------------------
@@ -222,6 +245,11 @@ fn type_of(c: &Change) -> i32 {
 #[pg_extern]
 fn og_schema_plan(graph: &str, change: JsonB) -> i32 {
     let gid = types::graph_id(graph);
+    // The analysis reads the type's tables. Take the catalog lock before that
+    // (D37): `og_schema_apply` runs every phase in this transaction, and a
+    // phase that had to wait for the lock while holding those tables could not
+    // (schema_lock::lock_graph_catalog).
+    labeling::lock_graph_catalog(gid);
     let spec = change.0;
     let kind = spec.get("kind").and_then(Value::as_str).unwrap_or("").to_string();
     if !KINDS.contains(&kind.as_str()) {
@@ -247,9 +275,10 @@ fn og_schema_plan(graph: &str, change: JsonB) -> i32 {
 fn og_schema_expand(change_id: i32) -> JsonB {
     let mut c = load(change_id);
     require_phase(&c, &["planned"], "expand");
+    let views = begin_phase(&c);
     expand(&mut c);
     save(&c, "expanded");
-    labeling::bump_schema_version(c.gid, &format!("schema change {} expand ({})", c.id, c.kind));
+    end_phase(&c, &format!("expand ({})", c.kind), &views);
     JsonB(c.report)
 }
 
@@ -293,8 +322,9 @@ fn og_schema_validate(change_id: i32) -> JsonB {
 fn og_schema_contract(change_id: i32) -> JsonB {
     let mut c = load(change_id);
     require_phase(&c, &["validated"], "contract");
+    let views = begin_phase(&c);
     contract(&mut c);
-    labeling::bump_schema_version(c.gid, &format!("schema change {} contract ({})", c.id, c.kind));
+    end_phase(&c, &format!("contract ({})", c.kind), &views);
     save(&c, "contracted");
     JsonB(c.report)
 }
@@ -305,8 +335,9 @@ fn og_schema_abort(change_id: i32) -> JsonB {
     let mut c = load(change_id);
     require_phase(&c, &["planned", "expanded", "migrating", "validated"], "abort");
     if c.phase != "planned" {
+        let views = begin_phase(&c);
         abort(&mut c);
-        labeling::bump_schema_version(c.gid, &format!("schema change {} aborted", c.id));
+        end_phase(&c, "aborted", &views);
     }
     save(&c, "aborted");
     JsonB(json!({ "change_id": c.id, "phase": "aborted" }))
@@ -859,16 +890,20 @@ fn contract(c: &mut Change) {
             let tid = type_of(c);
             let col = c.report["column"].as_str().unwrap().to_string();
             let prop = s(&spec, "property");
-            drop_alias_views(tid);
-            for (_, t) in tables(tid) {
-                Spi::run(&format!("ALTER TABLE {t} DROP COLUMN IF EXISTS {col}"))
-                    .unwrap_or_else(|e| error!("could not drop {col} from {t}: {e}"));
-            }
+            // The catalog first, then the union views rebuilt in place without
+            // the column (it stays in them as a typed NULL, so their OIDs and
+            // anything built on them survive, D37), and only then the column.
             Spi::run_with_args(
                 "DELETE FROM og_catalog.property WHERE type_id = ANY($1) AND name = $2",
                 &[labeling::og_subtypes(tid).into(), prop.into()],
             )
             .expect("property delete failed");
+            crate::cypher::views::refresh_views(&crate::cypher::views::affected_views(&labeling::og_subtypes(tid)));
+            drop_alias_views(tid);
+            for (_, t) in tables(tid) {
+                Spi::run(&format!("ALTER TABLE {t} DROP COLUMN IF EXISTS {col}"))
+                    .unwrap_or_else(|e| error!("could not drop {col} from {t}: {e}"));
+            }
             refresh_alias_views(tid);
         }
         "rename_property" => {
@@ -901,6 +936,11 @@ fn contract(c: &mut Change) {
             let col = c.report["column"].as_str().unwrap().to_string();
             let shadow = c.report["shadow"].as_str().unwrap().to_string();
             let to = c.report["to_sql"].as_str().unwrap().to_string();
+            // The column changes type, which no view can follow in place: the
+            // union views selecting it are dropped here and built again below,
+            // in this transaction (D37). A user's view on one of them refuses
+            // the change (`views::drop_views`).
+            let dropped = crate::cypher::views::drop_views(&crate::cypher::views::affected_views(&labeling::og_subtypes(tid)));
             drop_alias_views(tid);
             for (sub, t) in tables(tid) {
                 // Indexes on the old column go with it; rebuild them on the new.
@@ -946,6 +986,7 @@ fn contract(c: &mut Change) {
                 .expect("property update failed");
             }
             refresh_alias_views(tid);
+            crate::cypher::views::refresh_dropped(&dropped);
         }
         "set_required" => {
             let tid = type_of(c);
@@ -1010,8 +1051,9 @@ fn contract(c: &mut Change) {
             .expect("parent insert failed");
             // Every row of the type — and its subtypes — is now also a
             // `parent`. That is one interval relabel over the type DAG, not a
-            // write per instance.
-            labeling::relabel_graph(c.gid);
+            // write per instance. The views it changes are rebuilt when the
+            // phase ends (D37).
+            labeling::relabel_graph_keep_views(c.gid);
             for sub in labeling::og_subtypes(tid) {
                 if let Some(table) = types::storage_table(sub) {
                     types::copy_inherited_properties(pid, sub, &table);
@@ -1036,7 +1078,7 @@ fn contract(c: &mut Change) {
                 &[tid.into(), pid.into()],
             )
             .expect("parent delete failed");
-            labeling::relabel_graph(c.gid);
+            labeling::relabel_graph_keep_views(c.gid);
         }
         "alter_role" => {
             let role_id = c.report["role_id"].as_i64().unwrap() as i32;

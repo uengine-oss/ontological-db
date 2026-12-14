@@ -35,10 +35,24 @@
 //! Locks are taken through the lock manager directly rather than through SQL,
 //! because rule 2 has to give back what it took when it cannot have everything,
 //! and SQL offers no way to release a transaction-level lock early.
+//!
+//! D37 extends the rules to every other DDL path (index creation, RLS on/off,
+//! schema evolution, label adoption, fabric mapping, temporal/stamping,
+//! TypeQL define, type drop) — none of them drops the graph's views any more —
+//! and adds rule 4:
+//!
+//! 4. A transaction that already holds a lock on one of the graph's relations
+//!    (it read or wrote a type earlier) and then needs the catalog lock while
+//!    another session has it cannot wait: the holder may need that very
+//!    relation, and the two would wait on each other until the deadlock
+//!    detector aborted one of them — possibly the session that did nothing
+//!    wrong. Such a transaction fails at once with SQLSTATE 40001
+//!    (`OG_SCHEMA_BUSY`) and can be retried ([`lock_graph_catalog`]).
 
 use crate::catalog::labeling::CATALOG_LOCK_NS;
 use pgrx::pg_sys;
 use pgrx::prelude::*;
+use pgrx::PgSqlErrorCode;
 
 /// Advisory-lock namespace for "this union view is being built". Keyed by
 /// `type_id * 2 + is_edge`, next to the catalog namespace.
@@ -95,6 +109,90 @@ pub fn schema_change_in_flight(gid: i32) -> bool {
     false
 }
 
+/// Take the per-graph catalog lock for the rest of this transaction (rule 1
+/// and rule 4).
+///
+/// Re-entrant. When the lock is free it is taken without waiting. When another
+/// session holds it, this transaction waits for it only if it holds no lock on
+/// a relation of the graph's types (a type table, history table, union or alias
+/// view): then nothing it holds can be what the other session is waiting for,
+/// and the wait cannot close a cycle. Otherwise — a multi-statement transaction
+/// that read a type and now grows the schema, or a write whose growth the
+/// up-front check (`cypher::write_may_grow_schema`) could not foresee — it
+/// fails with SQLSTATE 40001, which callers treat as "retry the transaction".
+/// Before D37 it waited, and PostgreSQL's deadlock detector broke the cycle a
+/// second later by aborting whichever of the two ran the check.
+pub fn lock_graph_catalog(gid: i32) {
+    if graph_lock_held_by_me(gid) {
+        return;
+    }
+    let tag = graph_tag(gid);
+    let ex = pg_sys::ExclusiveLock as pg_sys::LOCKMODE;
+    let r = unsafe { pg_sys::LockAcquire(&tag, ex, false, true) };
+    if r != pg_sys::LockAcquireResult::LOCKACQUIRE_NOT_AVAIL {
+        fresh_snapshots_from_now();
+        return;
+    }
+    if holds_graph_relation(gid) {
+        let graph = crate::spiu::one::<String>("SELECT name FROM og_catalog.graph WHERE graph_id = $1", &[gid.into()])
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| gid.to_string());
+        ereport!(
+            ERROR,
+            PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE,
+            format!(
+                "OG_SCHEMA_BUSY: another session is changing the schema of graph '{graph}', and this \
+                 transaction, which already read or wrote that graph's types, would have to wait for it \
+                 while holding what it may need"
+            ),
+            "retry the transaction; to avoid this, change the schema at the start of a transaction \
+             (before reading the graph) or in a transaction of its own"
+        );
+    }
+    unsafe {
+        pg_sys::LockAcquire(&tag, ex, false, false);
+    }
+    fresh_snapshots_from_now();
+}
+
+/// Make every later SPI statement of this transaction take its own snapshot.
+///
+/// pgrx runs SPI read-only — on the snapshot of the calling statement — until
+/// the transaction has a transaction id. A schema change that committed after
+/// that snapshot was taken (one this session just waited for, or one that
+/// finished a moment before the lock was free) is then invisible to the
+/// catalog reads that decide what to do under the lock, and a table it
+/// rewrote looks empty. The caller is about to change the schema or to write,
+/// so it needs the id anyway.
+fn fresh_snapshots_from_now() {
+    unsafe {
+        let _ = pg_sys::GetCurrentTransactionId();
+    }
+}
+
+/// Does this transaction hold any lock on a relation of graph `gid`'s types?
+/// Only asked when the catalog lock is busy, so the scan of `pg_locks` is off
+/// every path that does not have to wait.
+fn holds_graph_relation(gid: i32) -> bool {
+    crate::spiu::one::<bool>(
+        "SELECT EXISTS (
+           SELECT 1 FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
+            WHERE l.pid = pg_backend_pid() AND l.locktype = 'relation'
+              AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+              AND c.relnamespace = 'og_data'::regnamespace
+              AND EXISTS (SELECT 1 FROM og_catalog.type t
+                           WHERE t.graph_id = $1
+                             AND (c.relname = t.name
+                                  OR (c.relname ~ '^(v|ve|n|e|a|h)_[0-9]+$'
+                                      AND substring(c.relname from '_([0-9]+)$')::int4 = t.type_id))))",
+        &[gid.into()],
+    )
+    .ok()
+    .flatten()
+    .unwrap_or(true)
+}
+
 /// Take the build lock of one union view if nobody else holds it. Held until
 /// the transaction ends, like the view the caller is about to create.
 pub fn try_view_build_lock(tid: i32, is_edge: bool) -> bool {
@@ -109,13 +207,16 @@ pub enum Need {
     /// `ACCESS EXCLUSIVE` on a relation, by name. A name that does not resolve
     /// (a view not built yet, a history table not enabled) needs nothing.
     Relation(String),
+    /// `SHARE` on a relation, by name — what `CREATE INDEX` takes: readers carry
+    /// on, writers wait (D37).
+    Shared(String),
     /// The build lock of union view `(type_id, is_edge)` — whether or not the
     /// view exists yet; a reader may be creating it right now.
     ViewBuild(i32, bool),
 }
 
 enum Held {
-    Rel(pg_sys::Oid),
+    Rel(pg_sys::Oid, pg_sys::LOCKMODE),
     Adv(pg_sys::LOCKTAG),
 }
 
@@ -129,12 +230,13 @@ enum Held {
 /// stay held: the lock manager counts each acquisition, and only this round's
 /// are released.
 ///
-/// What this cannot prevent is a session that already holds a lock the change
-/// needs and is itself waiting for the catalog lock (a transaction that read
-/// the type and then tries to grow it while another grower holds the catalog
-/// lock). That is a real cycle; PostgreSQL's deadlock detector breaks it. The
-/// Cypher write path avoids it by taking the catalog lock before its read part
-/// when the write may grow the schema (`cypher::write_may_grow_schema`).
+/// What this cannot prevent by itself is a session that already holds a lock
+/// the change needs and is itself waiting for the catalog lock (a transaction
+/// that read the type and then tries to grow it while another grower holds the
+/// catalog lock). That would be a real cycle, so such a session does not wait:
+/// [`lock_graph_catalog`] fails it with SQLSTATE 40001 instead (rule 4). The
+/// Cypher write path keeps it rare by taking the catalog lock before its read
+/// part when the write may grow the schema (`cypher::write_may_grow_schema`).
 pub fn lock_all_or_nothing(needs: &[Need]) {
     if needs.is_empty() {
         return;
@@ -142,11 +244,12 @@ pub fn lock_all_or_nothing(needs: &[Need]) {
     let names: Vec<String> = needs
         .iter()
         .filter_map(|n| match n {
-            Need::Relation(r) => Some(r.clone()),
+            Need::Relation(r) | Need::Shared(r) => Some(r.clone()),
             _ => None,
         })
         .collect();
     let ae = pg_sys::AccessExclusiveLock as pg_sys::LOCKMODE;
+    let sh = pg_sys::ShareLock as pg_sys::LOCKMODE;
     let ex = pg_sys::ExclusiveLock as pg_sys::LOCKMODE;
     loop {
         // Resolved again every round: a relation may have been created or
@@ -166,14 +269,15 @@ pub fn lock_all_or_nothing(needs: &[Need]) {
                     }
                     taken.push(Held::Adv(tag));
                 }
-                Need::Relation(_) => {
+                Need::Relation(_) | Need::Shared(_) => {
+                    let mode = if matches!(need, Need::Shared(_)) { sh } else { ae };
                     let oid = oids[rel_ix];
                     rel_ix += 1;
                     let Some(oid) = oid else { continue };
-                    if unsafe { pg_sys::ConditionalLockRelationOid(oid, ae) } {
-                        taken.push(Held::Rel(oid));
+                    if unsafe { pg_sys::ConditionalLockRelationOid(oid, mode) } {
+                        taken.push(Held::Rel(oid, mode));
                     } else {
-                        busy = Some(Held::Rel(oid));
+                        busy = Some(Held::Rel(oid, mode));
                         break;
                     }
                 }
@@ -183,7 +287,7 @@ pub fn lock_all_or_nothing(needs: &[Need]) {
         for h in taken.into_iter().rev() {
             unsafe {
                 match h {
-                    Held::Rel(oid) => pg_sys::UnlockRelationOid(oid, ae),
+                    Held::Rel(oid, mode) => pg_sys::UnlockRelationOid(oid, mode),
                     Held::Adv(tag) => {
                         pg_sys::LockRelease(&tag, ex, false);
                     }
@@ -193,9 +297,9 @@ pub fn lock_all_or_nothing(needs: &[Need]) {
         // Wait for the busy one alone, holding nothing new, then let it go.
         unsafe {
             match wait_for {
-                Held::Rel(oid) => {
-                    pg_sys::LockRelationOid(oid, ae);
-                    pg_sys::UnlockRelationOid(oid, ae);
+                Held::Rel(oid, mode) => {
+                    pg_sys::LockRelationOid(oid, mode);
+                    pg_sys::UnlockRelationOid(oid, mode);
                 }
                 Held::Adv(tag) => {
                     pg_sys::LockAcquire(&tag, ex, false, false);

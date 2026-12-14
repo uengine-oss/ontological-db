@@ -367,7 +367,12 @@ pub const STAMP_COLUMNS: &[(&str, &str)] = &[
 #[pg_extern]
 fn og_enable_stamping(graph: &str, type_name: &str) {
     let gid = types::graph_id(graph);
+    labeling::lock_graph_catalog(gid);
     let tid = types::type_id(gid, type_name);
+    // Stamp columns are not properties, so no union view changes; only the
+    // tables (and their alias views) are altered — locked all at once (D37).
+    let subs = labeling::og_subtypes(tid);
+    crate::catalog::schema_lock::lock_all_or_nothing(&crate::cypher::views::type_relation_needs(&subs));
     Spi::run_with_args(
         "INSERT INTO og_catalog.stamped (type_id) VALUES ($1) ON CONFLICT DO NOTHING",
         &[tid.into()],
@@ -378,7 +383,7 @@ fn og_enable_stamping(graph: &str, type_name: &str) {
             stamp_table(&table);
         }
     }
-    labeling::bump_schema_version(gid, &format!("enable stamping on {type_name}"));
+    labeling::record_schema_version(gid, &format!("enable stamping on {type_name}"));
 }
 
 pub fn stamp_table(table: &str) {

@@ -628,8 +628,8 @@ fn retype_family(gid: i32, type_id: i32, type_name: &str, key: &str, from: &[&st
     //
     // D27: everything this change alters is locked at once before the first
     // DDL statement (views, tables, history tables, alias views), and the views
-    // dropped here are built again before the write commits, so a reader never
-    // finds them missing. Dropping the whole graph's views instead deadlocked
+    // are rebuilt before the write commits, so a reader never finds them
+    // missing. Dropping the whole graph's views instead deadlocked
     // with readers holding a view of an unrelated type.
     let _ = gid;
     let member_ids: Vec<i32> = members.iter().map(|m| m.0).collect();
@@ -648,7 +648,16 @@ fn retype_family(gid: i32, type_id: i32, type_name: &str, key: &str, from: &[&st
         }
     }
     crate::catalog::schema_lock::lock_all_or_nothing(&needs);
-    let dropped = crate::cypher::views::drop_views(&views);
+    // D37: the views stop reading the members' tables first (rebuilt in place
+    // without them), so the `ALTER COLUMN … TYPE` below has no view in its way;
+    // they are rebuilt with them once the columns have their new type. A view
+    // whose column keeps its type (an ancestor stacking a member whose
+    // placeholder settles to the parent's type) keeps its OID and the views
+    // built on it; one whose column changes type is dropped and built again —
+    // and refused, before anything commits, when a user's view depends on it
+    // (`views::refresh_views`). Before, every affected view was dropped
+    // `CASCADE`, taking users' views along.
+    crate::cypher::views::refresh_views_without(&views, &member_ids);
 
     let mut done_ids: Vec<i32> = Vec::new();
     let mut done_cols: Vec<String> = Vec::new();
@@ -712,7 +721,7 @@ fn retype_family(gid: i32, type_id: i32, type_name: &str, key: &str, from: &[&st
         &[done_ids.into(), done_cols.into(), to.into()],
     )
     .unwrap_or_else(|e| error!("could not record '{key}' as {to}: {e}"));
-    crate::cypher::views::refresh_dropped(&dropped);
+    crate::cypher::views::refresh_views(&views);
 }
 
 /// Views (plain or materialised) that read column `col` of `table`, as
