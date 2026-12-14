@@ -230,6 +230,18 @@ SELECT pg_temp.expect('owner sees what the writer wrote',
        pg_temp.rows('MATCH (p:P) RETURN p.name AS n, p.seen AS s ORDER BY n', '{}', 'h'),
        '{"n": "a", "s": 6} | {"n": "b", "s": 6} | {"n": "h1", "s": null}');
 
+-- A label predicate on the write path (evaluated row by row, not compiled):
+-- it was an error turned into null, so `RETURN n:Lb` was null and
+-- `WITH n WHERE n:Lb` dropped every row.
+SELECT pg_temp.expect('label predicate after CREATE',
+       pg_temp.rows('CREATE (n:Lb {v: 1}) RETURN n:Lb AS a, n:Z AS b, n:Lb:Z AS c, n:NoSuch AS d'),
+       '{"a": true, "b": false, "c": false, "d": false}');
+SELECT pg_temp.expect('label filter after SET',
+       pg_temp.rows('MATCH (n:Lb) SET n.w = 1 WITH n WHERE n:Lb RETURN count(*) AS c'), '{"c": 1}');
+SELECT pg_temp.expect('label predicate after a read after a write',
+       pg_temp.rows('CREATE (n:Lb {v: 2}) WITH n MATCH (m:Lb) RETURN m.v AS v, m:Lb AS l ORDER BY v'),
+       '{"l": true, "v": 1} | {"l": true, "v": 2}');
+
 DROP OWNED BY og_t45_writer;
 DROP ROLE og_t45_writer;
 

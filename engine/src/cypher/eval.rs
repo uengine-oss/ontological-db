@@ -48,8 +48,18 @@ pub fn eval(e: &Expr, env: &Env, params: &Value) -> Result<Value, String> {
             v => json!(!truthy(&v)),
         },
         Expr::IsNull(a, want) => json!(eval(a, env, params)?.is_null() == *want),
-        // 라벨 판정은 타입 카탈로그가 필요하므로 상수 평가 경로에서는 답할 수 없다.
-        Expr::HasLabel(..) => return Err("label predicate is not constant-foldable".into()),
+        // `n:Label` on a bound node: the node's type (from its id, as the read
+        // path takes it) must be each label's type or one of its subtypes. A
+        // row holds no catalog, so this asks it. Before, this was an error
+        // that eval_or_null turned into null: `RETURN n:Z` after a write was
+        // null and `WITH n WHERE n:Z` dropped every row.
+        Expr::HasLabel(a, labels) => match eval(a, env, params)? {
+            Value::Null => Value::Null,
+            v => match v.get("_id").and_then(Value::as_i64) {
+                Some(id) => json!(has_labels(id, labels)?),
+                None => return Err(format!("{TYPE_ERROR}: label predicate on {}", kind(&v))),
+            },
+        },
         Expr::PatternPred(..) => return Err("pattern predicate is not constant-foldable".into()),
         // Both need the graph, and this evaluator has only the row it was given.
         Expr::PatternComp { .. } => {
@@ -490,6 +500,26 @@ fn random_uuid() -> String {
 
 /// Is `k` one of the identity fields of an entity value (not a plain map)?
 /// The same four names the read path takes off (D38).
+/// Whether the node `id` carries every label in `labels` (its type is each
+/// label's type or a subtype of it), in the node's own graph.
+fn has_labels(id: i64, labels: &[String]) -> Result<bool, String> {
+    let tid = ((id >> 36) & 262143) as i32;
+    let mut want: Vec<String> = labels.to_vec();
+    want.sort();
+    want.dedup();
+    let n = want.len() as i64;
+    crate::spiu::one::<bool>(
+        "SELECT COALESCE(bool_and($1 = ANY(og_subtypes(t.type_id))), false)
+                AND count(DISTINCT t.name) = $3
+           FROM og_catalog.type s
+           JOIN og_catalog.type t ON t.graph_id = s.graph_id AND t.name = ANY($2)
+          WHERE s.type_id = $1",
+        &[tid.into(), want.into(), n.into()],
+    )
+    .map(|b| b.unwrap_or(false))
+    .map_err(|e| format!("label predicate failed: {e}"))
+}
+
 fn is_identity(v: &Value, k: &str) -> bool {
     matches!(k, "_id" | "_type" | "_src" | "_dst") && v.get("_id").is_some()
 }
