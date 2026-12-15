@@ -686,6 +686,16 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
                         merge_pattern(graph, gid, pattern, on_create, on_match, &mut env, params, &mut written);
                     }
                     Clause::Set(items) => apply_set(items, &mut env, params, &mut written),
+                    // `REMOVE n:L` changes no node (D45): of the node's own type
+                    // or one above it it never did (and `REMOVE n:Old SET n:New`
+                    // is the rename, done above); of a label the node does not
+                    // carry it is a no-op, as in Neo4j — it went through the
+                    // `SET n:L` check and was refused as adding the label.
+                    Clause::Remove(items) if items.iter().any(|i| matches!(i, SetOp::Label { .. })) => {
+                        let props: Vec<SetOp> =
+                            items.iter().filter(|i| !matches!(i, SetOp::Label { .. })).cloned().collect();
+                        apply_set(&props, &mut env, params, &mut written)
+                    }
                     Clause::Remove(items) => apply_set(items, &mut env, params, &mut written),
                     Clause::Delete { exprs, detach } => {
                         for e in exprs {

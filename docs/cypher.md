@@ -751,6 +751,11 @@ constant time — not per node. The effect matches Neo4j; the cost and the
 granularity do not. It applies only when `Old` is a real type and `New` is free;
 anything else is a genuine retype and is refused.
 
+`REMOVE n:L` on its own changes no node. Of a label the node does not carry it
+is a no-op, as in Neo4j (before 2026-12-15 it failed with "cannot add label");
+of the node's own type or a supertype it is a no-op too, since the type is part
+of the node's id — `labels(n)` after it still lists the label.
+
 ---
 
 ## Differences from Neo4j worth knowing
