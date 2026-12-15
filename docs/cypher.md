@@ -63,7 +63,12 @@ unlabelled relationship per row). A type id not listed still asks the catalog.
 (Before 2026-12-14 each was a catalog query per row: `og_is_subtype` about
 50 µs, `labels()` 60 µs, `_type` 2 µs.) The lists are part of the schema
 version the compiled SQL is cached under, so a new subtype, a renamed type or
-a new parent is seen by the next run of the same query. `labels(n)` lists the type and its
+a new parent is seen by the next run of the same query. The graph's types the
+compiler reads for them are kept by the connection under that version too,
+so a compile while the schema stands still asks the catalog nothing for them
+(2026-12-15: `labels(n)` of a label with 300 subtypes compiles in 0.53 ms
+instead of 0.97 ms, `RETURN n` on it in 0.55 ms instead of 0.85 ms); a version moved by a change of any graph, or a change
+in the current transaction, has them read again. `labels(n)` lists the type and its
 supertypes in ascending type id, that is in creation order, root first (before
 2026-12-14 a chain of about 30 came in an arbitrary hash order).
 

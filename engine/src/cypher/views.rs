@@ -58,6 +58,12 @@ pub fn view_properties(tid: i32) -> BTreeMap<String, (String, String)> {
 /// dropped or to lose its table, D37).
 fn view_properties_without(tid: i32, exclude: &[i32]) -> BTreeMap<String, (String, String)> {
     let subs: Vec<i32> = labeling::og_subtypes(tid).into_iter().filter(|t| !exclude.contains(t)).collect();
+    view_properties_among(subs)
+}
+
+/// [`view_properties`] of a type whose subtypes (itself included) the caller
+/// knows already: `subs` (D45).
+pub fn view_properties_among(subs: Vec<i32>) -> BTreeMap<String, (String, String)> {
     let mut map = BTreeMap::new();
     Spi::connect(|client| {
         let rows = client

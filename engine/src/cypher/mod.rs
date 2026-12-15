@@ -115,6 +115,7 @@ pub(crate) fn compile_cached(graph: &str, query: &str) -> Result<(String, Vec<St
     }
     views::take_created_view();
     let mut c = compile::Compiler::new(graph);
+    c.set_epoch(key.2);
     let compiled = c.compile_read(&ast)?;
     let out = (compiled.sql, compiled.columns);
     // A view this compile created exists only once its transaction commits; a

@@ -251,6 +251,9 @@ pub struct Compiler {
     /// type name, `labels()` or a label check needs them — see
     /// [`Compiler::graph_types`]. `Some(None)`: too many to read whole.
     graph_types: std::cell::RefCell<Option<Option<std::rc::Rc<GraphTypes>>>>,
+    /// The schema version this compile is under: given by `compile_cached`,
+    /// which read it for its cache key, or read when first needed (D45).
+    epoch: std::cell::Cell<Option<i64>>,
 }
 
 /// The types of one graph with their parents, as `labeling::graph_hierarchy`
@@ -351,7 +354,31 @@ impl GraphTypes {
     }
 }
 
+/// A graph's types as read under one schema version (D45): kept between
+/// compiles, so the type names and labels a compile writes in cost no
+/// catalog query while the schema stands still.
+struct KeptGraphTypes {
+    epoch: i64,
+    /// Read in a transaction that changed the graph's schema: good only
+    /// while it lasts (the version is a sequence and does not roll back).
+    xid: Option<pgrx::pg_sys::TransactionId>,
+    g: std::rc::Rc<GraphTypes>,
+}
+
+impl KeptGraphTypes {
+    fn usable(&self, epoch: i64) -> bool {
+        self.epoch == epoch
+            && match self.xid {
+                None => true,
+                Some(x) => unsafe { pgrx::pg_sys::TransactionIdIsCurrentTransactionId(x) },
+            }
+    }
+}
+
 thread_local! {
+    /// graph id → its types, as [`Compiler::graph_types`] last read them.
+    static KEPT_GRAPH_TYPES: std::cell::RefCell<HashMap<i32, KeptGraphTypes>> =
+        std::cell::RefCell::new(HashMap::new());
     /// Graphs found to have more types than [`Compiler::graph_types`] reads
     /// whole. Only picks the path: a stale entry costs speed, never an answer.
     static OVERSIZED_GRAPHS: std::cell::RefCell<std::collections::HashSet<i32>> =
@@ -452,6 +479,7 @@ impl Compiler {
             sql_typed_scalars: Default::default(),
             rebound_ahead: false,
             graph_types: std::cell::RefCell::new(None),
+            epoch: std::cell::Cell::new(None),
         }
     }
 
@@ -556,7 +584,7 @@ impl Compiler {
                 AND to_regprocedure('og__edge_prop(int8,text,int8)') IS NOT NULL",
         )
         .unwrap_or((None, None));
-        let epoch = if node.unwrap_or(false) || edge.unwrap_or(false) { Some(super::schema_epoch()) } else { None };
+        let epoch = if node.unwrap_or(false) || edge.unwrap_or(false) { Some(self.epoch()) } else { None };
         let v = (epoch.filter(|_| node.unwrap_or(false)), epoch.filter(|_| edge.unwrap_or(false)));
         self.node_reader.set(Some(v));
         v
@@ -2820,7 +2848,12 @@ impl Compiler {
         if let Some(p) = self.type_props.borrow().get(&tid) {
             return p.clone();
         }
-        let p = std::rc::Rc::new(views::view_properties(tid));
+        // The subtypes from the graph's types when they are at hand (D45):
+        // the same list `og_subtypes` reads, without the query.
+        let p = std::rc::Rc::new(match self.graph_types_read().filter(|g| g.knows(tid)) {
+            Some(g) => views::view_properties_among(g.subtypes(tid)),
+            None => views::view_properties(tid),
+        });
         self.type_props.borrow_mut().insert(tid, p.clone());
         p
     }
@@ -2832,15 +2865,38 @@ impl Compiler {
     /// per type.
     /// The hierarchy is part of the schema version the compiled SQL is cached
     /// under, as the lists D43 wrote in were.
+    ///
+    /// Kept between compiles under the schema version (D45), by the rules
+    /// the compiled SQL is kept by (`compile_cached`): filed under the
+    /// version read before the catalog was, not kept while a change of the
+    /// graph is in flight, and confined to its transaction when read in one
+    /// that changed the graph's schema.
     fn graph_types(&self) -> Option<std::rc::Rc<GraphTypes>> {
         if let Some(g) = self.graph_types.borrow().as_ref() {
             return g.clone();
         }
         let g = if OVERSIZED_GRAPHS.with(|o| o.borrow().contains(&self.gid)) {
             None
+        } else if let Some(g) = self.kept_graph_types() {
+            Some(g)
         } else {
+            let epoch = self.epoch();
             match crate::catalog::labeling::graph_hierarchy(self.gid, GRAPH_TYPES_MAX) {
-                Some(rows) => Some(std::rc::Rc::new(GraphTypes::from_rows(rows))),
+                Some(rows) => {
+                    let g = std::rc::Rc::new(GraphTypes::from_rows(rows));
+                    if !crate::catalog::schema_lock::schema_change_in_flight(self.gid) {
+                        let xid = schema_changed_in_this_transaction(self.gid)
+                            .then(|| unsafe { pgrx::pg_sys::GetCurrentTransactionId() });
+                        KEPT_GRAPH_TYPES.with(|k| {
+                            let mut k = k.borrow_mut();
+                            if k.len() >= 64 {
+                                k.clear();
+                            }
+                            k.insert(self.gid, KeptGraphTypes { epoch, xid, g: g.clone() });
+                        });
+                    }
+                    Some(g)
+                }
                 None => {
                     OVERSIZED_GRAPHS.with(|o| o.borrow_mut().insert(self.gid));
                     None
@@ -2924,9 +2980,40 @@ impl Compiler {
         }
     }
 
-    /// [`Compiler::graph_types`] if this compile has read them already.
+    /// [`Compiler::graph_types`] if this compile has read them already, or
+    /// they are kept from an earlier compile under the same schema version
+    /// (known without a query: given by `compile_cached`).
     fn graph_types_read(&self) -> Option<std::rc::Rc<GraphTypes>> {
-        self.graph_types.borrow().as_ref().cloned().flatten()
+        if let Some(g) = self.graph_types.borrow().as_ref() {
+            return g.clone();
+        }
+        self.epoch.get()?;
+        let g = self.kept_graph_types()?;
+        *self.graph_types.borrow_mut() = Some(Some(g.clone()));
+        Some(g)
+    }
+
+    /// The graph's types kept from an earlier compile, if usable under this
+    /// compile's schema version.
+    fn kept_graph_types(&self) -> Option<std::rc::Rc<GraphTypes>> {
+        let epoch = self.epoch();
+        KEPT_GRAPH_TYPES.with(|k| k.borrow().get(&self.gid).filter(|e| e.usable(epoch)).map(|e| e.g.clone()))
+    }
+
+    /// The schema version this SQL is compiled under; `compile_cached`
+    /// gives it, any other caller reads it here once.
+    fn epoch(&self) -> i64 {
+        if let Some(e) = self.epoch.get() {
+            return e;
+        }
+        let e = super::schema_epoch();
+        self.epoch.set(Some(e));
+        e
+    }
+
+    /// Set the schema version, read by the caller before compiling (D45).
+    pub fn set_epoch(&mut self, epoch: i64) {
+        self.epoch.set(Some(epoch));
     }
 
     /// `og_subtypes(t)`, from the graph's types when this compile has them.
@@ -2956,7 +3043,7 @@ impl Compiler {
         let per_row = format!("og_type_name({col})");
         // The graph's types if this compile has read them; else the subtree
         // alone, one query that costs less than reading them all.
-        let names: Vec<(i32, serde_json::Value)> = match self.graph_types_read() {
+        let names: Vec<(i32, serde_json::Value)> = match self.graph_types() {
             Some(g) if g.knows(tid) => {
                 g.subtypes(tid).into_iter().map(|t| (t, serde_json::Value::String(g.names[&t].clone()))).collect()
             }
@@ -4867,7 +4954,7 @@ impl Compiler {
                     // node, an element of another graph) asks the catalog.
                     _ => {
                         let per_row = format!("og_type_name({tid})");
-                        let arms: Vec<(i32, serde_json::Value)> = match self.graph_types_read() {
+                        let arms: Vec<(i32, serde_json::Value)> = match self.graph_types() {
                             Some(g) => g
                                 .rel_types
                                 .iter()
