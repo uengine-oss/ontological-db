@@ -23,7 +23,10 @@ use serde_json::Value;
 /// Allocate the next local id inside a type's 36-bit space and compose the
 /// full identifier.
 pub fn alloc_id(type_id: i32) -> i64 {
-    let local = crate::spiu::one_mut::<i64>(
+    if let Some(first) = alloc_kept(type_id, 1) {
+        return id::make_id(0, type_id, first);
+    }
+    let local = crate::spiu::one_mut_kept::<i64>(
         "INSERT INTO og_data.og_id_alloc (type_id, next_id) VALUES ($1, 2)
          ON CONFLICT (type_id) DO UPDATE SET next_id = og_id_alloc.next_id + 1
          RETURNING next_id - 1",
@@ -31,7 +34,80 @@ pub fn alloc_id(type_id: i32) -> i64 {
     )
     .expect("id allocation failed")
     .unwrap();
+    keep_alloc(type_id, local + 1);
     id::make_id(0, type_id, local)
+}
+
+thread_local! {
+    /// Per type: (next local id to hand out, the `next_id` og_id_alloc
+    /// holds). See [`alloc_kept`].
+    static ID_RUNS: std::cell::RefCell<std::collections::HashMap<i32, (i64, i64)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    /// The transaction the counters in ID_RUNS belong to.
+    static ID_RUNS_XACT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Ids handed out from memory inside a write statement (D45).
+///
+/// The first allocation for a type in a statement goes to `og_id_alloc` as
+/// always and leaves its row locked by this transaction until it ends: no other
+/// session can allocate for the type before then. So the ids after it are the
+/// ones the next calls would get, in the same order and without gaps, and the
+/// counter is written back once — when the statement ends (`statement_scope`)
+/// or before anything else here asks `og_id_alloc`. One UPDATE of the same row
+/// per id made a chain of row versions that every later allocation of the
+/// statement walked: 20,000 edges created row by row spent most of their time
+/// there, growing with the square of the rows. If the statement fails, the
+/// unwritten counter is dropped along with the rows that used its ids — the
+/// failure rolls back to before the first allocation, which happened inside
+/// the same statement.
+fn alloc_kept(type_id: i32, n: i64) -> Option<i64> {
+    if !scoped() {
+        return None;
+    }
+    ID_RUNS.with(|r| {
+        let mut r = r.borrow_mut();
+        let run = r.get_mut(&type_id)?;
+        let first = run.0;
+        run.0 += n;
+        Some(first)
+    })
+}
+
+/// After an allocation through `og_id_alloc` that left `next_id` there:
+/// the ids after it can come from memory.
+fn keep_alloc(type_id: i32, next: i64) {
+    if scoped() {
+        ID_RUNS_XACT.with(|x| x.set(unsafe { pg_sys::GetCurrentTransactionId() }.into_inner()));
+        ID_RUNS.with(|r| r.borrow_mut().insert(type_id, (next, next)));
+    }
+}
+
+/// Write the kept counters back to `og_id_alloc` and forget them.
+///
+/// Only counters of the running transaction are written: they are what its
+/// rows used. Counters left from a transaction that ended without the
+/// statement's end being seen are forgotten (that transaction's rows are gone
+/// with it, or committed with the counter already written). `GREATEST` keeps
+/// the counter from ever moving back.
+fn flush_ids() {
+    let runs: Vec<(i32, (i64, i64))> = ID_RUNS.with(|r| r.borrow_mut().drain().collect());
+    if runs.is_empty() {
+        return;
+    }
+    let mine = ID_RUNS_XACT.with(|x| x.get()) == unsafe { pg_sys::GetCurrentTransactionIdIfAny() }.into_inner();
+    if !mine {
+        return;
+    }
+    for (tid, (next, stored)) in runs {
+        if next != stored {
+            crate::spiu::run_kept(
+                "UPDATE og_data.og_id_alloc SET next_id = GREATEST(next_id, $2) WHERE type_id = $1",
+                &[tid.into(), next.into()],
+            )
+            .expect("id allocation write-back failed");
+        }
+    }
 }
 
 /// Take the insert lock on a type table before allocating ids for it (D27).
@@ -66,14 +142,21 @@ pub fn alloc_ids(type_id: i32, n: usize) -> Vec<i64> {
         return Vec::new();
     }
     let n = n as i64;
-    let first = crate::spiu::one_mut::<i64>(
-        "INSERT INTO og_data.og_id_alloc (type_id, next_id) VALUES ($1, 1 + $2)
-         ON CONFLICT (type_id) DO UPDATE SET next_id = og_id_alloc.next_id + $2
-         RETURNING next_id - $2",
-        &[type_id.into(), n.into()],
-    )
-    .expect("id allocation failed")
-    .unwrap();
+    let first = match alloc_kept(type_id, n) {
+        Some(first) => first,
+        None => {
+            let first = crate::spiu::one_mut::<i64>(
+                "INSERT INTO og_data.og_id_alloc (type_id, next_id) VALUES ($1, 1 + $2)
+                 ON CONFLICT (type_id) DO UPDATE SET next_id = og_id_alloc.next_id + $2
+                 RETURNING next_id - $2",
+                &[type_id.into(), n.into()],
+            )
+            .expect("id allocation failed")
+            .unwrap();
+            keep_alloc(type_id, first + n);
+            first
+        }
+    };
     (0..n).map(|k| id::make_id(0, type_id, first + k)).collect()
 }
 
@@ -382,7 +465,7 @@ fn reconcile_props(type_id: i32, payloads: &[&Value], existing: &[(String, Strin
     // the property rows again whenever this returns true, so it plans against
     // the same catalog.
     labeling::lock_graph_catalog(gid);
-    let fresh = property_rows(type_id);
+    let fresh = property_rows_fresh(type_id);
     let existing: &[(String, String, String)] = &fresh;
     let clean = wants.iter().all(|(key, kw)| {
         kw.conflict.is_none()
@@ -750,24 +833,44 @@ fn dependent_views(table: &str, col: &str) -> Vec<(String, String)> {
     })
 }
 
-fn property_rows(type_id: i32) -> Vec<(String, String, String)> {
-    Spi::connect(|client| {
-        client
-            .select(
-                "SELECT name, column_name, data_type FROM og_catalog.property WHERE type_id = $1",
-                None,
-                &[type_id.into()],
-            )
-            .expect("property lookup failed")
-            .map(|r| {
+/// The type's properties as (name, column, data type), read now.
+fn property_rows_fresh(type_id: i32) -> Vec<(String, String, String)> {
+    crate::spiu::with_kept(
+        "SELECT name, column_name, data_type FROM og_catalog.property WHERE type_id = $1",
+        &[type_id.into()],
+        false,
+        |t| {
+            Ok(t.map(|r| {
                 (
                     r.get::<String>(1).unwrap().unwrap(),
                     r.get::<String>(2).unwrap().unwrap(),
                     r.get::<String>(3).unwrap().unwrap(),
                 )
             })
-            .collect()
-    })
+            .collect())
+        },
+    )
+    .expect("property lookup failed")
+}
+
+/// [`property_rows_fresh`], once per type and statement (D45).
+fn property_rows(type_id: i32) -> std::rc::Rc<Vec<(String, String, String)>> {
+    kept(
+        |a| a.props.get(&type_id).cloned(),
+        |a, v| { a.props.insert(type_id, v); },
+        || std::rc::Rc::new(property_rows_fresh(type_id)),
+    )
+}
+
+/// Read the type's properties again and keep that for the statement: the
+/// catalog may have moved since they were kept (another session's property,
+/// seen once the catalog lock was taken in `reconcile_props`).
+fn refresh_property_rows(type_id: i32) -> std::rc::Rc<Vec<(String, String, String)>> {
+    let rows = std::rc::Rc::new(property_rows_fresh(type_id));
+    if scoped() {
+        ANSWERS.with(|a| a.borrow_mut().props.insert(type_id, rows.clone()));
+    }
+    rows
 }
 
 fn plan_props(type_id: i32, props: &Value, param: &str) -> PropPlan {
@@ -785,16 +888,16 @@ fn plan_props_bulk(type_id: i32, payloads: &[&Value], param: &str) -> PropPlan {
 
     // Promote anything new to a real column, and settle type disagreements,
     // before planning the write.
-    let rows = if reconcile_props(type_id, payloads, &rows) { property_rows(type_id) } else { rows };
+    let rows = if reconcile_props(type_id, payloads, &rows) { refresh_property_rows(type_id) } else { rows };
 
     let present = |k: &str| payloads.iter().any(|p| p.get(k).is_some());
     let mut plan = PropPlan { columns: vec![], exprs: vec![], declared: vec![], ext_needed: false };
-    for (name, col, dtype) in rows {
+    for (name, col, dtype) in rows.iter() {
         plan.declared.push(name.clone());
-        if !present(&name) {
+        if !present(name) {
             continue;
         }
-        let lit = quote_json_key(&name);
+        let lit = quote_json_key(name);
         let expr = if dtype.ends_with("[]") {
             let elem = dtype.trim_end_matches("[]");
             format!(
@@ -804,7 +907,7 @@ fn plan_props_bulk(type_id: i32, payloads: &[&Value], param: &str) -> PropPlan {
         } else {
             format!("({param}->>{lit})::{dtype}")
         };
-        plan.columns.push(col);
+        plan.columns.push(col.clone());
         plan.exprs.push(expr);
     }
     plan.ext_needed = payloads.iter().any(|p| {
@@ -846,7 +949,7 @@ fn og_create_node(graph: &str, type_name: &str, props: default!(JsonB, "'{}'")) 
 /// would pass an UPDATE or DELETE on to the source if the fabric account had
 /// the right to, so the refusal has to happen here, not depend on that grant.
 pub fn refuse_virtual_write(tid: i32) {
-    if let Some(source) = crate::fabric::virtual_source(tid) {
+    if let Some(source) = virtual_source_of(tid) {
         let name = types::try_type_name(tid).unwrap_or_else(|| tid.to_string());
         error!(
             "'{name}' is a virtual node type and read-only: its rows live in {source}. \
@@ -856,10 +959,10 @@ pub fn refuse_virtual_write(tid: i32) {
 }
 
 pub fn create_node_inner(_gid: i32, tid: i32, type_name: &str, props: Value) -> i64 {
-    if types::type_kind(tid) != 'e' {
+    if type_kind_of(tid) != 'e' {
         error!("'{type_name}' is not an entity type");
     }
-    let table = types::storage_table(tid)
+    let table = storage_table_of(tid)
         .unwrap_or_else(|| error!("'{type_name}' is abstract and cannot be instantiated"));
     refuse_virtual_write(tid);
 
@@ -874,11 +977,11 @@ pub fn create_node_inner(_gid: i32, tid: i32, type_name: &str, props: Value) -> 
         cols.push("__ext".into());
         vals.push(ext);
     }
-    crate::security::check_write(tid, &table, crate::security::WriteOp::Create, &cols);
+    check_write_once(tid, &table, crate::security::WriteOp::Create, &cols);
     lock_table_for_insert(&table);
     let nid = alloc_id(tid);
 
-    Spi::run_with_args(
+    crate::spiu::run_kept(
         "INSERT INTO og_data.og_node (id, type_id) VALUES ($1, $2)",
         &[nid.into(), tid.into()],
     )
@@ -892,7 +995,7 @@ pub fn create_node_inner(_gid: i32, tid: i32, type_name: &str, props: Value) -> 
     // Counted before the value is moved into the statement, and reported only
     // once the statement has succeeded.
     let written = props.clone();
-    Spi::run_with_args(&sql, &[nid.into(), JsonB(props).into()])
+    crate::spiu::run_kept(&sql, &[nid.into(), JsonB(props).into()])
         .unwrap_or_else(|e| error!("node insert failed: {e}"));
     crate::stats::node_created();
     crate::stats::properties_set(&written);
@@ -909,10 +1012,10 @@ pub fn create_nodes_bulk(tid: i32, type_name: &str, payloads: Vec<Value>) -> Vec
     if payloads.is_empty() {
         return Vec::new();
     }
-    if types::type_kind(tid) != 'e' {
+    if type_kind_of(tid) != 'e' {
         error!("'{type_name}' is not an entity type");
     }
-    let table = types::storage_table(tid)
+    let table = storage_table_of(tid)
         .unwrap_or_else(|| error!("'{type_name}' is abstract and cannot be instantiated"));
     refuse_virtual_write(tid);
 
@@ -928,7 +1031,7 @@ pub fn create_nodes_bulk(tid: i32, type_name: &str, payloads: Vec<Value>) -> Vec
         cols.push("__ext".into());
         vals.push(ext);
     }
-    crate::security::check_write(tid, &table, crate::security::WriteOp::Create, &cols);
+    check_write_once(tid, &table, crate::security::WriteOp::Create, &cols);
     lock_table_for_insert(&table);
     let ids = alloc_ids(tid, payloads.len());
 
@@ -959,24 +1062,23 @@ fn og_set_node_props(id: i64, props: JsonB) {
 pub fn set_node_props_inner(id: i64, props: Value) {
     let tid = id::id_type(id);
     refuse_virtual_write(tid);
-    let table = types::storage_table(tid).unwrap_or_else(|| error!("unknown type for id {id}"));
+    let table = storage_table_of(tid).unwrap_or_else(|| error!("unknown type for id {id}"));
     let plan = plan_props(tid, &props, "$2");
     let written = props.clone();
     let mut touched = plan.columns.clone();
     if plan.ext_needed {
         touched.push("__ext".into());
     }
-    crate::security::check_write(tid, &table, crate::security::WriteOp::Set, &touched);
+    check_write_once(tid, &table, crate::security::WriteOp::Set, &touched);
     if !plan.ext_needed && plan.columns.is_empty() {
         return;
     }
     if plan.columns.is_empty() {
         let ext = ext_expr(&plan, "$2");
-        Spi::run_with_args(
+        crate::spiu::run_kept_by_key(
             &format!("UPDATE {table} SET __ext = COALESCE(__ext,'{{}}'::jsonb) || COALESCE({ext},'{{}}'::jsonb) WHERE id = $1"),
             &[id.into(), JsonB(props).into()],
-        )
-        .expect("update failed");
+        );
         crate::stats::properties_set(&written);
         return;
     }
@@ -995,14 +1097,14 @@ pub fn set_node_props_inner(id: i64, props: Value) {
     } else {
         format!("UPDATE {table} SET {} WHERE id = $1", sets.join(", "))
     };
-    Spi::run_with_args(&sql, &[id.into(), JsonB(props).into()]).expect("update failed");
+    crate::spiu::run_kept_by_key(&sql, &[id.into(), JsonB(props).into()]);
     crate::stats::properties_set(&written);
 }
 
 /// Same, for edges.
 pub fn set_edge_props_inner(id: i64, props: Value) {
     let tid = id::id_type(id);
-    let table = types::storage_table(tid).unwrap_or_else(|| error!("unknown type for id {id}"));
+    let table = storage_table_of(tid).unwrap_or_else(|| error!("unknown type for id {id}"));
     let plan = plan_props(tid, &props, "$2");
     let written = props.clone();
     let ext = ext_expr(&plan, "$2");
@@ -1010,7 +1112,7 @@ pub fn set_edge_props_inner(id: i64, props: Value) {
     if plan.ext_needed {
         touched.push("__ext".into());
     }
-    crate::security::check_write(tid, &table, crate::security::WriteOp::Set, &touched);
+    check_write_once(tid, &table, crate::security::WriteOp::Set, &touched);
     let mut sets: Vec<String> = plan
         .columns
         .iter()
@@ -1026,7 +1128,7 @@ pub fn set_edge_props_inner(id: i64, props: Value) {
         return;
     }
     let sql = format!("UPDATE {table} SET {} WHERE id = $1", sets.join(", "));
-    Spi::run_with_args(&sql, &[id.into(), JsonB(props).into()]).expect("update failed");
+    crate::spiu::run_kept_by_key(&sql, &[id.into(), JsonB(props).into()]);
     crate::stats::properties_set(&written);
 }
 
@@ -1163,10 +1265,10 @@ pub fn create_edge_inner(
     dst: i64,
     props: Value,
 ) -> i64 {
-    if types::type_kind(tid) != 'r' {
+    if type_kind_of(tid) != 'r' {
         error!("'{rel_type}' is not a relation type");
     }
-    let table = types::storage_table(tid)
+    let table = storage_table_of(tid)
         .unwrap_or_else(|| error!("'{rel_type}' is abstract and cannot be instantiated"));
 
     validate_roles(tid, rel_type, src, dst);
@@ -1182,11 +1284,11 @@ pub fn create_edge_inner(
         cols.push("__ext".into());
         vals.push(ext);
     }
-    crate::security::check_write(tid, &table, crate::security::WriteOp::Create, &cols);
+    check_write_once(tid, &table, crate::security::WriteOp::Create, &cols);
     lock_table_for_insert(&table);
     let eid = alloc_id(tid);
 
-    Spi::run_with_args(
+    crate::spiu::run_kept(
         "INSERT INTO og_data.og_edge (id, type_id, src, dst) VALUES ($1, $2, $3, $4)",
         &[eid.into(), tid.into(), src.into(), dst.into()],
     )
@@ -1198,7 +1300,7 @@ pub fn create_edge_inner(
         vals.join(", ")
     );
     let written = props.clone();
-    Spi::run_with_args(&sql, &[eid.into(), src.into(), dst.into(), JsonB(props).into()])
+    crate::spiu::run_kept(&sql, &[eid.into(), src.into(), dst.into(), JsonB(props).into()])
         .unwrap_or_else(|e| error!("edge insert failed: {e}"));
 
     // Both adjacency directions, same transaction — spec 001 FR-012.
@@ -1221,10 +1323,10 @@ pub fn create_edges_bulk(tid: i32, rel_type: &str, src: Vec<i64>, dst: Vec<i64>,
     if payloads.is_empty() {
         return Vec::new();
     }
-    if types::type_kind(tid) != 'r' {
+    if type_kind_of(tid) != 'r' {
         error!("'{rel_type}' is not a relation type");
     }
-    let table = types::storage_table(tid)
+    let table = storage_table_of(tid)
         .unwrap_or_else(|| error!("'{rel_type}' is abstract and cannot be instantiated"));
 
     // Role checks depend only on the endpoint types; check each pair once, in
@@ -1254,7 +1356,7 @@ pub fn create_edges_bulk(tid: i32, rel_type: &str, src: Vec<i64>, dst: Vec<i64>,
         cols.push("__ext".into());
         vals.push(ext);
     }
-    crate::security::check_write(tid, &table, crate::security::WriteOp::Create, &cols);
+    check_write_once(tid, &table, crate::security::WriteOp::Create, &cols);
     lock_table_for_insert(&table);
     let ids = alloc_ids(tid, payloads.len());
 
@@ -1298,6 +1400,111 @@ thread_local! {
     /// a failure raises and ends the statement.
     static ROLES_OK: std::cell::RefCell<std::collections::HashSet<(i32, i32, i32)>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
+    /// Catalog answers by type id for the running statement (D45); see
+    /// [`StatementAnswers`].
+    static ANSWERS: std::cell::RefCell<StatementAnswers> = std::cell::RefCell::new(StatementAnswers::default());
+}
+
+/// What a write statement asks the catalog about a type, once per type rather
+/// than once per row (D45). Kept only inside [`statement_scope`] and forgotten
+/// with the role checks (`forget_statement_answers`): at the end of the
+/// statement and after every schema change it makes (`record_schema_version`).
+/// A change another session commits while the statement runs is picked up
+/// where it matters: a property write whose keys or value types the kept
+/// column list does not cover re-reads the catalog under the graph's catalog
+/// lock (`reconcile_props`), as before.
+#[derive(Default)]
+struct StatementAnswers {
+    table: std::collections::HashMap<i32, Option<String>>,
+    kind: std::collections::HashMap<i32, char>,
+    virtual_source: std::collections::HashMap<i32, Option<String>>,
+    props: std::collections::HashMap<i32, std::rc::Rc<Vec<(String, String, String)>>>,
+    /// (type, operation, columns, role) a write check passed for.
+    write_ok: std::collections::HashSet<(i32, u8, Vec<String>, u32)>,
+    /// (graph, label set) -> the type an existing label chain resolves to.
+    chain: std::collections::HashMap<(i32, Vec<String>), i32>,
+}
+
+/// Is a statement scope open for the statement running now?
+fn scoped() -> bool {
+    SCOPE_DEPTH.with(|d| d.get() > 0)
+        && SCOPE_STMT.with(|s| s.get()) == unsafe { pg_sys::GetCurrentStatementStartTimestamp() }
+}
+
+/// `f()`, kept for the statement when a scope is open: `get` reads the kept
+/// answer, `put` stores one.
+fn kept<T: Clone>(
+    get: impl FnOnce(&StatementAnswers) -> Option<T>,
+    put: impl FnOnce(&mut StatementAnswers, T),
+    f: impl FnOnce() -> T,
+) -> T {
+    if !scoped() {
+        return f();
+    }
+    if let Some(v) = ANSWERS.with(|a| get(&a.borrow())) {
+        return v;
+    }
+    let v = f();
+    ANSWERS.with(|a| put(&mut a.borrow_mut(), v.clone()));
+    v
+}
+
+/// `types::storage_table`, once per type and statement.
+pub fn storage_table_of(tid: i32) -> Option<String> {
+    kept(|a| a.table.get(&tid).cloned(), |a, v| { a.table.insert(tid, v); }, || types::storage_table(tid))
+}
+
+/// `types::type_kind`, once per type and statement.
+fn type_kind_of(tid: i32) -> char {
+    kept(|a| a.kind.get(&tid).copied(), |a, v| { a.kind.insert(tid, v); }, || types::type_kind(tid))
+}
+
+/// `fabric::virtual_source`, once per type and statement.
+fn virtual_source_of(tid: i32) -> Option<String> {
+    kept(
+        |a| a.virtual_source.get(&tid).cloned(),
+        |a, v| { a.virtual_source.insert(tid, v); },
+        || crate::fabric::virtual_source(tid),
+    )
+}
+
+/// `security::check_write`, once per (type, operation, columns, role) and
+/// statement: only a pass is kept, a refusal raises. PostgreSQL checks the
+/// privileges again when the INSERT or UPDATE runs; this check is there for
+/// the readable message.
+fn check_write_once(tid: i32, table: &str, op: crate::security::WriteOp, cols: &[String]) {
+    let code = match op {
+        crate::security::WriteOp::Create => 0u8,
+        crate::security::WriteOp::Set => 1,
+        crate::security::WriteOp::Delete => 2,
+    };
+    if !scoped() {
+        return crate::security::check_write(tid, table, op, cols);
+    }
+    let key = (tid, code, cols.to_vec(), unsafe { pg_sys::GetUserId() }.to_u32());
+    if ANSWERS.with(|a| a.borrow().write_ok.contains(&key)) {
+        return;
+    }
+    crate::security::check_write(tid, table, op, cols);
+    ANSWERS.with(|a| a.borrow_mut().write_ok.insert(key));
+}
+
+/// The type an existing chain of labels resolves to, kept for the statement
+/// (`types::resolve_or_create_label_set` asks it for every row a CREATE
+/// writes). Only a found chain is kept; one that must be created is not.
+pub fn label_chain_kept(gid: i32, labels: &[String], f: impl FnOnce() -> Option<i32>) -> Option<i32> {
+    if !scoped() {
+        return f();
+    }
+    let key = (gid, labels.to_vec());
+    if let Some(t) = ANSWERS.with(|a| a.borrow().chain.get(&key).copied()) {
+        return Some(t);
+    }
+    let t = f();
+    if let Some(t) = t {
+        ANSWERS.with(|a| a.borrow_mut().chain.insert(key, t));
+    }
+    t
 }
 
 /// While the returned guard lives, catalog answers that depend only on type
@@ -1309,6 +1516,9 @@ thread_local! {
 /// is seen. A schema change inside the statement forgets what was kept
 /// (`forget_statement_answers`, from `record_schema_version`).
 pub fn statement_scope() -> StatementScope {
+    // An enclosing statement's kept id counters (a write statement run from
+    // inside another) are written back before this one asks og_id_alloc.
+    flush_ids();
     SCOPE_DEPTH.with(|d| d.set(d.get() + 1));
     SCOPE_STMT.with(|s| s.set(unsafe { pg_sys::GetCurrentStatementStartTimestamp() }));
     forget_statement_answers();
@@ -1319,6 +1529,14 @@ pub struct StatementScope(());
 
 impl Drop for StatementScope {
     fn drop(&mut self) {
+        // The statement succeeded: its id counters go back to og_id_alloc.
+        // It failed: the rows that used them are rolled back with the first
+        // allocation, so the counters are only forgotten.
+        if std::thread::panicking() {
+            ID_RUNS.with(|r| r.borrow_mut().clear());
+        } else {
+            flush_ids();
+        }
         SCOPE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
         forget_statement_answers();
     }
@@ -1328,6 +1546,7 @@ impl Drop for StatementScope {
 /// and the write path's label answers (`cypher::eval`).
 pub fn forget_statement_answers() {
     ROLES_OK.with(|c| c.borrow_mut().clear());
+    ANSWERS.with(|a| *a.borrow_mut() = StatementAnswers::default());
     crate::cypher::eval::clear_label_cache();
 }
 
@@ -1336,8 +1555,7 @@ pub fn forget_statement_answers() {
 /// checked once (`statement_scope`).
 fn validate_roles(tid: i32, rel_type: &str, src: i64, dst: i64) {
     let key = (tid, id::id_type(src), id::id_type(dst));
-    let scoped = SCOPE_DEPTH.with(|d| d.get() > 0)
-        && SCOPE_STMT.with(|s| s.get()) == unsafe { pg_sys::GetCurrentStatementStartTimestamp() };
+    let scoped = scoped();
     if scoped && ROLES_OK.with(|c| c.borrow().contains(&key)) {
         return;
     }

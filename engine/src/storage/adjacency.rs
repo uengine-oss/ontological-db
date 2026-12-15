@@ -77,7 +77,9 @@ pub fn append(src: i64, etype: i32, dir: char, nbr: i64, eid: i64) {
     let d = dir.to_string();
     for _ in 0..APPEND_ATTEMPTS {
         for sql in [APPEND_TAIL, APPEND_OPEN] {
-            let placed = crate::spiu::one_mut::<i32>(
+            // Planned on every call: og_adj grows under a long write (see
+            // `spiu::run_kept_by_key`).
+            let (_, placed) = crate::spiu::run_kept_by_key(
                 sql,
                 &[
                     src.into(),
@@ -87,8 +89,7 @@ pub fn append(src: i64, etype: i32, dir: char, nbr: i64, eid: i64) {
                     eid.into(),
                     CHUNK.into(),
                 ],
-            )
-            .expect("adjacency append failed");
+            );
             if placed.is_some() {
                 return;
             }

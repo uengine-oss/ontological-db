@@ -280,7 +280,7 @@ pub fn resolve_or_create_label_set(gid: i32, graph: &str, labels: &[String], kin
     // to create or adopt, so no catalog lock (D27). Taking it here on every
     // write serialised all Cypher writes to a graph until commit, whether or
     // not they changed its schema.
-    if let Some(t) = existing_label_chain(gid, labels) {
+    if let Some(t) = crate::storage::label_chain_kept(gid, labels, || existing_label_chain(gid, labels)) {
         return t;
     }
     // Hold the graph's catalog lock across the whole look-then-create loop.

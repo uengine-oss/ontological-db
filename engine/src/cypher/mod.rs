@@ -630,6 +630,18 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
     // produced (D42, E43: it fell through to the catch-all below and was
     // ignored, leaving its variables null).
     let reading = |c: &&Clause| matches!(c, Clause::Match { .. } | Clause::Unwind { .. } | Clause::Call { .. });
+    // Per CREATE clause run row by row: the variables it creates that no
+    // later clause reads beyond their id (D45). They are bound to the id
+    // (and, for a relationship, its type and ends) instead of being read
+    // back from the table for every row.
+    let unread: Vec<Vec<String>> = write_clauses
+        .iter()
+        .enumerate()
+        .map(|(i, c)| match c {
+            Clause::Create(pats) => created_unread(pats, &write_clauses[i + 1..]),
+            _ => Vec::new(),
+        })
+        .collect();
     let mut rows = envs;
     let mut start = 0;
     loop {
@@ -654,7 +666,7 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
         let first = if bulk_done { start + 1 } else { start };
         let mut kept = Vec::with_capacity(rows.len());
         'rows: for mut env in rows {
-            for clause in &write_clauses[first..end] {
+            for (ci, clause) in write_clauses.iter().enumerate().take(end).skip(first) {
                 if renamed && matches!(clause, Clause::Set(items) | Clause::Remove(items)
                     if items.iter().all(|i| matches!(i, SetOp::Label { .. })))
                 {
@@ -666,7 +678,7 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
                 match clause {
                     Clause::Create(pats) => {
                         for p in pats {
-                            create_pattern(graph, gid, p, &mut env, params);
+                            create_pattern(graph, gid, p, &mut env, params, &unread[ci]);
                         }
                     }
                     Clause::Merge { pattern, on_create, on_match } => {
@@ -1566,6 +1578,81 @@ fn clauses_read(clauses: &[&Clause], var: &str) -> bool {
     false
 }
 
+/// The variables a CREATE clause run row by row creates whose properties no
+/// later clause reads (D45): `rest` reads them only by id, or writes their
+/// properties without reading them — `SET w.k = 1`, `SET w += {k: 1}`,
+/// `SET w:L`. Each of those was read back from its table after every row's
+/// CREATE (`og_node_json` / `og_edge_json`, about half of the cost of 20,000
+/// `CREATE (a)-[w:T]->(b) SET w.k = …` rows). `SET w = {…}` replaces, which
+/// needs the properties it clears, so it counts as reading; so does any
+/// expression naming the variable, and anything `clauses_read` counts.
+fn created_unread(pats: &[Pattern], rest: &[&Clause]) -> Vec<String> {
+    let mut created: Vec<&str> = Vec::new();
+    for p in pats {
+        if p.path_var.is_some() {
+            return Vec::new();
+        }
+        for el in &p.elems {
+            match el {
+                PatElem::Node(n) if !n.labels.is_empty() || !n.props.is_empty() => created.extend(n.var.as_deref()),
+                PatElem::Rel(r) => created.extend(r.var.as_deref()),
+                _ => {}
+            }
+        }
+    }
+    let in_clause = |v: &str| {
+        pats.iter().any(|p| {
+            p.elems.iter().any(|el| match el {
+                PatElem::Node(n) => n.props.iter().any(|(_, e)| mentions(e, v)),
+                PatElem::Rel(r) => r.props.iter().any(|(_, e)| mentions(e, v)),
+            })
+        })
+    };
+    created
+        .into_iter()
+        .filter(|v| !in_clause(v) && !clauses_read_beyond_set(rest, v))
+        .map(str::to_string)
+        .collect()
+}
+
+/// `clauses_read`, except that a SET or REMOVE that only writes properties or
+/// labels of `var` — values that do not mention it, a merging map — does not
+/// read it.
+fn clauses_read_beyond_set(clauses: &[&Clause], var: &str) -> bool {
+    for (i, c) in clauses.iter().enumerate() {
+        match c {
+            Clause::Set(items) | Clause::Remove(items) => {
+                let reads = items.iter().any(|it| match it {
+                    SetOp::Prop { value, .. } => mentions(value, var),
+                    SetOp::Map { var: v, value, merge } => mentions(value, var) || (v == var && !*merge),
+                    SetOp::Label { .. } => false,
+                });
+                if reads {
+                    return true;
+                }
+            }
+            Clause::With { proj, .. } => {
+                if clauses_read(&clauses[i..=i], var) {
+                    return true;
+                }
+                let passed = proj
+                    .items
+                    .iter()
+                    .any(|it| matches!(&it.expr, Expr::Var(v) if v == var && it.alias.as_deref().unwrap_or(v) == var));
+                if !passed {
+                    return false;
+                }
+            }
+            _ => {
+                if clauses_read(&clauses[i..=i], var) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Bind `var` to the created ids in every row: the whole entity when a later
 /// clause may read it, otherwise only the id a later pattern needs.
 ///
@@ -1609,7 +1696,9 @@ fn bind_bulk(envs: &mut [eval::Env], var: &str, ids: &[i64], full: bool, node_ty
     }
 }
 
-fn create_pattern(graph: &str, gid: i32, p: &Pattern, env: &mut eval::Env, params: &Value) {
+/// `unread`: variables bound to what was created without reading it back —
+/// see `created_unread`.
+fn create_pattern(graph: &str, gid: i32, p: &Pattern, env: &mut eval::Env, params: &Value, unread: &[String]) {
     let mut prev: Option<i64> = None;
     let mut pending: Option<&RelPat> = None;
 
@@ -1636,13 +1725,14 @@ fn create_pattern(graph: &str, gid: i32, p: &Pattern, env: &mut eval::Env, param
                         let props = props_json(&np.props, env, params);
                         let id = crate::storage::create_node_inner(gid, tid, label, props);
                         if let Some(v) = &np.var {
-                            env.insert(v.clone(), node_json(id));
+                            let bound = if unread.contains(v) { json!({ "_id": id }) } else { node_json(id) };
+                            env.insert(v.clone(), bound);
                         }
                         id
                     }
                 };
                 if let (Some(src), Some(rel)) = (prev, pending.take()) {
-                    create_rel(graph, gid, rel, src, id, env, params);
+                    create_rel(graph, gid, rel, src, id, env, params, unread);
                 }
                 prev = Some(id);
             }
@@ -1651,7 +1741,8 @@ fn create_pattern(graph: &str, gid: i32, p: &Pattern, env: &mut eval::Env, param
     }
 }
 
-fn create_rel(graph: &str, gid: i32, rel: &RelPat, a: i64, b: i64, env: &mut eval::Env, params: &Value) {
+#[allow(clippy::too_many_arguments)]
+fn create_rel(graph: &str, gid: i32, rel: &RelPat, a: i64, b: i64, env: &mut eval::Env, params: &Value, unread: &[String]) {
     if rel.types.len() != 1 {
         error!("CREATE requires exactly one relationship type");
     }
@@ -1670,7 +1761,13 @@ fn create_rel(graph: &str, gid: i32, rel: &RelPat, a: i64, b: i64, env: &mut eva
     let props = props_json(&rel.props, env, params);
     let eid = crate::storage::create_edge_inner(gid, tid, &rel.types[0], src, dst, props);
     if let Some(v) = &rel.var {
-        env.insert(v.clone(), edge_json(eid));
+        // `_src` is what tells a relationship from a node (`apply_set`).
+        let bound = if unread.contains(v) {
+            json!({ "_id": eid, "_type": rel.types[0], "_src": src, "_dst": dst })
+        } else {
+            edge_json(eid)
+        };
+        env.insert(v.clone(), bound);
     }
 }
 
@@ -1809,7 +1906,7 @@ fn merge_pattern(
             }
         }
     }
-    create_pattern(graph, gid, p, env, params);
+    create_pattern(graph, gid, p, env, params, &[]);
     apply_set(on_create, env, params, written);
 }
 
@@ -2092,7 +2189,7 @@ fn props_json(props: &[(String, Expr)], env: &eval::Env, params: &Value) -> Valu
 }
 
 fn node_json(id: i64) -> Value {
-    crate::spiu::one::<JsonB>("SELECT og_node_json($1)", &[id.into()])
+    crate::spiu::one_kept::<JsonB>("SELECT og_node_json($1)", &[id.into()])
         .ok()
         .flatten()
         .map(|j| j.0)
@@ -2100,7 +2197,7 @@ fn node_json(id: i64) -> Value {
 }
 
 fn edge_json(id: i64) -> Value {
-    crate::spiu::one::<JsonB>("SELECT og_edge_json($1)", &[id.into()])
+    crate::spiu::one_kept::<JsonB>("SELECT og_edge_json($1)", &[id.into()])
         .ok()
         .flatten()
         .map(|j| j.0)

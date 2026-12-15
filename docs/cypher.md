@@ -224,6 +224,20 @@ them; a role or hierarchy change in another statement is always seen.
 2026-12-14, 20,000 `SET n:L` took 0.7 s rather than 0.07 s, and a label check
 asked before such a change inside the statement kept its old answer.)
 
+The same holds for what a property write or a row-by-row creation asks about
+its type (since 2026-12-15, D45): the type's table, kind and property columns
+and the role's write privileges are asked once per statement, and the write
+statements themselves (the UPDATE or INSERT per row, the adjacency append) are
+planned once per connection, not per row. Ids created row by row come from the
+type's counter once per statement; it is written back when the statement ends.
+A variable created row by row that the rest of the statement only writes to
+(`CREATE (a)-[w:T]->(b) SET w.k = 1`) is not read back from its table. A
+property another session adds while the statement runs is picked up by the
+next row that writes it. 20,000 rows of `MATCH (n:P) SET n.v = 1` take about
+0.27 s (before: 3.0 s); 20,000 relationships created and `SET` row by row
+1.4 s (before: 14 s). `MERGE` row by row still compiles and plans its lookup
+for every row (2.3 ms a row).
+
 **Bulk creation.** `UNWIND $rows AS r CREATE (n:L {…})` and
 `UNWIND $rows AS r MATCH (a …), (b …) CREATE (a)-[:T {…}]->(b)` are written
 set-based: one id range, one insert per table and one adjacency write per
@@ -236,9 +250,12 @@ Created nodes are read back only when a later clause reads them (`RETURN n`,
 `RETURN n.x`; not `RETURN count(*)`), in one statement over the type's table:
 20,000 rows with `RETURN count(*)` take about as long as without a `RETURN`
 (before 2026-12-14 each node was read back by itself, 600-700 ms). Returned
-rows keep the order of the input rows. Anything else (`MERGE`, `SET` after the `CREATE`, a path
-through a new node, `OPTIONAL MATCH` endpoints) runs row by row as before; so
-does every write under `SET og.bulk_write = off`. Constraints, privileges, RLS,
+rows keep the order of the input rows. Anything else runs row by row as before:
+`MERGE`; `SET`, `REMOVE`, `DELETE` or another `CREATE` after the `CREATE` before
+the next reading clause or aggregating `WITH`; a path through a new node or a
+path variable; a variable-length or untyped relationship; endpoints that are
+null in some row (`OPTIONAL MATCH`); a `CREATE` that reaches fewer than two
+rows; and every write under `SET og.bulk_write = off`. Constraints, privileges, RLS,
 temporal columns and `og_cypher_stats()` counters behave the same either way,
 and a failing row still fails the whole statement.
 
