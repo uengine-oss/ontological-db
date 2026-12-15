@@ -133,7 +133,6 @@ scored.filter(|(d,_)| *d <= cutoff).take(3)
 |---|---|---|
 | `variable 'x' is not defined in this query` | `UNBOUND_VARIABLE` | [compile.rs:1091, 1190](../../engine/src/cypher/compile.rs) |
 | `unknown function 'foo'. supported: count, sum, …` | `UNKNOWN_FUNCTION` | [compile.rs:1558-1565](../../engine/src/cypher/compile.rs) |
-| `property access is only supported on pattern variables` | `COMPILE_ERROR` | [compile.rs:1178](../../engine/src/cypher/compile.rs) |
 | `'p' is a path; use length(p) or nodes(p)` | `COMPILE_ERROR` | [compile.rs:1188](../../engine/src/cypher/compile.rs) |
 | `id() expects a pattern variable` | `COMPILE_ERROR` | [compile.rs:1451](../../engine/src/cypher/compile.rs) |
 | `this clause is only valid in a write query` | `COMPILE_ERROR` | [compile.rs:364](../../engine/src/cypher/compile.rs) |

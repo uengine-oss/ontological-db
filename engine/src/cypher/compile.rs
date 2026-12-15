@@ -3185,6 +3185,10 @@ impl Compiler {
                     }
                     _ => {}
                 }
+            } else {
+                // `{v: 1}.v`, `m.a.b`, `$m.v` (D45).
+                let doc = self.as_json(base)?;
+                return Ok(format!("(({doc}) -> {})", sql_str(prop)));
             }
         }
         self.expr(e, None)
@@ -3369,8 +3373,12 @@ impl Compiler {
                 }
             }
             Expr::Prop(base, p) => {
+                // A key of a map that is no variable — `{v: 1}.v`, `m.a.b`,
+                // `$m.v` — read as a scalar binding's key is (D45; this was
+                // an error, and the write path answered).
                 let Expr::Var(v) = &**base else {
-                    return Err("property access is only supported on pattern variables".into());
+                    let doc = self.as_json(base)?;
+                    return Ok(json_key(&doc, p, hint));
                 };
                 match self.binds.get(v).cloned() {
                     Some(Bind::Node { alias, tid }) => self.prop_sql(&alias, tid, p).0,
@@ -4030,7 +4038,9 @@ impl Compiler {
                 Some(Bind::Scalar { sql }) if !matches!(self.sql_typed_scalars.get(sql), Some(None))),
             Expr::Prop(base, _) => match &**base {
                 Expr::Var(v) if matches!(self.binds.get(v), Some(Bind::Scalar { .. })) => true,
-                _ => self.untyped_prop(e),
+                Expr::Var(_) => self.untyped_prop(e),
+                // A key of a map literal, a parameter or another key (D45).
+                _ => true,
             },
             Expr::Func { name, .. } => {
                 matches!(name.to_ascii_lowercase().as_str(), "head" | "last" | "element_at")
@@ -4216,7 +4226,7 @@ impl Compiler {
     /// A key of a map carried as jsonb (`row.a` of `UNWIND $rows AS row`,
     /// `m.f` of `WITH n AS m`): read with `->` it keeps its JSON type.
     fn scalar_key(&self, e: &Expr) -> bool {
-        matches!(e, Expr::Prop(b, _) if matches!(&**b, Expr::Var(v) if matches!(self.binds.get(v), Some(Bind::Scalar { .. }))))
+        matches!(e, Expr::Prop(b, _) if !matches!(&**b, Expr::Var(_)) || matches!(&**b, Expr::Var(v) if matches!(self.binds.get(v), Some(Bind::Scalar { .. }))))
     }
 
     /// Whether `coalesce(…)` is computed over jsonb: a branch is jsonb, a

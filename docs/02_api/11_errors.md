@@ -191,8 +191,8 @@ NOTICE:  label 'Persn' does not exist in graph 'default' — matching nothing. d
 | `engine/src/typeql/parser.rs:179` | TypeQL |
 
 Cypher 컴파일러가 내는 오류 중 `"not supported"`를 포함하는 것은 없다.
-`compile.rs:1178`의 `property access is only supported on pattern variables`는
-`"only supported"`이지 `"not supported"`가 아니다.
+(예전의 `property access is only supported on pattern variables`는 2026-12-15(D45)에
+없어졌다. 맵 리터럴·매개변수·중첩 키의 `.`이 이제 읽힌다.)
 
 ### 4.4 ⚠️ 원문 문서와의 불일치
 

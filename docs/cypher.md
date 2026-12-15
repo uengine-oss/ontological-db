@@ -357,6 +357,11 @@ arguments to a function"). A literal made only of constants is compiled to
 one jsonb constant; `x IN [constants]` against a declared property is SQL's
 `IN`, whatever the length.
 
+A key of any map reads with `.`: `{v: 1}.v`, `m.a.b`, `$m.v`, `[{v: 1}][0].v`;
+a missing key is null. (Before 2026-12-15 only a variable's key read on the read
+path — the others failed with "property access is only supported on pattern
+variables" — while the write path answered.)
+
 Comparisons follow Cypher's value equality whether or not the property has a
 declared column. A property without one — on an unlabelled node (`(m {x: 1})`,
 also when a hop reaches it), in `__ext`, on a label `MERGE` creates — is

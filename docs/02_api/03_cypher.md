@@ -490,7 +490,6 @@ $$);
 |---|---|---|
 | 알 수 없는 함수 (`shortestPath` 포함) | `unknown function '<f>'. supported: …` | [compile.rs:1559](../../engine/src/cypher/compile.rs#L1559) |
 | 미정의 변수 | `variable '<v>' is not defined in this query` | [compile.rs:1091](../../engine/src/cypher/compile.rs#L1091) |
-| 패턴 변수 아닌 것에 프로퍼티 접근 | `property access is only supported on pattern variables` | [compile.rs:1178](../../engine/src/cypher/compile.rs#L1178) |
 | 경로 변수에 `.prop` | `'<v>' is a path; use length(<v>) or nodes(<v>)` | [compile.rs:1188](../../engine/src/cypher/compile.rs#L1188) |
 | `id()`/`labels()`/`type()`에 비패턴 인자 | `id() expects a pattern variable` 등 | [compile.rs:1451](../../engine/src/cypher/compile.rs#L1451) |
 | 읽기 질의에 쓰기 절 | `this clause is only valid in a write query` | [compile.rs:364](../../engine/src/cypher/compile.rs#L364) |
