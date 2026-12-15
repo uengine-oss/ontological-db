@@ -1,5 +1,7 @@
 //! Reading one node whose type is known only at run time — `og__node_json`
-//! and `og__node_prop`.
+//! and `og__node_prop` — and one relationship likewise, `og__edge_json` and
+//! `og__edge_prop` (D45: `og_edge_json` per row, for a relationship matched
+//! without a type, cost as `og_node_json` did).
 //!
 //! A node reached by a hop, named by id or found at the end of a traversal
 //! carries no label the compiler could turn into a view, so its properties
@@ -59,8 +61,9 @@ struct TypeInfo {
 }
 
 thread_local! {
-    /// (type id, property or None for the whole node) → kept statement.
-    static READERS: RefCell<HashMap<(i32, Option<String>), Reader>> = RefCell::new(HashMap::new());
+    /// (type id, property or None for the whole element, read as a
+    /// relationship) → kept statement.
+    static READERS: RefCell<HashMap<(i32, Option<String>, bool), Reader>> = RefCell::new(HashMap::new());
     /// type id → its catalog entry. Filled a graph at a time: the first node
     /// of a graph read under a schema version loads all its types in one
     /// query, so a hop that lands on many types pays one catalog read, not
@@ -78,12 +81,12 @@ fn usable(epoch: i64, xid: Option<pg_sys::TransactionId>, want: i64) -> bool {
 
 /// The statement text for (tid, prop), from the catalog as it is now —
 /// `epoch` is the schema version read before it — and the transaction it is
-/// confined to. Runs inside an SPI connection.
-fn reader_sql(tid: i32, prop: Option<&str>, epoch: i64) -> (String, Option<pg_sys::TransactionId>) {
+/// confined to; `edge`: for a relationship. Runs inside an SPI connection.
+fn reader_sql(tid: i32, prop: Option<&str>, epoch: i64, edge: bool) -> (String, Option<pg_sys::TransactionId>) {
     TYPES.with(|cell| {
         let fresh = cell.borrow().get(&tid).is_some_and(|i| usable(i.epoch, i.xid, epoch));
         if !fresh {
-            let types = super::compile::stored_node_types_beside(tid);
+            let types = super::compile::stored_types_beside(tid);
             let xid = match types.first() {
                 Some((gid, _)) if super::compile::schema_changed_in_this_transaction(*gid) => {
                     Some(unsafe { pg_sys::GetCurrentTransactionId() })
@@ -104,13 +107,17 @@ fn reader_sql(tid: i32, prop: Option<&str>, epoch: i64) -> (String, Option<pg_sy
         }
         let m = cell.borrow();
         let info = m.get(&tid).expect("inserted above");
+        let f = if edge { "og_edge_json" } else { "og_node_json" };
         let sql = match &info.t {
-            Some(t) => super::compile::stored_node_read_sql(t, prop),
+            Some(t) if t.is_edge() == edge => super::compile::stored_node_read_sql(t, prop),
+            // A node asked for as a relationship or the other way round: not
+            // in og_edge (og_node), so og_edge_json (og_node_json) is NULL.
+            Some(_) => "SELECT NULL::jsonb WHERE $1 IS NULL".to_string(),
             // Not a type stored in a table here (it has no rows in og_node,
             // or its table is gone): whatever og_node_json says.
             None => match prop {
-                None => "SELECT og_node_json($1)".to_string(),
-                Some(p) => format!("SELECT og_node_json($1) -> {}", super::compile::sql_str(p)),
+                None => format!("SELECT {f}($1)"),
+                Some(p) => format!("SELECT {f}($1) -> {}", super::compile::sql_str(p)),
             },
         };
         (sql, info.xid)
@@ -119,8 +126,8 @@ fn reader_sql(tid: i32, prop: Option<&str>, epoch: i64) -> (String, Option<pg_sy
 
 /// Write and prepare the statement for (tid, prop). Runs inside an SPI
 /// connection.
-unsafe fn prepare_reader(tid: i32, prop: Option<&str>, epoch: i64) -> Reader {
-    let (sql, xid) = reader_sql(tid, prop, epoch);
+unsafe fn prepare_reader(tid: i32, prop: Option<&str>, epoch: i64, edge: bool) -> Reader {
+    let (sql, xid) = reader_sql(tid, prop, epoch, edge);
     let c = CString::new(sql.as_str()).expect("no NUL in generated SQL");
     let mut argtypes = [pg_sys::INT8OID];
     let plan = pg_sys::SPI_prepare(c.as_ptr(), 1, argtypes.as_mut_ptr());
@@ -133,11 +140,26 @@ unsafe fn prepare_reader(tid: i32, prop: Option<&str>, epoch: i64) -> Reader {
 
 /// Run the kept statement for (tid, prop) on `id`; its one jsonb value, in
 /// the caller's memory context, or None.
-unsafe fn read(id: i64, tid: i32, prop: Option<String>, epoch: i64) -> Option<pg_sys::Datum> {
+unsafe fn read(id: i64, tid: i32, prop: Option<String>, epoch: i64, edge: bool) -> Option<pg_sys::Datum> {
+    read_as(id, tid, prop, epoch, edge, true)
+}
+
+/// [`read`]; `read_only` false for the write path, whose element was written
+/// by the statement still running: a read-only execution keeps the
+/// statement's snapshot and would not see it (as `og_node_json` called from
+/// there does, through a fresh one).
+unsafe fn read_as(
+    id: i64,
+    tid: i32,
+    prop: Option<String>,
+    epoch: i64,
+    edge: bool,
+    read_only: bool,
+) -> Option<pg_sys::Datum> {
     if pg_sys::SPI_connect() < 0 {
         error!("SPI_connect failed");
     }
-    let key = (tid, prop);
+    let key = (tid, prop, edge);
     let plan = READERS.with(|cell| {
         let mut m = cell.borrow_mut();
         // Hot path: the compiled SQL's version is the one the kept statement
@@ -162,14 +184,14 @@ unsafe fn read(id: i64, tid: i32, prop: Option<String>, epoch: i64) -> Option<pg
                 pg_sys::SPI_freeplan(r.plan);
             }
         }
-        let r = prepare_reader(key.0, key.1.as_deref(), now);
+        let r = prepare_reader(key.0, key.1.as_deref(), now, edge);
         let plan = r.plan;
         m.insert(key.clone(), r);
         plan
     });
     let mut values = [pg_sys::Datum::from(id)];
     let nulls = [b' ' as std::ffi::c_char];
-    let rc = pg_sys::SPI_execute_plan(plan, values.as_mut_ptr(), nulls.as_ptr(), true, 2);
+    let rc = pg_sys::SPI_execute_plan(plan, values.as_mut_ptr(), nulls.as_ptr(), read_only, 2);
     if rc != pg_sys::SPI_OK_SELECT as i32 {
         error!("node read for type {} failed (SPI code {rc})", key.0);
     }
@@ -203,7 +225,7 @@ pub unsafe extern "C-unwind" fn og__node_json(fcinfo: pg_sys::FunctionCallInfo) 
     let id = pgrx::fcinfo::pg_getarg::<i64>(fcinfo, 0).unwrap_or_default();
     let tid = pgrx::fcinfo::pg_getarg::<i32>(fcinfo, 1).unwrap_or_default();
     let epoch = pgrx::fcinfo::pg_getarg::<i64>(fcinfo, 2).unwrap_or_default();
-    match read(id, tid, None, epoch) {
+    match read(id, tid, None, epoch, false) {
         Some(d) => d,
         None => pgrx::fcinfo::pg_return_null(fcinfo),
     }
@@ -224,8 +246,60 @@ pub unsafe extern "C-unwind" fn og__node_prop(fcinfo: pg_sys::FunctionCallInfo) 
     let tid = pgrx::fcinfo::pg_getarg::<i32>(fcinfo, 1).unwrap_or_default();
     let prop = pgrx::fcinfo::pg_getarg::<String>(fcinfo, 2).unwrap_or_default();
     let epoch = pgrx::fcinfo::pg_getarg::<i64>(fcinfo, 3).unwrap_or_default();
-    match read(id, tid, Some(prop), epoch) {
+    match read(id, tid, Some(prop), epoch, false) {
         Some(d) => d,
         None => pgrx::fcinfo::pg_return_null(fcinfo),
+    }
+}
+
+/// `og__edge_json(id, epoch)`: `og_edge_json(id)` from a kept statement over
+/// the table of the relationship's type — the type in its id, which a
+/// relationship keeps for life (D45). As `og__node_json`, it runs as the
+/// caller: the table's privileges and row-level security decide. STRICT.
+#[no_mangle]
+pub extern "C" fn pg_finfo_og__edge_json() -> &'static pg_sys::Pg_finfo_record {
+    const V1: pg_sys::Pg_finfo_record = pg_sys::Pg_finfo_record { api_version: 1 };
+    &V1
+}
+
+#[no_mangle]
+#[pg_guard]
+pub unsafe extern "C-unwind" fn og__edge_json(fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum {
+    let id = pgrx::fcinfo::pg_getarg::<i64>(fcinfo, 0).unwrap_or_default();
+    let epoch = pgrx::fcinfo::pg_getarg::<i64>(fcinfo, 1).unwrap_or_default();
+    match read(id, crate::id::id_type(id), None, epoch, true) {
+        Some(d) => d,
+        None => pgrx::fcinfo::pg_return_null(fcinfo),
+    }
+}
+
+/// `og__edge_prop(id, prop, epoch)`: `og_edge_json(id) -> prop`.
+#[no_mangle]
+pub extern "C" fn pg_finfo_og__edge_prop() -> &'static pg_sys::Pg_finfo_record {
+    const V1: pg_sys::Pg_finfo_record = pg_sys::Pg_finfo_record { api_version: 1 };
+    &V1
+}
+
+#[no_mangle]
+#[pg_guard]
+pub unsafe extern "C-unwind" fn og__edge_prop(fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum {
+    let id = pgrx::fcinfo::pg_getarg::<i64>(fcinfo, 0).unwrap_or_default();
+    let prop = pgrx::fcinfo::pg_getarg::<String>(fcinfo, 1).unwrap_or_default();
+    let epoch = pgrx::fcinfo::pg_getarg::<i64>(fcinfo, 2).unwrap_or_default();
+    match read(id, crate::id::id_type(id), Some(prop), epoch, true) {
+        Some(d) => d,
+        None => pgrx::fcinfo::pg_return_null(fcinfo),
+    }
+}
+
+/// `og_node_json(id)` (`edge`: `og_edge_json(id)`) of an element of type
+/// `tid`, for the write path: the kept statement, under the schema version
+/// as it is now (D45).
+pub(crate) fn element_value(id: i64, tid: i32, edge: bool) -> Option<serde_json::Value> {
+    use pgrx::datum::FromDatum;
+    unsafe {
+        // No version to offer: `read` takes the one the catalog is at.
+        let d = read_as(id, tid, None, i64::MIN, edge, false)?;
+        pgrx::JsonB::from_polymorphic_datum(d, false, pg_sys::JSONBOID).map(|j| j.0)
     }
 }

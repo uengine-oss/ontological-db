@@ -108,6 +108,20 @@ plans a statement per call: 3,000 rows reached by one hop took about 90–115 ms
 here, now 17–33 ms.) A database whose SQL
 predates the two functions compiles to `og_node_json` as before.
 
+A relationship matched without a type (`()-[r]->()`, `(a:P)-[r]->(b)`) is read
+the same way, by `og__edge_json(id, epoch)` and `og__edge_prop(id, prop,
+epoch)`: a statement per relationship type over its table, the type being the
+one in the id. They give what `og_edge_json(id)` gives, including its
+row-level security: a relationship with an end the role cannot see is NULL.
+Checking `og_edge` keeps a per-row index probe (and, with row-level
+security on a node type, its policy) that a typed `[r:K]`, read through the
+relationship's view, does not pay. (Before 2026-12-15 each row called
+`og_edge_json`: `MATCH ()-[r]->() RETURN r` over the 60,000 relationships of
+the standard graph took 1.9 s, now 0.57 s, 0.96 s for a reader under
+row-level security (2.3 s before); a typed `[r:K]` takes 0.35 s.) A database whose SQL predates them compiles to `og_edge_json` as
+before. Nodes and relationships the write path creates are read back the same
+way, not through `og_node_json` / `og_edge_json`.
+
 Variable-length paths never repeat a relationship within one path, which is what
 keeps a cycle from expanding forever. A bound left out follows Cypher: a missing
 lower bound is 1, a missing upper bound is unbounded — capped here at the

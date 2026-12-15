@@ -114,11 +114,12 @@ SELECT pg_temp.expect('RETURN n',
        pg_temp.cost('UNWIND $rows AS r CREATE (n:Q {q: r.q}) RETURN n', p), 'og_node_json 0, og_id_alloc 1') FROM params;
 SELECT pg_temp.expect('RETURN count(n)',
        pg_temp.cost('UNWIND $rows AS r CREATE (n:Q {q: r.q}) RETURN count(n) AS c', p), 'og_node_json 0, og_id_alloc 1') FROM params;
--- the per-row path, for contrast: one og_node_json per row; the ids come
--- from og_id_alloc once and are written back once at the end (D45)
+-- the per-row path, for contrast: the ids come from og_id_alloc once and are
+-- written back once at the end; the node is read by the kept statement for its
+-- type, not og_node_json per row (D45)
 SELECT pg_temp.expect('per row RETURN n',
        (SELECT pg_temp.cost('UNWIND $rows AS r CREATE (n:Q {q: r.q}) RETURN n', p) FROM set_config('og.bulk_write', 'off', false)),
-       'og_node_json 50, og_id_alloc 2') FROM params;
+       'og_node_json 0, og_id_alloc 2') FROM params;
 RESET og.bulk_write;
 
 \echo OG_TEST_END

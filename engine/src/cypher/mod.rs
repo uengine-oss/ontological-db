@@ -1665,15 +1665,22 @@ fn clauses_read_beyond_set(clauses: &[&Clause], var: &str) -> bool {
 /// table here, are read per id as before.
 fn bind_bulk(envs: &mut [eval::Env], var: &str, ids: &[i64], full: bool, node_type: Option<i32>) {
     let values: Vec<Value> = if full {
-        let stored = node_type.and_then(|tid| {
-            compile::stored_node_types_beside(tid).into_iter().map(|(_, t)| t).find(|t| t.tid() == tid)
-        });
+        let stored = match node_type {
+            Some(tid) => {
+                compile::stored_node_types_beside(tid).into_iter().map(|(_, t)| t).find(|t| t.tid() == tid)
+            }
+            // Edges of one type, in its table, likewise (D45).
+            None => ids.first().map(|id| crate::id::id_type(*id)).and_then(|tid| {
+                compile::stored_types_beside(tid).into_iter().map(|(_, t)| t).find(|t| t.tid() == tid && t.is_edge())
+            }),
+        };
         let sql = match &stored {
             Some(t) => format!(
-                "SELECT (SELECT {} FROM {} WHERE id = u.id) \
+                "SELECT (SELECT {} FROM {} WHERE id = u.id{}) \
                    FROM unnest($1::int8[]) WITH ORDINALITY AS u(id, o) ORDER BY u.o",
                 compile::stored_node_json(t),
-                t.table()
+                t.table(),
+                compile::stored_visible(t, "u.id")
             ),
             None => {
                 let json_fn = if node_type.is_some() { "og_node_json" } else { "og_edge_json" };
@@ -1725,7 +1732,7 @@ fn create_pattern(graph: &str, gid: i32, p: &Pattern, env: &mut eval::Env, param
                         let props = props_json(&np.props, env, params);
                         let id = crate::storage::create_node_inner(gid, tid, label, props);
                         if let Some(v) = &np.var {
-                            let bound = if unread.contains(v) { json!({ "_id": id }) } else { node_json(id) };
+                            let bound = if unread.contains(v) { json!({ "_id": id }) } else { node_json(id, tid) };
                             env.insert(v.clone(), bound);
                         }
                         id
@@ -2188,20 +2195,14 @@ fn props_json(props: &[(String, Expr)], env: &eval::Env, params: &Value) -> Valu
     Value::Object(m)
 }
 
-fn node_json(id: i64) -> Value {
-    crate::spiu::one_kept::<JsonB>("SELECT og_node_json($1)", &[id.into()])
-        .ok()
-        .flatten()
-        .map(|j| j.0)
-        .unwrap_or(json!({ "_id": id }))
+/// `og_node_json(id)` of a node just created as type `tid`, from the kept
+/// statement for that type (D45: the PL/pgSQL one per row).
+fn node_json(id: i64, tid: i32) -> Value {
+    node_read::element_value(id, tid, false).unwrap_or(json!({ "_id": id }))
 }
 
 fn edge_json(id: i64) -> Value {
-    crate::spiu::one_kept::<JsonB>("SELECT og_edge_json($1)", &[id.into()])
-        .ok()
-        .flatten()
-        .map(|j| j.0)
-        .unwrap_or(json!({ "_id": id }))
+    node_read::element_value(id, crate::id::id_type(id), true).unwrap_or(json!({ "_id": id }))
 }
 
 // --------------------------------------------------------------------------

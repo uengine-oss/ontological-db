@@ -220,9 +220,10 @@ pub struct Compiler {
     /// Set by `compile_pattern` for the node it is binding: read it per id
     /// (`og_node` + `og_node_json`), not through the union.
     unlabelled_lookup: bool,
-    /// The schema version to pass `og__node_json` / `og__node_prop`, or None
-    /// where this database lacks them; looked up once — see `node_reader`.
-    node_reader: std::cell::Cell<Option<Option<i64>>>,
+    /// The schema version to pass `og__node_json` / `og__node_prop`, and
+    /// `og__edge_json` / `og__edge_prop` (D45), or None where this database
+    /// lacks them; looked up once — see `node_reader`.
+    node_reader: std::cell::Cell<Option<(Option<i64>, Option<i64>)>>,
     /// Whether og__arith, og__sum, og__float_json and og__type_error exist
     /// (D44); looked up once — see `value_fns`.
     value_fns: std::cell::Cell<Option<bool>>,
@@ -391,6 +392,9 @@ pub(crate) struct StoredNodeType {
     /// property at without building its jsonb first (D41) — or a float
     /// (`'f'`, written with its fraction, E45).
     col_kinds: Vec<(String, char)>,
+    /// A relationship type (its table `og_data.e_N`, with `src` and `dst`):
+    /// listed only by [`stored_types_beside`], for `og__edge_json` (D45).
+    edge: bool,
 }
 
 /// The joins and predicates of one OPTIONAL MATCH.
@@ -529,17 +533,31 @@ impl Compiler {
     }
 
     fn node_reader(&self) -> Option<i64> {
+        self.readers().0
+    }
+
+    /// [`Compiler::node_reader`] for `og__edge_json` / `og__edge_prop`
+    /// (D45): a database whose functions predate them reads relationships
+    /// through `og_edge_json`, as before.
+    fn edge_reader(&self) -> Option<i64> {
+        self.readers().1
+    }
+
+    fn readers(&self) -> (Option<i64>, Option<i64>) {
         if let Some(v) = self.node_reader.get() {
             return v;
         }
-        let have = pgrx::spi::Spi::get_one::<bool>(
+        // One query for both pairs: the probe is part of every compile that
+        // reads an element per id.
+        let (node, edge) = pgrx::spi::Spi::get_two::<bool, bool>(
             "SELECT to_regprocedure('og__node_json(int8,int4,int8)') IS NOT NULL \
-                AND to_regprocedure('og__node_prop(int8,int4,text,int8)') IS NOT NULL",
+                AND to_regprocedure('og__node_prop(int8,int4,text,int8)') IS NOT NULL, \
+                    to_regprocedure('og__edge_json(int8,int8)') IS NOT NULL \
+                AND to_regprocedure('og__edge_prop(int8,text,int8)') IS NOT NULL",
         )
-        .ok()
-        .flatten()
-        .unwrap_or(false);
-        let v = have.then(super::schema_epoch);
+        .unwrap_or((None, None));
+        let epoch = if node.unwrap_or(false) || edge.unwrap_or(false) { Some(super::schema_epoch()) } else { None };
+        let v = (epoch.filter(|_| node.unwrap_or(false)), epoch.filter(|_| edge.unwrap_or(false)));
         self.node_reader.set(Some(v));
         v
     }
@@ -2990,6 +3008,14 @@ impl Compiler {
         }
     }
 
+    /// `og_edge_json(id) -> prop` for a relationship without a view alias.
+    fn edge_prop_json(&self, id_expr: &str, prop: &str) -> String {
+        match self.edge_reader() {
+            Some(e) => format!("og__edge_prop({id_expr}, {}, {e})", sql_str(prop)),
+            None => format!("(og_edge_json({id_expr}) -> {})", sql_str(prop)),
+        }
+    }
+
     /// [`Compiler::prop_sql`] for a relationship read through its view: `_src`
     /// and `_dst` are its ends, as `RETURN r` shows them (D45).
     fn rel_prop_sql(&self, alias: &str, tid: Option<i32>, prop: &str) -> (String, Option<String>) {
@@ -3065,7 +3091,7 @@ impl Compiler {
                     // That path needs the same `->` reading as the others, or a
                     // list-valued property arrives here as text.
                     Some(Bind::Rel { id_expr, .. }) => {
-                        return Ok(format!("(og_edge_json({id_expr}) -> {})", sql_str(prop)))
+                        return Ok(self.edge_prop_json(&id_expr, prop))
                     }
                     Some(Bind::Scalar { sql }) => {
                         return Ok(format!("(({sql}) -> {})", sql_str(prop)))
@@ -3139,7 +3165,10 @@ impl Compiler {
             Some(Bind::Node { alias, tid }) => Ok(self.node_json(&alias, tid)),
             Some(Bind::Rel { alias, tid, id_expr }) => Ok(match (alias, tid) {
                 (Some(a), Some(t)) => self.rel_json(&a, t),
-                _ => format!("og_edge_json({id_expr})"),
+                _ => match self.edge_reader() {
+                    Some(e) => format!("og__edge_json({id_expr}, {e})"),
+                    None => format!("og_edge_json({id_expr})"),
+                },
             }),
             Some(Bind::Path { hops_expr }) => Ok(hops_expr),
             Some(Bind::Scalar { sql }) => Ok(sql),
@@ -3265,9 +3294,11 @@ impl Compiler {
                     // property — that is `bigint = text`, which PostgreSQL
                     // refuses. Read it out at the type asked for, as a
                     // parameter is.
-                    Some(Bind::Rel { id_expr, .. }) => {
-                        json_key(&format!("og_edge_json({id_expr})"), p, hint)
-                    }
+                    Some(Bind::Rel { id_expr, .. }) => match self.edge_reader() {
+                        // `doc -> p` of the whole relationship, read alone.
+                        Some(_) => json_key_of(&self.edge_prop_json(&id_expr, p), hint),
+                        None => json_key(&format!("og_edge_json({id_expr})"), p, hint),
+                    },
                     Some(Bind::Scalar { sql }) => json_key(&sql, p, hint),
                     Some(Bind::Path { .. }) => {
                         return Err(format!("'{v}' is a path; use length({v}) or nodes({v})"))
@@ -5242,6 +5273,13 @@ fn type_labels_value(tid: i32, known: &mut HashMap<i32, Option<String>>) -> serd
 /// the table, whether it has `__ext`, and the declared properties present in
 /// it.
 fn query_stored_node_types(cond: &str, arg: i32) -> Vec<(i32, StoredNodeType)> {
+    query_stored_types(cond, arg, false)
+}
+
+/// [`query_stored_node_types`], with `edges` the relationship types stored in
+/// tables here as well — what `og_edge_json` reads of them.
+fn query_stored_types(cond: &str, arg: i32, edges: bool) -> Vec<(i32, StoredNodeType)> {
+    let edge_tables = if edges { " OR t.storage_table LIKE 'og\\_data.e\\_%'" } else { "" };
     let sql = format!(
         "SELECT t.type_id, t.name, t.storage_table,
                 EXISTS (SELECT 1 FROM pg_attribute a
@@ -5259,12 +5297,13 @@ fn query_stored_node_types(cond: &str, arg: i32) -> Vec<(i32, StoredNodeType)> {
                       ON a.attrelid = c.oid AND a.attname = p.column_name
                      AND a.attnum > 0 AND NOT a.attisdropped
                    WHERE p.type_id = t.type_id), '[]'::jsonb),
-                t.graph_id
+                t.graph_id,
+                t.storage_table LIKE 'og\\_data.e\\_%'
            FROM og_catalog.type t
            JOIN pg_class c ON c.oid = to_regclass(t.storage_table)
           WHERE {cond} AND c.relkind = 'r'
             AND (t.storage_table LIKE 'og\\_data.n\\_%'
-                 OR t.storage_table LIKE 'og\\_data.a\\_%')
+                 OR t.storage_table LIKE 'og\\_data.a\\_%'{edge_tables})
           ORDER BY t.type_id"
     );
     pgrx::spi::Spi::connect(|client| {
@@ -5304,6 +5343,7 @@ fn query_stored_node_types(cond: &str, arg: i32) -> Vec<(i32, StoredNodeType)> {
                             has_ext: r.get::<bool>(4).ok().flatten().unwrap_or(false),
                             props,
                             col_kinds,
+                            edge: r.get::<bool>(7).ok().flatten().unwrap_or(false),
                         },
                     ))
                 })
@@ -5323,9 +5363,24 @@ pub(crate) fn stored_node_types_beside(tid: i32) -> Vec<(i32, StoredNodeType)> {
     )
 }
 
+/// [`stored_node_types_beside`] with the graph's stored relationship types
+/// as well (D45).
+pub(crate) fn stored_types_beside(tid: i32) -> Vec<(i32, StoredNodeType)> {
+    query_stored_types(
+        "t.graph_id = (SELECT graph_id FROM og_catalog.type WHERE type_id = $1)",
+        tid,
+        true,
+    )
+}
+
 impl StoredNodeType {
     pub(crate) fn tid(&self) -> i32 {
         self.tid
+    }
+
+    /// Whether it is a relationship type.
+    pub(crate) fn is_edge(&self) -> bool {
+        self.edge
     }
 
     /// The table its rows are stored in.
@@ -5348,7 +5403,20 @@ pub(crate) fn stored_node_read_sql(t: &StoredNodeType, prop: Option<&str>) -> St
         None => stored_node_json(t),
         Some(p) => stored_node_prop(t, p),
     };
-    format!("SELECT {what} FROM {} WHERE id = $1", t.table)
+    format!("SELECT {what} FROM {} WHERE id = $1{}", t.table, stored_visible(t, "$1"))
+}
+
+/// The condition, after a row of `t` is found by `id = <id_expr>`, under
+/// which `og_node_json` / `og_edge_json` would show it. A node's row-level
+/// security is its table's own, which the statement reads. A relationship's
+/// is `og_edge`'s (D20: hidden when either end is), which its table does not
+/// have: `og_edge_json` reads `og_edge` first, so must this (D45).
+pub(crate) fn stored_visible(t: &StoredNodeType, id_expr: &str) -> String {
+    if t.edge {
+        format!(" AND EXISTS (SELECT 1 FROM og_data.og_edge e WHERE e.id = {id_expr})")
+    } else {
+        String::new()
+    }
 }
 
 /// `jsonb_build_object` takes at most 100 arguments.
@@ -5357,7 +5425,12 @@ const JSON_PAIRS_PER_CALL: usize = 50;
 /// The whole node, as `og_node_json` builds it, from one branch's columns:
 /// `{_id, _type} || <declared properties that are not null> || <__ext object>`.
 pub(crate) fn stored_node_json(t: &StoredNodeType) -> String {
-    let head = format!("'_id', id, '_type', {}", sql_str(&t.name));
+    // A relationship's head carries its ends, as `og_edge_json` writes them.
+    let (head, head_pairs) = if t.edge {
+        (format!("'_id', id, '_type', {}, '_src', src, '_dst', dst", sql_str(&t.name)), 4)
+    } else {
+        (format!("'_id', id, '_type', {}", sql_str(&t.name)), 2)
+    };
     let mut parts: Vec<String> = Vec::new();
     let plain: Vec<&(String, String, bool)> = t.props.iter().filter(|p| !p.2).collect();
     let json: Vec<&(String, String, bool)> = t.props.iter().filter(|p| p.2).collect();
@@ -5365,7 +5438,7 @@ pub(crate) fn stored_node_json(t: &StoredNodeType) -> String {
     // stripping exactly the null properties. `_id` and `_type` go first in the
     // same call — never null, and a property of the same name, later in the
     // list, still wins over them as it does in og_node_json.
-    for (i, chunk) in plain.chunks(JSON_PAIRS_PER_CALL - 2).enumerate() {
+    for (i, chunk) in plain.chunks(JSON_PAIRS_PER_CALL - head_pairs).enumerate() {
         let mut pairs: Vec<String> = chunk
             .iter()
             .map(|(n, c, _)| {
@@ -5438,8 +5511,11 @@ fn stored_node_prop_as(t: &StoredNodeType, prop: &str, fj: bool) -> String {
             });
         }
     }
-    if prop == "_type" {
-        alts.push(format!("to_jsonb({}::text)", sql_str(&t.name)));
+    match prop {
+        "_type" => alts.push(format!("to_jsonb({}::text)", sql_str(&t.name))),
+        "_id" => alts.push("to_jsonb(id)".into()),
+        "_src" | "_dst" if t.edge => alts.push(format!("to_jsonb({})", &prop[1..])),
+        _ => {}
     }
     match alts.len() {
         0 => "NULL::jsonb".into(),
@@ -5520,6 +5596,15 @@ fn json_key(doc: &str, key: &str, hint: Option<&str>) -> String {
         Some("jsonb") => format!("({doc} -> {k})"),
         Some(t) if t != "text" => format!("({doc} ->> {k})::{t}"),
         _ => format!("({doc} ->> {k})"),
+    }
+}
+
+/// [`json_key`] for the value `v` (jsonb) already read out of its document.
+fn json_key_of(v: &str, hint: Option<&str>) -> String {
+    match hint {
+        Some("jsonb") => v.to_string(),
+        Some(t) if t != "text" => format!("({v} #>> '{{}}')::{t}"),
+        _ => format!("({v} #>> '{{}}')"),
     }
 }
 

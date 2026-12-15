@@ -978,6 +978,15 @@ CREATE FUNCTION og__node_prop(id int8, type_id int4, prop text, epoch int8) RETU
 LANGUAGE c STABLE STRICT AS 'MODULE_PATHNAME', 'og__node_prop';
 GRANT EXECUTE ON FUNCTION og__node_json(int8, int4, int8) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION og__node_prop(int8, int4, text, int8) TO PUBLIC;
+-- og__edge_json / og__edge_prop: `og_edge_json(id)` and `og_edge_json(id) -> prop`
+-- likewise, for a relationship matched without a type (D45); its type is the
+-- one in its id. Run as the caller, open to all, as the two above.
+CREATE FUNCTION og__edge_json(id int8, epoch int8) RETURNS jsonb
+LANGUAGE c STABLE STRICT AS 'MODULE_PATHNAME', 'og__edge_json';
+CREATE FUNCTION og__edge_prop(id int8, prop text, epoch int8) RETURNS jsonb
+LANGUAGE c STABLE STRICT AS 'MODULE_PATHNAME', 'og__edge_prop';
+GRANT EXECUTE ON FUNCTION og__edge_json(int8, int8) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION og__edge_prop(int8, text, int8) TO PUBLIC;
 
 -- Values typed only at run time (D44; cypher/value_fn.rs): `l op r` over two
 -- jsonb values, the sum of jsonb values or of `l op r` over the rows, a float
