@@ -59,6 +59,12 @@ pub const OP_DIV: i32 = 4;
 pub const OP_MOD: i32 = 5;
 pub const OP_POW: i32 = 6;
 pub const OP_FLOAT: i32 = 8;
+/// Unary codes of `og__arith(x, '0', op)`, the right operand unused (D45):
+/// `-x` and `abs(x)` of a value typed at run time.
+pub const OP_NEG: i32 = 16;
+pub const OP_ABS: i32 = 32;
+/// `toInteger(x)` of a value typed at run time (D45), as `eval::to_integer`.
+pub const OP_TOINT: i32 = 64;
 
 fn sym(op: i32) -> &'static str {
     match op & 7 {
@@ -113,14 +119,152 @@ pub fn type_error(msg: &str) -> ! {
     pgrx::ereport!(ERROR, PgSqlErrorCode::ERRCODE_DATA_EXCEPTION, msg.to_string());
 }
 
+/// An integer overflow (D45): SQLSTATE 22003, the evaluator's words
+/// (`eval::int_overflow`), no context lines.
+pub fn overflow_error(what: &str) -> ! {
+    unsafe {
+        pg_sys::error_context_stack = std::ptr::null_mut();
+    }
+    pgrx::ereport!(ERROR, PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, super::eval::int_overflow(what));
+}
+
 /// An error of the write path's evaluator: a Cypher type error as SQLSTATE
-/// 22000, as the read path raises it (D44); anything else as before.
+/// 22000, as the read path raises it (D44), an integer overflow as 22003
+/// (D45); anything else as before.
 pub fn raise(msg: &str) -> ! {
     if msg.starts_with(super::eval::TYPE_ERROR) {
         pgrx::ereport!(ERROR, PgSqlErrorCode::ERRCODE_DATA_EXCEPTION, msg.to_string());
     }
+    if msg.starts_with(super::eval::INT_OVERFLOW) {
+        pgrx::ereport!(ERROR, PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, msg.to_string());
+    }
     pgrx::error!("{msg}")
 }
+
+/// The operation an int2/int4/int8 function of PostgreSQL that failed with
+/// "… out of range" computed, by its C name (`int8pl`, `int84mul`, `int8um`,
+/// `dtoi8`, …), as `eval::int_overflow` names it; None when it is not one
+/// of those (then the message is the bare `INT_OVERFLOW`).
+fn int_function_op(f: &str) -> Option<&'static str> {
+    let ints = f.starts_with("int2") || f.starts_with("int4") || f.starts_with("int8");
+    if ints {
+        for (suffix, op) in [("pl", "+"), ("mi", "-"), ("mul", "*"), ("div", "/"), ("um", "unary -"), ("abs", "abs()")] {
+            if f.ends_with(suffix) {
+                return Some(op);
+            }
+        }
+        return None;
+    }
+    matches!(f, "dtoi8" | "ftoi8" | "dtoi4" | "ftoi4").then_some("toInteger()")
+}
+
+/// The message of a float8 overflow left to PostgreSQL's operators (D45).
+pub const FLOAT_OVERFLOW: &str = "Cypher float overflow: the result is outside the float range";
+
+/// Run a Cypher statement, turning PostgreSQL's integer overflow errors into
+/// Cypher's (D45). The read path computes declared integers with
+/// PostgreSQL's own operators — what a foreign source receives and an index
+/// or the planner understands, so they stay — and those fail with
+/// `bigint out of range` and the whole compiled SQL as context. Caught here,
+/// that is SQLSTATE 22003 `Cypher integer overflow in +`, as the write path
+/// says it, without the compiled SQL. Any other error passes unchanged.
+pub fn overflow_net<T>(f: impl FnOnce() -> T) -> T {
+    pgrx::PgTryBuilder::new(std::panic::AssertUnwindSafe(f))
+        .catch_when(PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, |e| {
+            let op = match &e {
+                pgrx::pg_sys::panic::CaughtError::PostgresError(r)
+                    if matches!(r.message(), "bigint out of range" | "integer out of range" | "smallint out of range") =>
+                {
+                    int_function_op(r.function_name().unwrap_or(""))
+                }
+                // A text read as an integer (`toInteger(n.code)`, a string
+                // parameter against an integer column): the operation is not
+                // known, the overflow is.
+                pgrx::pg_sys::panic::CaughtError::PostgresError(r)
+                    if r.message().ends_with("is out of range for type bigint") =>
+                {
+                    None
+                }
+                // What float8's operators still raise where og__float_op is
+                // not used — an aggregate over a declared float, a graph with
+                // mapped types: the same error, without the compiled SQL.
+                pgrx::pg_sys::panic::CaughtError::PostgresError(r)
+                    if matches!(r.message(), "value out of range: overflow" | "value out of range: underflow")
+                        || r.message().ends_with("is out of range for type double precision") =>
+                {
+                    Some("float")
+                }
+                _ => e.rethrow(),
+            };
+            unsafe {
+                // The original error is still on PostgreSQL's error stack.
+                pg_sys::FlushErrorState();
+            }
+            let msg = match op {
+                Some("float") => FLOAT_OVERFLOW.to_string(),
+                Some(op) => super::eval::int_overflow(op),
+                None => super::eval::INT_OVERFLOW.to_string(),
+            };
+            pgrx::ereport!(ERROR, PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, msg);
+        })
+        .execute()
+}
+
+/// A row's JSON text as `og_cypher` hands it to jsonb: serde_json's, except
+/// that a float of 1e16 or more keeps a fraction (D45). serde writes those
+/// in exponent form (`1e17`, `1.2345678901234568e16`), which jsonb stores
+/// as a numeric of scale 0 — an integer, printed `100000000000000000`; with
+/// the digits written out and `.0` it is a numeric of scale 1, a float,
+/// printed `100000000000000000.0` on both paths. Below 1e16 serde writes a
+/// fraction or a negative exponent already.
+pub fn json_text(v: &serde_json::Value) -> String {
+    struct Cypher;
+    impl serde_json::ser::Formatter for Cypher {
+        fn write_f64<W: ?Sized + std::io::Write>(&mut self, w: &mut W, f: f64) -> std::io::Result<()> {
+            if f.abs() >= 1e16 {
+                // Display has no exponent: the shortest digits, then zeros.
+                write!(w, "{f}.0")
+            } else {
+                serde_json::ser::CompactFormatter.write_f64(w, f)
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(128);
+    let mut ser = serde_json::Serializer::with_formatter(&mut out, Cypher);
+    serde::Serialize::serialize(v, &mut ser).expect("a JSON value serializes");
+    // serde_json writes UTF-8 only.
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
+/// A float as a JSON number text for compiled SQL: `json_text`'s form.
+pub fn float_json_text(f: f64) -> String {
+    json_text(&serde_json::Value::from(f))
+}
+
+/// A Cypher value as `og_cypher` returns it: jsonb, written by `json_text`
+/// (pgrx's `JsonB` writes serde's text, see there). Declared as jsonb, so
+/// the SQL signatures do not change.
+pub struct CypherJson(pub serde_json::Value);
+
+impl pgrx::datum::IntoDatum for CypherJson {
+    fn into_datum(self) -> Option<Datum> {
+        let c = CString::new(json_text(&self.0)).expect("JSON text has no NUL");
+        unsafe { pgrx::fcinfo::direct_function_call_as_datum(pg_sys::jsonb_in, &[Some(Datum::from(c.as_ptr()))]) }
+    }
+
+    fn type_oid() -> pg_sys::Oid {
+        pg_sys::JSONBOID
+    }
+}
+
+unsafe impl pgrx::callconv::BoxRet for CypherJson {
+    unsafe fn box_into<'fcx>(self, fcinfo: &mut pgrx::callconv::FcInfo<'fcx>) -> pgrx::datum::Datum<'fcx> {
+        use pgrx::datum::IntoDatum;
+        fcinfo.return_optional_datum(self.into_datum())
+    }
+}
+
+pgrx::pgrx_sql_entity_graph::impl_sql_translatable!(CypherJson, "jsonb");
 
 unsafe fn detoast(d: Datum) -> *const u8 {
     pg_sys::pg_detoast_datum(d.cast_mut_ptr::<pg_sys::varlena>()) as *const u8
@@ -169,16 +313,17 @@ unsafe fn numeric(q: *const u8) -> Num {
     let nd = len.saturating_sub(hdr_total) / 2;
     let digit = |i: usize| std::ptr::read_unaligned(digits.add(2 * i) as *const i16) as i64;
     if dscale == 0 {
-        // value = d0 d1 … (base 10000) × 10000^(weight − nd + 1)
-        let mut acc: Option<i64> = Some(0);
+        // value = d0 d1 … (base 10000) × 10000^(weight − nd + 1), in i128
+        // so that i64::MIN, whose magnitude is no i64, is read (D45).
+        let mut acc: Option<i128> = Some(0);
         for i in 0..nd {
-            acc = acc.and_then(|a| a.checked_mul(10000)).and_then(|a| a.checked_add(digit(i)));
+            acc = acc.and_then(|a| a.checked_mul(10000)).and_then(|a| a.checked_add(digit(i) as i128));
         }
         let zeros = weight - nd as i32 + 1;
         for _ in 0..zeros.max(0) {
             acc = acc.and_then(|a| a.checked_mul(10000));
         }
-        return match acc.map(|a| if neg { -a } else { a }) {
+        return match acc.map(|a| if neg { -a } else { a }).and_then(|a| i64::try_from(a).ok()) {
             Some(v) if nd == 0 || zeros >= 0 => Num::Int(v),
             _ => Num::Big(Datum::from(q)),
         };
@@ -398,108 +543,67 @@ unsafe fn to_f64(n: Num) -> f64 {
 /// Number op number, None for null. Floats follow float8's operators (their
 /// overflow and underflow errors); integers are exact.
 unsafe fn arith(op: i32, a: Num, b: Num) -> Option<Num> {
-    let float = op & OP_FLOAT != 0 || op & 7 == OP_POW || matches!(a, Num::Float(_)) || matches!(b, Num::Float(_));
-    if float {
-        let (x, y) = (to_f64(a), to_f64(b));
-        let over = |r: f64| {
-            if r.is_infinite() && !x.is_infinite() && !y.is_infinite() {
-                pg_sys::float_overflow_error();
-            }
-        };
-        let r = match op & 7 {
-            OP_ADD => {
-                let r = x + y;
-                over(r);
-                r
-            }
-            OP_SUB => {
-                let r = x - y;
-                over(r);
-                r
-            }
-            OP_MUL => {
-                let r = x * y;
-                over(r);
-                if r == 0.0 && x != 0.0 && y != 0.0 {
-                    pg_sys::float_underflow_error();
-                }
-                r
-            }
-            OP_DIV => {
-                if y == 0.0 {
-                    return None;
-                }
-                let r = x / y;
-                over(r);
-                if r == 0.0 && x != 0.0 && !y.is_infinite() {
-                    pg_sys::float_underflow_error();
-                }
-                r
-            }
-            OP_MOD => {
-                if y == 0.0 {
-                    return None;
-                }
-                x % y
-            }
-            _ => {
-                if (x == 0.0 && y < 0.0) || (x < 0.0 && y != y.trunc()) {
-                    return None;
-                }
-                let r = x.powf(y);
-                if r.is_infinite() {
-                    pg_sys::float_overflow_error();
-                }
-                if r == 0.0 && x != 0.0 {
-                    pg_sys::float_underflow_error();
-                }
-                r
-            }
-        };
-        return Some(Num::Float(r));
-    }
     if let (Num::Int(x), Num::Int(y)) = (a, b) {
-        let r = match op & 7 {
-            OP_ADD => x.checked_add(y),
-            OP_SUB => x.checked_sub(y),
-            OP_MUL => x.checked_mul(y),
-            OP_DIV => {
-                if y == 0 {
-                    return None;
+        if op & OP_FLOAT == 0 && op & 7 != OP_POW {
+            // Exact in i64, and an overflow is an error, as on the write path
+            // (D45: past i64 this went on in numeric and printed a number
+            // the write path had rounded to a float).
+            let r = match op & 7 {
+                OP_ADD => x.checked_add(y),
+                OP_SUB => x.checked_sub(y),
+                OP_MUL => x.checked_mul(y),
+                OP_DIV => {
+                    if y == 0 {
+                        return None;
+                    }
+                    x.checked_div(y)
                 }
-                x.checked_div(y)
-            }
-            _ => {
-                if y == 0 {
-                    return None;
+                _ => {
+                    if y == 0 {
+                        return None;
+                    }
+                    Some(x.checked_rem(y).unwrap_or(0))
                 }
-                Some(x.checked_rem(y).unwrap_or(0))
-            }
-        };
-        if let Some(r) = r {
-            return Some(Num::Int(r));
+            };
+            return match r {
+                Some(r) => Some(Num::Int(r)),
+                None => overflow_error(sym(op)),
+            };
         }
     }
-    // Past i64: numeric, as the SQL computed every integer.
-    let (x, y) = (num_datum(a), num_datum(b));
-    let f: unsafe fn(FunctionCallInfo) -> Datum = match op & 7 {
-        OP_ADD => pg_sys::numeric_add,
-        OP_SUB => pg_sys::numeric_sub,
-        OP_MUL => pg_sys::numeric_mul,
+    // Anything with a float — or a JSON number past i64, which is no Cypher
+    // integer (the write path reads it as a float too) — in f64. A result
+    // with no float value, ±Infinity, is null, as `x / 0` and `sqrt(-1)`
+    // are (D45: PostgreSQL's overflow error here, null there); one that
+    // underflows is the 0 or subnormal it is, not an error.
+    let (x, y) = (to_f64(a), to_f64(b));
+    let r = match op & 7 {
+        OP_ADD => x + y,
+        OP_SUB => x - y,
+        OP_MUL => x * y,
         OP_DIV => {
-            if matches!(b, Num::Int(0)) {
+            if y == 0.0 {
                 return None;
             }
-            pg_sys::numeric_div_trunc
+            x / y
+        }
+        OP_MOD => {
+            if y == 0.0 {
+                return None;
+            }
+            x % y
         }
         _ => {
-            if matches!(b, Num::Int(0)) {
+            if (x == 0.0 && y < 0.0) || (x < 0.0 && y != y.trunc()) {
                 return None;
             }
-            pg_sys::numeric_mod
+            x.powf(y)
         }
     };
-    Some(Num::Big(call(f, &[x, y])))
+    if !r.is_finite() {
+        return None;
+    }
+    Some(Num::Float(r))
 }
 
 unsafe fn jsonb_of(v: &mut pg_sys::JsonbValue) -> Datum {
@@ -540,8 +644,65 @@ unsafe fn scalar_text(j: J) -> Vec<u8> {
     }
 }
 
+/// `-x` (OP_NEG) and `abs(x)` (OP_ABS) of a jsonb value, as jsonb; None
+/// for null. An integer's is exact, i64::MIN's an overflow; past i64 a JSON
+/// number is a float, as in `arith`. `-` of anything else is a type error,
+/// as on the write path; abs of anything else is null, as there (where a
+/// numeric string is still read as a number).
+unsafe fn unary_json(x: Datum, op: i32) -> Option<Datum> {
+    if op & OP_TOINT != 0 {
+        return to_integer_json(x);
+    }
+    let neg = op & OP_NEG != 0;
+    match read(x) {
+        J::Num(Num::Int(i), _) => {
+            let r = if neg { i.checked_neg() } else { i.checked_abs() };
+            match r {
+                Some(r) => Some(numeric_jsonb(Datum::from(pg_sys::int64_to_numeric(r)))),
+                None => overflow_error(if neg { "unary -" } else { "abs()" }),
+            }
+        }
+        J::Num(n, _) => {
+            let f = to_f64(n);
+            Some(num_jsonb(Num::Float(if neg { -f } else { f.abs() })))
+        }
+        J::Null => None,
+        other if neg => type_error(&format!("{}: cannot apply unary - to {}", super::eval::TYPE_ERROR, other.kind())),
+        _ => None,
+    }
+}
+
+/// `toInteger(x)` as the write path's `eval::to_integer`: an integer as
+/// itself, a float or a numeric string truncated toward zero, null for any
+/// other value; outside i64 an overflow (D45).
+unsafe fn to_integer_json(x: Datum) -> Option<Datum> {
+    let f = match read(x) {
+        J::Num(Num::Int(i), _) => return Some(numeric_jsonb(Datum::from(pg_sys::int64_to_numeric(i)))),
+        J::Num(n, _) => to_f64(n),
+        J::Str(p, n) => {
+            let s = std::str::from_utf8(std::slice::from_raw_parts(p, n)).unwrap_or("").trim();
+            if let Ok(i) = s.parse::<i64>() {
+                return Some(numeric_jsonb(Datum::from(pg_sys::int64_to_numeric(i))));
+            }
+            s.parse::<f64>().ok()?
+        }
+        _ => return None,
+    };
+    if f.is_nan() {
+        return None;
+    }
+    let t = f.trunc();
+    if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&t) {
+        overflow_error("toInteger()");
+    }
+    Some(numeric_jsonb(Datum::from(pg_sys::int64_to_numeric(t as i64))))
+}
+
 /// `l op r` over two jsonb values, as jsonb; None for null.
 unsafe fn arith_json(l: Datum, r: Datum, op: i32) -> Option<Datum> {
+    if op & (OP_NEG | OP_ABS | OP_TOINT) != 0 {
+        return unary_json(l, op);
+    }
     let (a, b) = (read(l), read(r));
     if let (J::Num(x, _), J::Num(y, _)) = (a, b) {
         return arith(op, x, y).map(|n| num_jsonb(n));
@@ -593,6 +754,42 @@ pub unsafe extern "C-unwind" fn og__arith(fcinfo: FunctionCallInfo) -> Datum {
     }
 }
 
+finfo!(pg_finfo_og__float_op);
+/// `og__float_op(l float8, r float8, op int4) RETURNS float8`, STRICT
+/// IMMUTABLE: `l op r` for `+ - * / ^` as the write path's f64 computes it
+/// (D45). Where PostgreSQL's float8 operators raise an overflow error the
+/// result has no float value and is null, as `x / 0` (null here too) and
+/// `sqrt(-1)` are; an underflow is the 0 or subnormal it is, not an error.
+/// `^` with no real value (0 to a negative power, a negative number to a
+/// fraction) is null, as `pow_sql` has it.
+///
+/// Called once per row wherever a declared float is computed, so it is kept
+/// to plain f64 arithmetic, without `#[pg_guard]` (nothing here can panic
+/// or raise) and without `arith`'s generic path: with both it cost about 6
+/// ns a row more than float8's operator (0.99 against 0.88 ms for `WHERE
+/// p_f * 2 > 5000` over 20,000 rows), now about 2 (`bench/micro_float.sql`).
+#[no_mangle]
+pub unsafe extern "C-unwind" fn og__float_op(fcinfo: FunctionCallInfo) -> Datum {
+    let args = (*fcinfo).args.as_slice(3);
+    let x = f64::from_bits(args[0].value.value() as u64);
+    let y = f64::from_bits(args[1].value.value() as u64);
+    let r = match args[2].value.value() as i32 & 7 {
+        OP_ADD => x + y,
+        OP_SUB => x - y,
+        OP_MUL => x * y,
+        OP_DIV if y != 0.0 => x / y,
+        OP_MOD if y != 0.0 => x % y,
+        OP_POW if !((x == 0.0 && y < 0.0) || (x < 0.0 && y != y.trunc())) => x.powf(y),
+        _ => f64::NAN,
+    };
+    if r.is_finite() {
+        Datum::from(r.to_bits())
+    } else {
+        (*fcinfo).isnull = true;
+        Datum::from(0)
+    }
+}
+
 finfo!(pg_finfo_og__float_json);
 /// `og__float_json(float8) RETURNS jsonb`, STRICT IMMUTABLE: a float as a
 /// JSON number that keeps its fraction (`to_jsonb(x::text::numeric + 0.0)`),
@@ -620,58 +817,37 @@ pub unsafe extern "C-unwind" fn og__type_error(fcinfo: FunctionCallInfo) -> Datu
     type_error(&msg)
 }
 
-/// The running sum of `og__sum`: integers exactly (i64, then numeric), and
-/// every value as f64 in order — the write path's sum once a float is seen.
+/// The running sum of `og__sum`: integers exactly, in i128 so that no
+/// order of the rows can overflow it (only a total outside i64 does, D45),
+/// and every value as f64 in order — the write path's sum once a float (or
+/// a JSON number past i64, which is no Cypher integer) is seen.
 #[repr(C)]
 struct SumState {
-    int: i64,
-    /// The integers that did not fit `int`, as numeric (allocated in the
-    /// aggregate's context), or 0.
-    big: Datum,
+    int: i128,
     fsum: f64,
     any_float: bool,
 }
 
-unsafe fn sum_state(fcinfo: FunctionCallInfo) -> (*mut SumState, pg_sys::MemoryContext) {
+unsafe fn sum_state(fcinfo: FunctionCallInfo) -> *mut SumState {
     let mut ctx: pg_sys::MemoryContext = std::ptr::null_mut();
     if pg_sys::AggCheckCallContext(fcinfo, &mut ctx) == 0 {
         pgrx::error!("og__sum called outside an aggregate");
     }
-    let st = if pgrx::fcinfo::pg_arg_is_null(fcinfo, 0) {
+    if pgrx::fcinfo::pg_arg_is_null(fcinfo, 0) {
         pg_sys::MemoryContextAllocZero(ctx, std::mem::size_of::<SumState>()) as *mut SumState
     } else {
         pgrx::fcinfo::pg_getarg_datum_raw(fcinfo, 0).cast_mut_ptr::<SumState>()
-    };
-    (st, ctx)
+    }
 }
 
-unsafe fn sum_add(st: *mut SumState, ctx: pg_sys::MemoryContext, n: Num) {
+unsafe fn sum_add(st: *mut SumState, n: Num) {
     let s = &mut *st;
-    let f = to_f64(n);
-    let total = s.fsum + f;
-    if total.is_infinite() && !s.fsum.is_infinite() && !f.is_infinite() {
-        pg_sys::float_overflow_error();
-    }
-    s.fsum = total;
+    // Past f64 the float sum is infinite, and the result null (D45).
+    s.fsum += to_f64(n);
     match n {
-        Num::Float(_) => s.any_float = true,
-        Num::Int(i) => match s.int.checked_add(i) {
-            Some(t) => s.int = t,
-            None => sum_big(s, ctx, n),
-        },
-        Num::Big(_) => sum_big(s, ctx, n),
+        Num::Int(i) => s.int += i as i128,
+        _ => s.any_float = true,
     }
-}
-
-unsafe fn sum_big(s: &mut SumState, ctx: pg_sys::MemoryContext, n: Num) {
-    let old = pg_sys::MemoryContextSwitchTo(ctx);
-    let add = num_datum(n);
-    s.big = if s.big.is_null() {
-        call(pg_sys::numeric_add, &[add, Datum::from(pg_sys::int64_to_numeric(0))])
-    } else {
-        call(pg_sys::numeric_add, &[s.big, add])
-    };
-    pg_sys::MemoryContextSwitchTo(old);
 }
 
 fn not_summable(kind: &str) -> ! {
@@ -683,11 +859,11 @@ finfo!(pg_finfo_og__sum_step);
 #[no_mangle]
 #[pg_guard]
 pub unsafe extern "C-unwind" fn og__sum_step(fcinfo: FunctionCallInfo) -> Datum {
-    let (st, ctx) = sum_state(fcinfo);
+    let st = sum_state(fcinfo);
     if !pgrx::fcinfo::pg_arg_is_null(fcinfo, 1) {
         match read(pgrx::fcinfo::pg_getarg_datum_raw(fcinfo, 1)) {
             J::Null => {}
-            J::Num(n, _) => sum_add(st, ctx, n),
+            J::Num(n, _) => sum_add(st, n),
             other => not_summable(other.kind()),
         }
     }
@@ -700,19 +876,19 @@ finfo!(pg_finfo_og__sum_op_step);
 #[no_mangle]
 #[pg_guard]
 pub unsafe extern "C-unwind" fn og__sum_op_step(fcinfo: FunctionCallInfo) -> Datum {
-    let (st, ctx) = sum_state(fcinfo);
+    let st = sum_state(fcinfo);
     if !pgrx::fcinfo::pg_arg_is_null(fcinfo, 1) && !pgrx::fcinfo::pg_arg_is_null(fcinfo, 2) {
         let l = pgrx::fcinfo::pg_getarg_datum_raw(fcinfo, 1);
         let r = pgrx::fcinfo::pg_getarg_datum_raw(fcinfo, 2);
         let op = pgrx::fcinfo::pg_getarg_datum_raw(fcinfo, 3).value() as i32;
         if let (J::Num(x, _), J::Num(y, _)) = (read(l), read(r)) {
             if let Some(n) = arith(op, x, y) {
-                sum_add(st, ctx, n);
+                sum_add(st, n);
             }
         } else if let Some(v) = arith_json(l, r, op) {
             // `+` of strings or lists: a value, but not one to sum.
             match read(v) {
-                J::Num(n, _) => sum_add(st, ctx, n),
+                J::Num(n, _) => sum_add(st, n),
                 J::Null => {}
                 other => not_summable(other.kind()),
             }
@@ -723,7 +899,8 @@ pub unsafe extern "C-unwind" fn og__sum_op_step(fcinfo: FunctionCallInfo) -> Dat
 
 finfo!(pg_finfo_og__sum_final);
 /// `og__sum_final(internal) RETURNS numeric`: an integer when every value
-/// was one (0 for none), else the f64 sum as a float.
+/// was one (0 for none; outside i64 an overflow), else the f64 sum as a
+/// float (null when it is infinite).
 #[no_mangle]
 #[pg_guard]
 pub unsafe extern "C-unwind" fn og__sum_final(fcinfo: FunctionCallInfo) -> Datum {
@@ -732,18 +909,33 @@ pub unsafe extern "C-unwind" fn og__sum_final(fcinfo: FunctionCallInfo) -> Datum
     }
     let s = &*pgrx::fcinfo::pg_getarg_datum_raw(fcinfo, 0).cast_mut_ptr::<SumState>();
     if s.any_float {
+        if !s.fsum.is_finite() {
+            return pgrx::fcinfo::pg_return_null(fcinfo);
+        }
         return num_datum(Num::Float(s.fsum));
     }
-    let int = Datum::from(pg_sys::int64_to_numeric(s.int));
-    if s.big.is_null() {
-        return int;
+    match i64::try_from(s.int) {
+        Ok(i) => Datum::from(pg_sys::int64_to_numeric(i)),
+        Err(_) => overflow_error("sum()"),
     }
-    call(pg_sys::numeric_add, &[s.big, int])
 }
 
 #[cfg(test)]
 mod tests {
-    use super::float_text;
+    use super::{float_json_text, float_text, json_text};
+    use serde_json::json;
+
+    #[test]
+    fn floats_keep_a_fraction_d45() {
+        assert_eq!(float_json_text(1e17), "100000000000000000.0");
+        assert_eq!(float_json_text(-1e16), "-10000000000000000.0");
+        assert_eq!(float_json_text(12345678901234567.5), "12345678901234568.0");
+        assert_eq!(float_json_text(1e15), "1000000000000000.0");
+        assert_eq!(float_json_text(0.1 + 0.2), "0.30000000000000004");
+        assert_eq!(float_json_text(1.5e-7), "1.5e-7");
+        assert_eq!(json_text(&json!({"a": [1e17, 2, "x\"y"], "b": i64::MAX})),
+                   r#"{"a":[100000000000000000.0,2,"x\"y"],"b":9223372036854775807}"#);
+    }
 
     #[test]
     fn non_finite_floats() {

@@ -300,9 +300,17 @@ fn fold(call: &Expr, args: Vec<Value>) -> Result<Value, String> {
         "collect" => Value::Array(values),
         "sum" => {
             numbers(&values)?;
-            let ints: Option<Vec<i64>> = values.iter().map(Value::as_i64).collect();
-            match ints.and_then(|xs| xs.into_iter().try_fold(0i64, |a, x| a.checked_add(x))) {
-                Some(total) => json!(total),
+            // Integers exactly, in i128 so that the order of the rows cannot
+            // matter: only a total outside i64 is an overflow (D45; it was a
+            // float, silently rounded), as og__sum has it.
+            let ints: Option<Vec<i64>> =
+                values.iter().map(|v| if v.is_f64() { None } else { v.as_i64() }).collect();
+            match ints {
+                Some(xs) => {
+                    let total: i128 = xs.into_iter().map(i128::from).sum();
+                    json!(i64::try_from(total).map_err(|_| eval::int_overflow("sum()"))?)
+                }
+                // A float sum past f64 is infinite: null, as `1e308 * 10`.
                 None => json!(values.iter().filter_map(Value::as_f64).sum::<f64>()),
             }
         }
@@ -348,5 +356,9 @@ mod tests {
         assert_eq!(agg("count", true, vec![json!(1), json!(1), Value::Null]), json!(1));
         let call = Expr::Func { name: "sum".into(), args: vec![Expr::Var("x".into())], distinct: false };
         assert!(fold(&call, vec![json!("a")]).unwrap_err().starts_with(TYPE_ERROR));
+        // D45: a partial sum past i64 is fine, a total past it an overflow
+        assert_eq!(agg("sum", false, vec![json!(i64::MAX), json!(1), json!(-2)]), json!(i64::MAX - 1));
+        assert_eq!(fold(&call, vec![json!(i64::MAX), json!(1)]).unwrap_err(), "Cypher integer overflow in sum()");
+        assert_eq!(agg("sum", false, vec![json!(1e308), json!(1e308)]), Value::Null);
     }
 }

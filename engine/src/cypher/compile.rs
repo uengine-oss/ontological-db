@@ -227,6 +227,9 @@ pub struct Compiler {
     /// Whether og__arith, og__sum, og__float_json and og__type_error exist
     /// (D44); looked up once — see `value_fns`.
     value_fns: std::cell::Cell<Option<bool>>,
+    /// Whether declared floats compute through og__float_op (D45); looked
+    /// up once — see `float_fns`.
+    float_fns: std::cell::Cell<Option<bool>>,
     /// Node variables bound by a pattern that starts at a known anchor, with
     /// where they come from — see [`Compiler::anchors`].
     anchored_vars: Vec<(String, Vec<Anchor>)>,
@@ -385,6 +388,12 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
+thread_local! {
+    /// `Compiler::float_fns` per graph: (schema version, answer).
+    static FLOAT_FNS: std::cell::RefCell<std::collections::HashMap<i32, (i64, bool)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 /// Rows of `labeling::graph_hierarchy` a compile reads whole (D44).
 const GRAPH_TYPES_MAX: usize = 2048;
 
@@ -473,6 +482,7 @@ impl Compiler {
             unlabelled_lookup: false,
             node_reader: std::cell::Cell::new(None),
             value_fns: std::cell::Cell::new(None),
+            float_fns: std::cell::Cell::new(None),
             anchored_vars: Vec::new(),
             hop_fence: false,
             id_lookups: HashMap::new(),
@@ -558,6 +568,71 @@ impl Compiler {
             .unwrap_or(false);
         self.value_fns.set(Some(b));
         b
+    }
+
+    /// Whether float arithmetic over declared values goes through
+    /// og__float_op (D45), whose result is null where PostgreSQL's float8
+    /// operators raise an overflow error — the write path's (and the run-time
+    /// helpers') answer. Only in a graph without mapped or virtual types: a
+    /// source database receives `+ - *` of floats (and an aggregate over
+    /// them) as written, and no function of ours. There, and in a database
+    /// whose SQL predates the helper (or the D44 ones), the operators stay.
+    /// Kept per backend and graph under the schema version (a mapping bumps
+    /// it, so the SQL is written again when one is added): the probe planned
+    /// per compile cost 0.06 ms of a 0.18 ms compile.
+    fn float_fns(&self) -> bool {
+        if let Some(b) = self.float_fns.get() {
+            return b;
+        }
+        // With the D44 helpers only: a database whose SQL predates them gets
+        // the old SQL throughout.
+        let b = self.value_fns() && {
+            let epoch = super::schema_epoch();
+            let gid = self.gid;
+            match FLOAT_FNS.with(|m| m.borrow().get(&gid).copied()) {
+                Some((e, b)) if e == epoch => b,
+                _ => {
+                    let b = pgrx::spi::Spi::get_one_with_args::<bool>(
+                        "SELECT to_regprocedure('og__float_op(float8,float8,int4)') IS NOT NULL \
+                            AND NOT EXISTS (SELECT 1 FROM og_catalog.mapping m \
+                                              JOIN og_catalog.type t USING (type_id) WHERE t.graph_id = $1)",
+                        &[gid.into()],
+                    )
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false);
+                    FLOAT_FNS.with(|m| m.borrow_mut().insert(gid, (epoch, b)));
+                    b
+                }
+            }
+        };
+        self.float_fns.set(Some(b));
+        b
+    }
+
+    /// A float8 as the text it prints as in a result (D45): the C helper's
+    /// JSON number where the database has it, the numeric round trip if not.
+    fn float_text(&self, f: &str) -> String {
+        if self.value_fns() {
+            format!("(og__float_json({f}) #>> '{{}}')")
+        } else {
+            format!("({})::text", float_num(f))
+        }
+    }
+
+    /// `l op r` of two float8s through og__float_op, or None where the
+    /// operators stay (`float_fns`).
+    fn float_op(&self, op: BinOp, l: &str, r: &str) -> Option<String> {
+        use super::value_fn::*;
+        let code = match op {
+            BinOp::Add => OP_ADD,
+            BinOp::Sub => OP_SUB,
+            BinOp::Mul => OP_MUL,
+            BinOp::Div => OP_DIV,
+            BinOp::Pow => OP_POW,
+            _ => return None,
+        };
+        self.float_fns().then(|| format!("og__float_op({l}, {r}, {code})"))
     }
 
     fn node_reader(&self) -> Option<i64> {
@@ -1925,6 +2000,12 @@ impl Compiler {
             .map(|(i, n)| {
                 if let Some(Some(f)) = floats.get(i) {
                     format!("{}, {f}", sql_str(n))
+                } else if proj.items.get(i).is_some_and(|it| self.int_sum(&it.expr)) {
+                    // A sum of integers is a numeric; outside i64 it is an
+                    // overflow (D45), as og__sum and the write path have it.
+                    // Here, above the aggregate, a source still receives the
+                    // sum itself.
+                    format!("{}, (t.c{i})::int8", sql_str(n))
                 } else {
                     format!("{}, t.c{i}", sql_str(n))
                 }
@@ -3797,8 +3878,13 @@ impl Compiler {
                     | (Some("number" | "boolean"), Some("string"))
             )
         {
-            let ls = self.expr(l, None)?;
-            let rs = self.expr(r, None)?;
+            // A float as it prints (D45: `'a' + 1.0e17` was "a1e+17").
+            let text = |slf: &mut Self, e: &Expr| -> CResult<String> {
+                let s = slf.expr(e, None)?;
+                Ok(if slf.float_typed(e) { slf.float_text(&s) } else { s })
+            };
+            let ls = text(self, l)?;
+            let rs = text(self, r)?;
             return Ok(format!("(({ls})::text || ({rs})::text)"));
         }
 
@@ -3886,6 +3972,29 @@ impl Compiler {
         let constant = |e: &Expr| matches!(e, Expr::Param(_)) || matches!(e, Expr::Lit(x) if !matches!(x, Lit::Null));
         let plain = constant(l) || constant(r);
 
+        // Arithmetic on declared numbers (D45). Floats: null where there is
+        // no float value (overflow), as on the write path — `float_op`.
+        // Integers: PostgreSQL's int8 operators, whose overflow error becomes
+        // Cypher's (`value_fn::overflow_net`); an integer literal is an int8,
+        // or `2147483647 + 1` was int4 arithmetic and overflowed.
+        if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow)
+            && !(op == BinOp::Add && (self.is_jsonb_valued(l) || self.is_jsonb_valued(r)))
+        {
+            if op == BinOp::Pow || self.float_typed(l) || self.float_typed(r) {
+                if let Some(f) = self.float_op(op, &format!("({ls})::float8"), &format!("({rs})::float8")) {
+                    return Ok(f);
+                }
+            } else {
+                let int_lit = |e: &Expr| matches!(e, Expr::Lit(Lit::Int(_)));
+                if int_lit(l) {
+                    ls = format!("{ls}::int8");
+                }
+                if int_lit(r) {
+                    rs = format!("{rs}::int8");
+                }
+            }
+        }
+
         Ok(match op {
             BinOp::Eq if plain => format!("({ls} = {rs})"),
             BinOp::Ne if plain => format!("({ls} <> {rs})"),
@@ -3965,6 +4074,7 @@ impl Compiler {
             // 여기 빠지면 `coalesce(xs[0], '')` 가 jsonb 를 `::text` 로 캐스팅해
             // 따옴표가 남은 JSON 표현(`"payment"`)을 돌려준다(결함 13 과 같은 자리).
             Expr::Func { name, .. } if name.eq_ignore_ascii_case("coalesce") => self.coalesce_json(e),
+            Expr::Func { name, args, .. } if self.dyn_unary(name, args) => true,
             Expr::Func { name, .. } => matches!(
                 name.to_ascii_lowercase().as_str(),
                 "collect"
@@ -4042,9 +4152,10 @@ impl Compiler {
                 // A key of a map literal, a parameter or another key (D45).
                 _ => true,
             },
-            Expr::Func { name, .. } => {
+            Expr::Func { name, args, .. } => {
                 matches!(name.to_ascii_lowercase().as_str(), "head" | "last" | "element_at")
                     || (name.eq_ignore_ascii_case("coalesce") && self.coalesce_json(e))
+                    || self.dyn_unary(name, args)
             }
             Expr::Case { .. } => self.mixed_numbers(e),
             Expr::Neg(a) => self.dynamic_value(a) || matches!(&**a, Expr::Param(_)),
@@ -4105,6 +4216,34 @@ impl Compiler {
                 _ => None,
             },
         }
+    }
+
+    /// `abs(x)` of a value typed at run time and `toInteger(x)` of one or of
+    /// a string literal, through og__arith (D45): jsonb, typed at run time.
+    fn dyn_unary(&self, name: &str, args: &[Expr]) -> bool {
+        let to_int = name.eq_ignore_ascii_case("tointeger");
+        (to_int || name.eq_ignore_ascii_case("abs"))
+            && args.first().is_some_and(|x| {
+                self.dynamic_value(x)
+                    || matches!(x, Expr::Param(_))
+                    || (to_int && matches!(x, Expr::Lit(Lit::Str(_))))
+            })
+            && self.value_fns()
+    }
+
+    /// `sum(x)` of values the compiler knows are integers, which SQL sums as
+    /// a numeric (`og__sum` checks its own total).
+    fn int_sum(&self, e: &Expr) -> bool {
+        let Expr::Func { name, args, .. } = e else { return false };
+        let int = |x: &Expr| !self.dynamic_value(x) && self.static_int(x) == Some(true);
+        name.eq_ignore_ascii_case("sum")
+            && match args.first() {
+                Some(Expr::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod, l, r)) => {
+                    int(l) && int(r)
+                }
+                Some(x) => int(x),
+                None => false,
+            }
     }
 
     /// The SQL type a `WITH` column held before it crossed as jsonb (D41).
@@ -4184,6 +4323,9 @@ impl Compiler {
                     !self.arith_is_dynamic(*op, l, r)
                         && !self.is_jsonb_valued(e)
                         && (self.float_typed(l) || self.float_typed(r))
+                        // `'a' + 1.5` is a string (it was formatted as a float
+                        // and failed: og__float_json(text)).
+                        && !(*op == BinOp::Add && (self.json_kind(l) == Some("string") || self.json_kind(r) == Some("string")))
                 }
                 BinOp::Pow => !self.arith_is_dynamic(*op, l, r),
                 _ => false,
@@ -4347,16 +4489,30 @@ impl Compiler {
         };
         let (ln, rn) = (typed(self, l, &lj, "numeric")?, typed(self, r, &rj, "numeric")?);
         let (lf, rf) = (typed(self, l, &lj, "float8")?, typed(self, r, &rj, "float8")?);
-        let float_sql = match op {
-            BinOp::Div => format!("({lf} / NULLIF({rf}, 0))"),
-            BinOp::Mod => float_mod(&lf, &rf),
-            BinOp::Pow => pow_sql(&lf, &rf),
-            _ => format!("({lf} {sym} {rf})"),
+        let float_sql = match self.float_op(op, &lf, &rf) {
+            Some(f) => f,
+            None => match op {
+                BinOp::Div => format!("({lf} / NULLIF({rf}, 0))"),
+                BinOp::Mod => float_mod(&lf, &rf),
+                BinOp::Pow => pow_sql(&lf, &rf),
+                _ => format!("({lf} {sym} {rf})"),
+            },
         };
-        let int_sql = match op {
-            BinOp::Div => format!("div({ln}, NULLIF({rn}, 0))"),
-            BinOp::Mod => format!("mod({ln}, NULLIF({rn}, 0))"),
-            _ => format!("({ln} {sym} {rn})"),
+        // Integers in int8, whose overflow is Cypher's error (D45; in numeric
+        // a result past i64 came out as a number), where the database has
+        // the helpers — without them, the numeric form as before.
+        let int_sql = if self.value_fns() && op != BinOp::Mod {
+            let (l8, r8) = (typed(self, l, &lj, "int8")?, typed(self, r, &rj, "int8")?);
+            match op {
+                BinOp::Div => format!("(({l8} / NULLIF({r8}, 0)))::numeric"),
+                _ => format!("(({l8} {sym} {r8}))::numeric"),
+            }
+        } else {
+            match op {
+                BinOp::Div => format!("div({ln}, NULLIF({rn}, 0))"),
+                BinOp::Mod => format!("mod({ln}, NULLIF({rn}, 0))"),
+                _ => format!("({ln} {sym} {rn})"),
+            }
         };
         // Which operands may be either: their JSON number decides per row.
         let mut conds = Vec::new();
@@ -4440,6 +4596,11 @@ impl Compiler {
     /// Unary minus of a value typed only at run time (D34).
     fn dyn_neg(&mut self, a: &Expr) -> CResult<String> {
         let j = self.as_json(a)?;
+        if self.value_fns() {
+            // In i64, as the write path (D45: -(-9223372036854775808) was
+            // 9223372036854775808 here).
+            return Ok(format!("og__arith({j}, '0'::jsonb, {})", super::value_fn::OP_NEG));
+        }
         let err = self.raise_type_error(&format!("'Cypher type error: cannot apply unary - to ' || jsonb_typeof({j})"));
         Ok(format!(
             "(CASE jsonb_typeof({j}) WHEN 'number' THEN to_jsonb(- ({j})::numeric) \
@@ -4800,6 +4961,19 @@ impl Compiler {
                 let a = self.expr(&args[0], None)?;
                 return Ok(format!("stddev_samp(({a})::float8)"));
             }
+            // Of a value typed at run time or a string literal, as the write
+            // path's (D45): a cast of jsonb or text failed on "3" or 2.7.
+            "tointeger" if self.dyn_unary(name, args) => {
+                let j = self.as_json(&args[0])?;
+                return Ok(format!("og__arith({j}, '0'::jsonb, {})", super::value_fn::OP_TOINT));
+            }
+            // Of a value typed at run time there was no abs at all (`abs(jsonb)
+            // does not exist`); an integer's is exact, and abs of i64::MIN an
+            // overflow (D45).
+            "abs" if self.dyn_unary(name, args) => {
+                let j = self.as_json(&args[0])?;
+                return Ok(format!("og__arith({j}, '0'::jsonb, {})", super::value_fn::OP_ABS));
+            }
             // Functions that consume a *list*. An undeclared property is read
             // with `->>`, which is text, and jsonb has no operator against
             // text — `hr.coupled_domains[0]` reached PostgreSQL as
@@ -5088,7 +5262,14 @@ impl Compiler {
             "tostring" if self.is_jsonb_valued(&args[0]) => {
                 format!("(({}) #>> '{{}}')", a[0])
             }
+            // A float as it prints in a result, with its fraction at every
+            // magnitude (D45: `toString(2.0)` was "2", `toString(1.0e17)`
+            // "1e+17"; an unwound float was "2.0" and "100000000000000000.0").
+            "tostring" if self.float_typed(&args[0]) => self.float_text(&a[0]),
             "tostring" => format!("({})::text", a[0]),
+            // Toward zero, as the write path (D45: the float8 cast rounded,
+            // 2.7 was 3); past i64 an overflow either way.
+            "tointeger" if self.float_typed(&args[0]) => format!("trunc(({})::float8)::int8", a[0]),
             "tointeger" => format!("({})::int8", a[0]),
             // NaN and the infinities have no JSON form: null, as the write
             // path's `toFloat('NaN')` is (D44; it came out as the string "NaN").
@@ -5748,8 +5929,10 @@ fn json_object_sql(pairs: &[String]) -> String {
 /// value); `1.0` is `1` either way.
 fn const_json(e: &Expr) -> Option<String> {
     fn float(f: f64) -> Option<String> {
-        // `{:?}` keeps the fraction: 2.0, not 2 (D38).
-        f.is_finite().then(|| format!("{f:?}"))
+        // With a fraction: 2.0, not 2 (D38), and 1e17 as
+        // 100000000000000000.0, which jsonb keeps as a float — `1e17` is
+        // a numeric of scale 0 there, an integer (D45).
+        f.is_finite().then(|| super::value_fn::float_json_text(f))
     }
     Some(match e {
         Expr::Lit(Lit::Int(i)) => i.to_string(),
@@ -6024,7 +6207,8 @@ mod long_literal_tests {
         let Some(Clause::Return(p)) = q.clauses.last() else { panic!() };
         assert_eq!(
             const_json(&p.items[0].expr).as_deref(),
-            Some(r#"[1,-2,1.0,0.1,1e20,"it's","q\"",true,null,[1],{"a":{"b":[]}}]"#)
+            // 1e20 written out with a fraction, a float in jsonb (D45)
+            Some(r#"[1,-2,1.0,0.1,100000000000000000000.0,"it's","q\"",true,null,[1],{"a":{"b":[]}}]"#)
         );
         let q = super::super::parser::parse("WITH 1 AS z RETURN [1, z] AS x").unwrap();
         let Some(Clause::Return(p)) = q.clauses.last() else { panic!() };

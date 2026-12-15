@@ -1013,3 +1013,10 @@ GRANT EXECUTE ON FUNCTION og__float_json(float8) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION og__type_error(text) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION og__sum(jsonb) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION og__sum(jsonb, jsonb, int4) TO PUBLIC;
+
+-- Float arithmetic over declared values (D45; cypher/value_fn.rs): `l op r`
+-- of two float8s for `+ - * / ^`, null where float8's operators raise an
+-- overflow error, as on the write path. Computes on its arguments only.
+CREATE FUNCTION og__float_op(l float8, r float8, op int4) RETURNS float8
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE AS 'MODULE_PATHNAME', 'og__float_op';
+GRANT EXECUTE ON FUNCTION og__float_op(float8, float8, int4) TO PUBLIC;

@@ -408,7 +408,16 @@ lists, `sum(v)` and `-v` failed, `'a' + 'b'` was "operator is not unique".)
 
 Numbers have Cypher's two types, on the read and the write path alike. An
 integer (a JSON number written without a fraction, an integer column) stays an
-integer (exact; after a write clause within the 64-bit range). A float is an IEEE double wherever it comes
+integer, exact within the 64-bit range. A result outside it — `+ - * /`, unary
+`-`, `abs`, `toInteger`, the total of a `sum` — is an error on both paths,
+SQLSTATE 22003 `Cypher integer overflow in +` (`in unary -`, `in sum()`, …),
+without the compiled SQL as context; a `sum` fails only when its total does,
+not a partial sum. A JSON number past the 64-bit range is a float. (Before
+2026-12-15 the read path raised PostgreSQL's `bigint out of range` with the
+compiled SQL, or went on in numeric; the write path turned the result into a
+rounded float: `9223372036854775807 + 1` was 9223372036854776000. `2147483647 +
+1` failed as 32-bit arithmetic.) `toInteger` truncates toward zero on both paths
+(the read path rounded a float, and failed on a string with a fraction). A float is an IEEE double wherever it comes
 from — a float literal, a float column, a parameter or unwound value with a
 fraction, `toFloat`, `avg`, `round`, `ceil`, `floor`, `sqrt`, `^` — and any
 arithmetic with a float is the double's: `0.1 + 0.2` is 0.30000000000000004
@@ -420,12 +429,25 @@ n.f`, in `RETURN n`, in lists, maps and `collect`, through `CASE` and
 `coalesce` (a `CASE` or `coalesce` with both an integer and a float among its
 results gives each as it is: `coalesce(n.f, 0)` is 7.0 or 0), and through a
 key of a map carried by `WITH` or `UNWIND` (`[m.f]`, `collect(m.f)`). Digits are the shortest that
-read back as the same double. Two limits of the JSON result: a float of 1e16 or
-more comes back without a fraction (`1e16` is 10000000000000000), and NaN and
+read back as the same double, written out without an exponent: `1.0e17` is
+100000000000000000.0, and `toString` and `'a' + x` write a float the same way
+(`toString(2.0)` is "2.0"). (Before 2026-12-15 a float of 1e16 or more came back
+as an integer, `1e16` as 10000000000000000, and `toString` gave "2" and "1e+17"
+on the read path.) In a JSON parameter a number is a float when it is written
+with a fraction: `{"x": 1e17}` is the integer 100000000000000000, as jsonb
+reads it. NaN and
 ±Infinity have no JSON number: what would be one is null, on both paths —
-`toFloat('NaN')`, `sqrt(-1)` (as 0 to a negative power, a negative number to a
-fraction and `x / 0` are). (Before D44 the read path gave the strings "NaN",
-"Infinity" and failed on `sqrt(-1)`.) A column that once held
+`toFloat('NaN')`, `sqrt(-1)`, and since 2026-12-15 a float overflow
+(`1e308 * 10`, a `sum` of floats past the double range), as 0 to a negative
+power, a negative number to a fraction and `x / 0` are; an underflow is the 0 it
+is. (Before D44 the read path gave the strings "NaN",
+"Infinity" and failed on `sqrt(-1)`; before 2026-12-15 it raised `value out of
+range: overflow` or `underflow` where the write path gave null or 0.0.) Two
+cases keep PostgreSQL's float8 operators and so an error,
+SQLSTATE 22003 `Cypher float overflow` without the compiled SQL: an aggregate
+over a declared float column (`sum(n.f)` past the double range), and any float
+arithmetic in a graph with a mapped or virtual type, where a source database
+receives `+ - *` of floats as written. A column that once held
 integers and was promoted to `float8` returns them as floats (2.0). (Before
 2026-12-14 a whole float on the read path came back as an integer — `RETURN 2.5
 * 2` was 5, `n.f` of 2.0 was 2 —, values typed at run time were computed as

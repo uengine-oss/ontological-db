@@ -16,6 +16,9 @@ pub mod traverse;
 use crate::catalog::{labeling, types};
 use crate::id;
 use pgrx::prelude::*;
+// Property payloads as Cypher writes JSON: a float of 1e16 or more keeps its
+// fraction, or jsonb stores it as an integer (D45).
+use crate::cypher::value_fn::CypherJson;
 use pgrx::JsonB;
 use pgrx::PgSqlErrorCode;
 use serde_json::Value;
@@ -995,7 +998,7 @@ pub fn create_node_inner(_gid: i32, tid: i32, type_name: &str, props: Value) -> 
     // Counted before the value is moved into the statement, and reported only
     // once the statement has succeeded.
     let written = props.clone();
-    crate::spiu::run_kept(&sql, &[nid.into(), JsonB(props).into()])
+    crate::spiu::run_kept(&sql, &[nid.into(), CypherJson(props).into()])
         .unwrap_or_else(|e| error!("node insert failed: {e}"));
     crate::stats::node_created();
     crate::stats::properties_set(&written);
@@ -1047,7 +1050,7 @@ pub fn create_nodes_bulk(tid: i32, type_name: &str, payloads: Vec<Value>) -> Vec
         cols.join(", "),
         vals.join(", ")
     );
-    Spi::run_with_args(&sql, &[ids.clone().into(), JsonB(Value::Array(payloads)).into()])
+    Spi::run_with_args(&sql, &[ids.clone().into(), CypherJson(Value::Array(payloads)).into()])
         .unwrap_or_else(|e| error!("node insert failed: {e}"));
     crate::stats::nodes_created(ids.len() as i64);
     crate::stats::bump_properties(props_set);
@@ -1077,7 +1080,7 @@ pub fn set_node_props_inner(id: i64, props: Value) {
         let ext = ext_expr(&plan, "$2");
         crate::spiu::run_kept_by_key(
             &format!("UPDATE {table} SET __ext = COALESCE(__ext,'{{}}'::jsonb) || COALESCE({ext},'{{}}'::jsonb) WHERE id = $1"),
-            &[id.into(), JsonB(props).into()],
+            &[id.into(), CypherJson(props).into()],
         );
         crate::stats::properties_set(&written);
         return;
@@ -1097,7 +1100,7 @@ pub fn set_node_props_inner(id: i64, props: Value) {
     } else {
         format!("UPDATE {table} SET {} WHERE id = $1", sets.join(", "))
     };
-    crate::spiu::run_kept_by_key(&sql, &[id.into(), JsonB(props).into()]);
+    crate::spiu::run_kept_by_key(&sql, &[id.into(), CypherJson(props).into()]);
     crate::stats::properties_set(&written);
 }
 
@@ -1128,7 +1131,7 @@ pub fn set_edge_props_inner(id: i64, props: Value) {
         return;
     }
     let sql = format!("UPDATE {table} SET {} WHERE id = $1", sets.join(", "));
-    crate::spiu::run_kept_by_key(&sql, &[id.into(), JsonB(props).into()]);
+    crate::spiu::run_kept_by_key(&sql, &[id.into(), CypherJson(props).into()]);
     crate::stats::properties_set(&written);
 }
 
@@ -1300,7 +1303,7 @@ pub fn create_edge_inner(
         vals.join(", ")
     );
     let written = props.clone();
-    crate::spiu::run_kept(&sql, &[eid.into(), src.into(), dst.into(), JsonB(props).into()])
+    crate::spiu::run_kept(&sql, &[eid.into(), src.into(), dst.into(), CypherJson(props).into()])
         .unwrap_or_else(|e| error!("edge insert failed: {e}"));
 
     // Both adjacency directions, same transaction — spec 001 FR-012.
@@ -1375,7 +1378,7 @@ pub fn create_edges_bulk(tid: i32, rel_type: &str, src: Vec<i64>, dst: Vec<i64>,
     );
     Spi::run_with_args(
         &sql,
-        &[ids.clone().into(), src.clone().into(), dst.clone().into(), JsonB(Value::Array(payloads)).into()],
+        &[ids.clone().into(), src.clone().into(), dst.clone().into(), CypherJson(Value::Array(payloads)).into()],
     )
     .unwrap_or_else(|e| error!("edge insert failed: {e}"));
 

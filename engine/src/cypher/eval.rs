@@ -34,8 +34,10 @@ pub fn eval(e: &Expr, env: &Env, params: &Value) -> Result<Value, String> {
             Value::Object(m)
         }
         Expr::Neg(a) => match eval(a, env, params)? {
-            Value::Number(n) => match n.as_i64().and_then(i64::checked_neg) {
-                Some(i) => json!(i),
+            Value::Number(n) => match n.as_i64() {
+                // -(-9223372036854775808) has no integer (D45): an error, as on
+                // the read path, not the float it became.
+                Some(i) => json!(i.checked_neg().ok_or_else(|| int_overflow("unary -"))?),
                 None => n.as_f64().map(|f| json!(-f)).unwrap_or(Value::Null),
             },
             Value::Null => Value::Null,
@@ -177,7 +179,7 @@ pub fn eval(e: &Expr, env: &Env, params: &Value) -> Result<Value, String> {
 pub fn eval_or_null(e: &Expr, env: &Env, params: &Value) -> Result<Value, String> {
     match eval(e, env, params) {
         Ok(v) => Ok(v),
-        Err(m) if m.starts_with(TYPE_ERROR) => Err(m),
+        Err(m) if m.starts_with(TYPE_ERROR) || m.starts_with(INT_OVERFLOW) => Err(m),
         Err(_) => Ok(Value::Null),
     }
 }
@@ -205,6 +207,18 @@ fn num(v: &Value) -> Option<f64> {
 /// the same text (through a failing cast, D34); the write path's callers turn
 /// an error with this prefix into an SQL error instead of a null (D38).
 pub const TYPE_ERROR: &str = "Cypher type error";
+
+/// The prefix of an integer overflow (D45): SQLSTATE 22003 on both paths.
+/// The read path's typed SQL computes with PostgreSQL's own int8 operators,
+/// whose error names the operation but not the operands, so neither path
+/// names them: the same query fails with the same message either way.
+pub const INT_OVERFLOW: &str = "Cypher integer overflow";
+
+/// The message of an integer overflow in `what` (`+`, `unary -`, `abs()`,
+/// `toInteger()`, `sum()`); see `value_fn::overflow_net` for the read path.
+pub fn int_overflow(what: &str) -> String {
+    format!("{INT_OVERFLOW} in {what}")
+}
 
 /// A value's type under the names `jsonb_typeof` gives — the names the read
 /// path's error messages use.
@@ -234,9 +248,11 @@ fn type_error(op: BinOp, a: &Value, b: &Value) -> String {
 /// Integer arithmetic for two integers, as Cypher does it (D36): `n.c + 1`
 /// read back by `RETURN` is 2, not 2.0, and a SET of it keeps an `int8`
 /// column `int8` — a float here promoted the column to `float8`. Division
-/// truncates. None when an operand is not an integer, or on overflow (then
-/// the float arithmetic below answers, as before).
-fn int_arith(op: BinOp, a: &Value, b: &Value) -> Option<Value> {
+/// truncates. None when an operand is not a 64-bit integer (a JSON number
+/// past i64 is no Cypher integer: the float arithmetic below takes it, on
+/// the read path too). Overflow is an error (D45; it was a float, silently
+/// rounded: 9223372036854775807 + 1 gave 9223372036854776000).
+fn int_arith(op: BinOp, a: &Value, b: &Value) -> Option<Result<Value, String>> {
     use BinOp::*;
     let (Value::Number(x), Value::Number(y)) = (a, b) else { return None };
     let (x, y) = (x.as_i64()?, y.as_i64()?);
@@ -244,12 +260,19 @@ fn int_arith(op: BinOp, a: &Value, b: &Value) -> Option<Value> {
         Add => x.checked_add(y),
         Sub => x.checked_sub(y),
         Mul => x.checked_mul(y),
-        Div | Mod if y == 0 => return Some(Value::Null),
+        Div | Mod if y == 0 => return Some(Ok(Value::Null)),
         Div => x.checked_div(y),
-        Mod => x.checked_rem(y),
-        _ => None,
+        // i64::MIN % -1 is 0; only the division overflows.
+        Mod => Some(x.checked_rem(y).unwrap_or(0)),
+        _ => return None,
     };
-    r.map(|i| json!(i))
+    let sym = match op {
+        Add => "+",
+        Sub => "-",
+        Mul => "*",
+        _ => "/",
+    };
+    Some(r.map(|i| json!(i)).ok_or_else(|| int_overflow(sym)))
 }
 
 /// How a value reads inside a string concatenation: a string as itself, a
@@ -258,6 +281,7 @@ fn int_arith(op: BinOp, a: &Value, b: &Value) -> Option<Value> {
 fn concat_text(v: &Value) -> Option<String> {
     match v {
         Value::String(s) => Some(s.clone()),
+        Value::Number(n) if n.is_f64() => n.as_f64().map(float_str),
         Value::Number(_) | Value::Bool(_) => Some(v.to_string()),
         _ => None,
     }
@@ -284,7 +308,7 @@ fn binary(op: BinOp, a: &Value, b: &Value) -> Result<Value, String> {
         if let (Value::Number(x), Value::Number(y)) = (a, b) {
             if op != Pow {
                 if let Some(v) = int_arith(op, a, b) {
-                    return Ok(v);
+                    return v;
                 }
             }
             let (x, y) = (x.as_f64().unwrap_or(f64::NAN), y.as_f64().unwrap_or(f64::NAN));
@@ -464,9 +488,27 @@ fn jsonb_key_order(a: &&String, b: &&String) -> std::cmp::Ordering {
     a.len().cmp(&b.len()).then_with(|| a.as_bytes().cmp(b.as_bytes()))
 }
 
+/// A float as text, as it prints in a result and as the read path writes it
+/// (the jsonb numeric's text): its shortest digits, no exponent, a fraction
+/// always — 2.0, 0.00000015, 100000000000000000.0 (D45: serde wrote 1e17,
+/// 1.5e-7).
+pub fn float_str(f: f64) -> String {
+    if f == 0.0 {
+        // jsonb's numeric has no negative zero: -0.0 prints 0.0.
+        return "0.0".into();
+    }
+    let s = f.to_string();
+    if s.contains('.') || !f.is_finite() {
+        s
+    } else {
+        s + ".0"
+    }
+}
+
 fn as_str(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
+        Value::Number(n) if n.is_f64() => n.as_f64().map(float_str).unwrap_or_default(),
         Value::Null => String::new(),
         other => other.to_string(),
     }
@@ -570,13 +612,35 @@ fn is_identity(v: &Value, k: &str) -> bool {
     matches!(k, "_id" | "_type" | "_src" | "_dst") && v.get("_id").is_some()
 }
 
+/// `toInteger(v)`: an integer as itself (through f64 it lost digits past
+/// 2^53), a float or a numeric string truncated toward zero; null for what
+/// is no number. A value outside the 64-bit range is an overflow (D45: it
+/// was clamped to i64::MAX).
+fn to_integer(v: &Value) -> Result<Value, String> {
+    if let Some(i) = v.as_i64() {
+        return Ok(json!(i));
+    }
+    if let Value::String(s) = v {
+        if let Ok(i) = s.trim().parse::<i64>() {
+            return Ok(json!(i));
+        }
+    }
+    let Some(f) = num(v).filter(|f| !f.is_nan()) else { return Ok(Value::Null) };
+    let t = f.trunc();
+    // [-2^63, 2^63): both bounds are exact doubles.
+    if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&t) {
+        return Err(int_overflow("toInteger()"));
+    }
+    Ok(json!(t as i64))
+}
+
 fn func(name: &str, a: &[Value]) -> Result<Value, String> {
     Ok(match name.to_ascii_lowercase().as_str() {
         "toupper" | "upper" => json!(as_str(&a[0]).to_uppercase()),
         "tolower" | "lower" => json!(as_str(&a[0]).to_lowercase()),
         "trim" => json!(as_str(&a[0]).trim()),
         "tostring" => json!(as_str(&a[0])),
-        "tointeger" => num(&a[0]).map(|f| json!(f as i64)).unwrap_or(Value::Null),
+        "tointeger" => to_integer(&a[0])?,
         "tofloat" => num(&a[0]).map(|f| json!(f)).unwrap_or(Value::Null),
         "coalesce" => a.iter().find(|v| !v.is_null()).cloned().unwrap_or(Value::Null),
         "size" | "length" => match &a[0] {
@@ -585,8 +649,8 @@ fn func(name: &str, a: &[Value]) -> Result<Value, String> {
             _ => Value::Null,
         },
         // An integer's is an integer, as the read path's abs(int8) (E45).
-        "abs" => match a[0].as_i64().and_then(i64::checked_abs) {
-            Some(i) if !a[0].is_f64() => json!(i),
+        "abs" => match a[0].as_i64() {
+            Some(i) if !a[0].is_f64() => json!(i.checked_abs().ok_or_else(|| int_overflow("abs()"))?),
             _ => num(&a[0]).map(|f| json!(f.abs())).unwrap_or(Value::Null),
         },
         // Floats, as on the read path; round halves away from zero there too
@@ -678,8 +742,16 @@ mod tests {
         assert_eq!(b(BinOp::Div, json!(7), json!(0)), Value::Null);
         assert_eq!(b(BinOp::Add, json!(1.5), json!(1)), json!(2.5));
         assert_eq!(b(BinOp::Div, json!(7), json!(2.0)), json!(3.5));
-        // overflow falls back to float arithmetic
-        assert!(b(BinOp::Add, json!(i64::MAX), json!(1)).is_f64());
+        // overflow is an error (D45), not a float
+        assert_eq!(binary(BinOp::Add, &json!(i64::MAX), &json!(1)).unwrap_err(), "Cypher integer overflow in +");
+        assert_eq!(binary(BinOp::Mul, &json!(i64::MIN), &json!(-1)).unwrap_err(), "Cypher integer overflow in *");
+        assert_eq!(binary(BinOp::Div, &json!(i64::MIN), &json!(-1)).unwrap_err(), "Cypher integer overflow in /");
+        assert_eq!(b(BinOp::Mod, json!(i64::MIN), json!(-1)), json!(0));
+        // past i64 a JSON number is a float
+        assert!(b(BinOp::Add, json!(u64::MAX), json!(1)).is_f64());
+        // float overflow is null, underflow 0.0
+        assert_eq!(b(BinOp::Mul, json!(1e308), json!(10)), Value::Null);
+        assert_eq!(b(BinOp::Mul, json!(1e-308), json!(1e-308)).to_string(), "0.0");
     }
 
     #[test]
@@ -713,6 +785,26 @@ mod tests {
         assert_eq!(b(BinOp::Lt, json!(false), json!(true)), json!(true));
         assert_eq!(b(BinOp::And, json!(false), Value::Null), json!(false));
         assert_eq!(b(BinOp::Or, json!(false), Value::Null), Value::Null);
+    }
+
+    #[test]
+    fn float_text_d45() {
+        assert_eq!(float_str(2.0), "2.0");
+        assert_eq!(float_str(1e17), "100000000000000000.0");
+        assert_eq!(float_str(1.5e-7), "0.00000015");
+        assert_eq!(float_str(-0.0), "0.0");
+        assert_eq!(b(BinOp::Add, json!("a"), json!(1e17)), json!("a100000000000000000.0"));
+    }
+
+    #[test]
+    fn to_integer_d45() {
+        assert_eq!(to_integer(&json!(2.7)).unwrap(), json!(2));
+        assert_eq!(to_integer(&json!(-2.7)).unwrap(), json!(-2));
+        assert_eq!(to_integer(&json!("2.7")).unwrap(), json!(2));
+        assert_eq!(to_integer(&json!(9007199254740993i64)).unwrap(), json!(9007199254740993i64));
+        assert_eq!(to_integer(&json!("x")).unwrap(), Value::Null);
+        assert_eq!(to_integer(&json!(1e19)).unwrap_err(), "Cypher integer overflow in toInteger()");
+        assert_eq!(to_integer(&json!(-9.3e18)).unwrap_err(), "Cypher integer overflow in toInteger()");
     }
 
     #[test]

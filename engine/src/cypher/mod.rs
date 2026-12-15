@@ -170,10 +170,10 @@ fn og_cypher(
     graph: &str,
     query: &str,
     params: default!(JsonB, "'{}'"),
-) -> SetOfIterator<'static, JsonB> {
+) -> SetOfIterator<'static, value_fn::CypherJson> {
     let cap = max_rows();
     let rows = run_query_capped(graph, query, &params.0, cap);
-    SetOfIterator::new(cap_rows(rows, cap).into_iter().map(JsonB))
+    SetOfIterator::new(cap_rows(rows, cap).into_iter().map(value_fn::CypherJson))
 }
 
 /// Execute a Cypher query at a point in time:
@@ -197,12 +197,12 @@ fn og_cypher_as_of(
     params: JsonB,
     as_of: Option<pgrx::datum::TimestampWithTimeZone>,
     system_as_of: default!(Option<pgrx::datum::TimestampWithTimeZone>, "NULL"),
-) -> SetOfIterator<'static, JsonB> {
+) -> SetOfIterator<'static, value_fn::CypherJson> {
     let rows = crate::temporal::with_instant(as_of, system_as_of, || {
         let cap = max_rows();
         cap_rows(run_query_capped(graph, query, &params.0, cap), cap)
     });
-    SetOfIterator::new(rows.into_iter().map(JsonB))
+    SetOfIterator::new(rows.into_iter().map(value_fn::CypherJson))
 }
 
 /// `og.max_rows`, the row cap an agent role sets (`og_apply_role`). Unset,
@@ -271,11 +271,14 @@ fn run_query_capped(graph: &str, query: &str, params: &Value, cap: Option<usize>
         }
     };
 
-    let rows = if is_write(&ast) {
-        run_write(graph, &ast, params)
-    } else {
-        run_read(graph, query, params, cap)
-    };
+    // PostgreSQL's integer overflow errors become Cypher's (D45).
+    let rows = value_fn::overflow_net(|| {
+        if is_write(&ast) {
+            run_write(graph, &ast, params)
+        } else {
+            run_read(graph, query, params, cap)
+        }
+    });
 
     audit(graph, query, rows.len() as i64, started, None);
     rows
@@ -333,7 +336,7 @@ fn exec_json_owned(sql: &str, params: Value) -> Vec<Value> {
             unsafe { pg_sys::PushActiveSnapshot(pg_sys::GetTransactionSnapshot()) };
         }
         let table = client
-            .select(&stmt, None, &[JsonB(params).into()])
+            .select(&stmt, None, &[value_fn::CypherJson(params).into()])
             .unwrap_or_else(|e| error!("cypher execution failed: {e}\n--- compiled SQL ---\n{sql}"));
         let rows: Vec<Value> = table.filter_map(|r| r.get::<JsonB>(1).ok().flatten().map(|j| j.0)).collect();
         if fresh {

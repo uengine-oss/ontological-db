@@ -6,6 +6,9 @@
 //! join, and every path through it disappears (FR-013). A forked database would
 //! have had to build that; an extension inherits it.
 
+// Cypher rows go out as og_cypher writes them: a float of 1e16 or more
+// keeps its fraction (D45, `value_fn::json_text`).
+use crate::cypher::value_fn::CypherJson;
 use crate::catalog::{labeling, types};
 use pgrx::prelude::*;
 use pgrx::JsonB;
@@ -97,7 +100,7 @@ fn og_disable_rls(graph: &str, type_name: &str) {
 
 /// PostgREST / supabase-js entry point: one call, one JSON array.
 #[pg_extern]
-fn og_cypher_json(graph: &str, query: &str, params: default!(JsonB, "'{}'")) -> JsonB {
+fn og_cypher_json(graph: &str, query: &str, params: default!(JsonB, "'{}'")) -> CypherJson {
     let rows: Vec<Value> = Spi::connect(|client| {
         client
             .select(
@@ -114,7 +117,7 @@ fn og_cypher_json(graph: &str, query: &str, params: default!(JsonB, "'{}'")) -> 
             })
             .unwrap_or_default()
     });
-    JsonB(Value::Array(rows))
+    CypherJson(Value::Array(rows))
 }
 
 /// Bolt gateway entry point: one call per RUN instead of four.
@@ -145,14 +148,14 @@ fn og_cypher_run(
     graph: &str,
     query: &str,
     params: default!(JsonB, "'{}'"),
-) -> SetOfIterator<'static, JsonB> {
+) -> SetOfIterator<'static, CypherJson> {
     let check = Spi::get_one_with_args::<JsonB>("SELECT og_cypher_check($1)", &[query.into()])
         .unwrap_or_else(|e| error!("{e}"))
         .map(|j| j.0)
         .unwrap_or(Value::Null);
     if check.get("ok").and_then(Value::as_bool) != Some(true) {
         let msg = check.get("error").and_then(Value::as_str).unwrap_or("query did not parse");
-        return SetOfIterator::new(std::iter::once(JsonB(json!({ "ok": false, "error": msg }))));
+        return SetOfIterator::new(std::iter::once(CypherJson(json!({ "ok": false, "error": msg }))));
     }
     let write = check.get("write").and_then(Value::as_bool).unwrap_or(false);
     let columns: Vec<String> =
@@ -161,11 +164,11 @@ fn og_cypher_run(
             .unwrap_or_default();
     // Read-write SPI: a write query's own statements run inside og_cypher, and
     // they must see this transaction the way a top-level call would.
-    let rows: Vec<JsonB> = Spi::connect_mut(|client| {
+    let rows: Vec<CypherJson> = Spi::connect_mut(|client| {
         client
             .update("SELECT r FROM og_cypher($1, $2, $3) r", None, &[graph.into(), query.into(), params.into()])
             .unwrap_or_else(|e| error!("{e}"))
-            .filter_map(|r| r.get::<JsonB>(1).ok().flatten())
+            .filter_map(|r| r.get::<JsonB>(1).ok().flatten().map(|j| CypherJson(j.0)))
             .collect()
     });
     let stats = if write {
@@ -177,7 +180,7 @@ fn og_cypher_run(
     } else {
         Value::Null
     };
-    let header = JsonB(json!({ "ok": true, "write": write, "columns": columns, "stats": stats }));
+    let header = CypherJson(json!({ "ok": true, "write": write, "columns": columns, "stats": stats }));
     SetOfIterator::new(std::iter::once(header).chain(rows))
 }
 
@@ -189,7 +192,7 @@ fn og_cypher_json_as_of(
     params: JsonB,
     as_of: Option<pgrx::datum::TimestampWithTimeZone>,
     system_as_of: default!(Option<pgrx::datum::TimestampWithTimeZone>, "NULL"),
-) -> JsonB {
+) -> CypherJson {
     crate::temporal::with_instant(as_of, system_as_of, || og_cypher_json(graph, query, params))
 }
 

@@ -81,10 +81,12 @@ END $$;
 SELECT pg_temp.both('integers, floats, nulls',
     'UNWIND [1, 2.5, null] AS v RETURN v * 2 AS a, v + 1 AS b, v / 2 AS c, v % 2 AS d, v - 0.5 AS e',
     '{"a": 2, "b": 2, "c": 0, "d": 1, "e": 0.5} {"a": 5.0, "b": 3.5, "c": 1.25, "d": 0.5, "e": 2.0} {"a": null, "b": null, "c": null, "d": null, "e": null}');
--- Integers past int64 stay exact on the read path, as numeric did (the write
--- path computes in i64 and goes over to f64 — a difference left as it was).
-SELECT pg_temp.expect('past int64 (read)', pg_temp.q('UNWIND [9223372036854775807] AS v RETURN v * 2 AS a, v + 1 AS b, v / 2 AS c, sum(v + 1) AS s'),
-    '{"a": 18446744073709551614, "b": 9223372036854775808, "c": 4611686018427387903, "s": 9223372036854775808}');
+-- Integers past int64 are an overflow on both paths (D45, test 54; the read
+-- path went on in numeric, the write path over to f64).
+SELECT pg_temp.both('past int64', 'UNWIND [9223372036854775807] AS v RETURN v * 2 AS a',
+    'ERR 22003 Cypher integer overflow in *');
+SELECT pg_temp.both('past int64, sum', 'UNWIND [9223372036854775807] AS v RETURN v / 2 AS c, sum(v + 1) AS s',
+    'ERR 22003 Cypher integer overflow in +');
 SELECT pg_temp.both('by zero, powers', 'UNWIND [0, 2, -8] AS v RETURN v / 0 AS a, v % 0 AS b, v ^ 2 AS c, v ^ 0.5 AS d, 0 ^ -1 AS e',
     '{"a": null, "b": null, "c": 0.0, "d": 0.0, "e": null} {"a": null, "b": null, "c": 4.0, "d": 1.4142135623730951, "e": null} {"a": null, "b": null, "c": 64.0, "d": null, "e": null}');
 SELECT pg_temp.both('+ on strings and lists', 'UNWIND [''a'', [1], 2.0, true] AS v RETURN v + ''x'' AS a',
@@ -97,8 +99,8 @@ SELECT pg_temp.both('float sums', 'UNWIND [0.1, 0.2, 0.3] AS v RETURN sum(v) AS 
 SELECT pg_temp.both('mixed sum in order', 'UNWIND [9007199254740992, 1, 1, 0.5] AS v RETURN sum(v) AS a',
     '{"a": 9007199254740992.0}');
 SELECT pg_temp.both('sum of nothing', 'UNWIND [] AS v RETURN sum(v) AS a, sum(v * 2.5) AS b', '{"a": 0, "b": 0}');
-SELECT pg_temp.expect('big integer sum (read)', pg_temp.q('UNWIND [9223372036854775807, 9223372036854775807] AS v RETURN sum(v) AS a, sum(v - 1) AS b'),
-    '{"a": 18446744073709551614, "b": 18446744073709551612}');
+SELECT pg_temp.both('big integer sum', 'UNWIND [9223372036854775807, 9223372036854775807] AS v RETURN sum(v) AS a, sum(v - 1) AS b',
+    'ERR 22003 Cypher integer overflow in sum()');
 SELECT pg_temp.both('remainder of a large float', 'UNWIND [4.196661317882710e29] AS v RETURN v % 37.0 AS a', '{"a": 10.0}');
 SELECT pg_temp.both('parameters', 'RETURN $a * $b AS a, $a + $s AS b', '{"a": 0.30000000000000004, "b": "3x"}',
     '{"a": 3, "b": 0.1, "s": "x"}');
