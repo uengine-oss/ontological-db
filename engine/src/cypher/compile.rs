@@ -2767,7 +2767,7 @@ impl Compiler {
         props: &[(String, Expr)],
     ) -> CResult<()> {
         for (k, v) in props {
-            let (lhs, ty) = self.prop_sql(alias, tid, k);
+            let (lhs, ty) = self.rel_prop_sql(alias, tid, k);
             // An undeclared property has no SQL type to read the value at:
             // compare the JSON values, as `WHERE n.k = v` does (D33). Read as
             // text it met an integer as `text = integer`, and `{k: 1}` matched
@@ -2959,6 +2959,11 @@ impl Compiler {
         if prop == "_id" {
             return (format!("{alias}.id"), Some("int8".into()));
         }
+        // `_type` is what `RETURN n` shows (D45): the type's name. The view
+        // has no such column, and the key is reserved, so `__ext` never has it.
+        if let (Some(t), "_type") = (tid, prop) {
+            return (self.type_name_sql(&format!("{alias}.type_id"), t), Some("text".into()));
+        }
         if let Some(t) = tid {
             let props = self.type_props(t);
             if let Some((col, dt)) = props.get(prop) {
@@ -2982,6 +2987,15 @@ impl Compiler {
                 ),
                 None => (format!("(og_node_json({alias}.id)->>{})", sql_str(prop)), None),
             },
+        }
+    }
+
+    /// [`Compiler::prop_sql`] for a relationship read through its view: `_src`
+    /// and `_dst` are its ends, as `RETURN r` shows them (D45).
+    fn rel_prop_sql(&self, alias: &str, tid: Option<i32>, prop: &str) -> (String, Option<String>) {
+        match rel_end(alias, prop) {
+            Some(c) => (c, Some("int8".into())),
+            None => self.prop_sql(alias, tid, prop),
         }
     }
 
@@ -3009,6 +3023,9 @@ impl Compiler {
     pub fn prop_sql_json(&self, alias: &str, tid: Option<i32>, prop: &str) -> String {
         if prop == "_id" {
             return format!("to_jsonb({alias}.id)");
+        }
+        if let (Some(_), "_type") = (tid, prop) {
+            return format!("to_jsonb({}::text)", self.prop_sql(alias, tid, prop).0);
         }
         if let Some(t) = tid {
             let props = self.type_props(t);
@@ -3038,7 +3055,10 @@ impl Compiler {
                         return Ok(self.prop_out_json(&alias, tid, prop))
                     }
                     Some(Bind::Rel { alias: Some(al), tid, .. }) => {
-                        return Ok(self.prop_out_json(&al, tid, prop))
+                        return Ok(match rel_end(&al, prop) {
+                            Some(c) => format!("to_jsonb({c})"),
+                            None => self.prop_out_json(&al, tid, prop),
+                        })
                     }
                     // A relationship reached through the adjacency segments has
                     // no view alias — its properties come out of `og_edge_json`.
@@ -3238,7 +3258,7 @@ impl Compiler {
                 };
                 match self.binds.get(v).cloned() {
                     Some(Bind::Node { alias, tid }) => self.prop_sql(&alias, tid, p).0,
-                    Some(Bind::Rel { alias: Some(a), tid, .. }) => self.prop_sql(&a, tid, p).0,
+                    Some(Bind::Rel { alias: Some(a), tid, .. }) => self.rel_prop_sql(&a, tid, p).0,
                     // Both read a key out of a jsonb document, which `->>`
                     // gives as text. Compared against a typed column — a map
                     // from UNWIND $rows matched as `{id: r.id}` against a bigint
@@ -3850,7 +3870,7 @@ impl Compiler {
                 let Expr::Var(v) = &**base else { return None };
                 match self.binds.get(v) {
                     Some(Bind::Node { alias, tid }) => self.prop_sql(alias, *tid, p).1,
-                    Some(Bind::Rel { alias: Some(a), tid, .. }) => self.prop_sql(a, *tid, p).1,
+                    Some(Bind::Rel { alias: Some(a), tid, .. }) => self.rel_prop_sql(a, *tid, p).1,
                     _ => None,
                 }
             }
@@ -3870,7 +3890,7 @@ impl Compiler {
         let Expr::Var(v) = &**base else { return false };
         match self.binds.get(v) {
             Some(Bind::Node { alias, tid }) => self.prop_sql(alias, *tid, p).1.is_none(),
-            Some(Bind::Rel { alias: Some(a), tid, .. }) => self.prop_sql(a, *tid, p).1.is_none(),
+            Some(Bind::Rel { alias: Some(a), tid, .. }) => self.rel_prop_sql(a, *tid, p).1.is_none(),
             Some(Bind::Rel { alias: None, .. }) => true,
             _ => false,
         }
@@ -5167,6 +5187,15 @@ fn per_type_sql(col: &str, arms: &[(i32, serde_json::Value)], fallback: &str, js
         "COALESCE(({}::{ty}[])[{col}], {fallback})",
         sql_str(&format!("[{lo}:{hi}]={{{}}}", list.join(",")))
     )
+}
+
+/// The column of `_src` / `_dst` in a relationship view aliased `alias`.
+fn rel_end(alias: &str, prop: &str) -> Option<String> {
+    match prop {
+        "_src" => Some(format!("{alias}.src")),
+        "_dst" => Some(format!("{alias}.dst")),
+        _ => None,
+    }
 }
 
 /// `labels(n)` for a node of type `tid`, as the per-row expression computes

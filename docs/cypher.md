@@ -424,7 +424,13 @@ relationship list its properties only — not `_id`, `_type`, `_src`, `_dst`
 (before 2026-12-14 `keys(n)` listed them, and `properties(r)` kept `_src` and
 `_dst`); `keys()` lists names shortest first, then by bytes. A returned node or
 relationship (`RETURN n`) still carries `_id` and `_type` (and `_src`, `_dst`):
-that is the wire format.
+that is the wire format. Read as properties they are what `RETURN n` shows —
+`n._id`, `n._type`, and for a relationship `r._src`, `r._dst` — in `RETURN`,
+`WHERE`, `ORDER BY`, a pattern map (`{_type: 'B'}`), after `WITH`, labelled or
+not, on the read and the write path. `n._type` is the node's own type, the
+last of `labels(n)`. (Before 2026-12-15 `n._type` was null when `n` was
+matched with a label, and so were `r._type`, `r._src`, `r._dst` for a typed
+relationship.) The names cannot be written (`OG_RESERVED_PROPERTY`).
 A `WITH` column keeps the type of an integer, text or boolean property,
 literal or `count` it was projected from, so arithmetic and `ORDER BY` on it
 need no per-value dispatch: `WITH n.p_id AS x RETURN sum(x * 2)` on 20,000

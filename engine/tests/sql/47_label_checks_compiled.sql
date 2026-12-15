@@ -107,7 +107,8 @@ INSERT INTO cases VALUES
   ($q$MATCH (n:Dog) RETURN labels(n) AS l, n.name AS n$q$, '8ca2a9331a09', 'fdf35b1164ca'),
   ($q$MATCH (n:Z0) RETURN labels(n) AS l, n.name AS n$q$, '50211e93e525', '50211e93e525'),
   ($q$MATCH (n:Animal) RETURN n AS n$q$, '198b46a757b7', '9b831e4d1de4'),
-  ($q$MATCH (n:Animal) RETURN n {.*, t: n._type} AS n$q$, '6be4c179509e', '7fdc6d687535'),
+  -- D45: `n._type` of a labelled match is the type's name (it was null).
+  ($q$MATCH (n:Animal) RETURN n {.*, t: n._type} AS n$q$, '0a6b526dbf97', '4a1f2df6bf42'),
   ($q$MATCH (n:Z0) RETURN n AS n$q$, '485bb78c9399', '485bb78c9399'),
   ($q$MATCH (n:Dog) WITH n RETURN n AS n$q$, '1f80a45cab5c', '7d225a18eb84'),
   ($q$MATCH (a:Animal)-[r:K]->(b) RETURN a.name AS a, type(r) AS t, r AS r$q$, '89e9bdcf0df3', 'f11a95a75171'),
