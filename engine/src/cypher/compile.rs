@@ -1833,7 +1833,7 @@ impl Compiler {
             }
             let sql = match &item.expr {
                 Expr::Var(v) if self.path_carried_sql(v).is_some() => {
-                    let name = item.alias.clone().unwrap_or_else(|| item.expr.default_alias());
+                    let name = item.name();
                     self.carried_path_cols.push(name);
                     self.path_carried_sql(v).unwrap_or_default()
                 }
