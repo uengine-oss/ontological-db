@@ -28,8 +28,10 @@ SELECT og_create_graph('fab');
 SELECT og_create_datasource('loop', 'postgres', jsonb_build_object(
     'host', 'localhost', 'port', current_setting('port'), 'database', current_database(),
     'schema', 'src', 'user', current_user, 'password', ''));
+-- Another address for the same server: datasources with one connection share one
+-- FDW server (Studio patch 0010), and flaky must break alone.
 SELECT og_create_datasource('flaky', 'postgres', jsonb_build_object(
-    'host', 'localhost', 'port', current_setting('port'), 'database', current_database(),
+    'host', '127.0.0.1', 'port', current_setting('port'), 'database', current_database(),
     'schema', 'src', 'user', current_user, 'password', ''));
 
 SELECT og_map_virtual('fab', 'Supplier', 'loop', 'src.supplier', 'code');
@@ -42,7 +44,10 @@ SELECT og_map_virtual('fab', 'FlakySupplier', 'flaky', 'src.supplier', 'code');
 
 -- The flaky source goes away. postgres_fdw drops its cached connection when
 -- the server's options change, so the next use really tries port 1.
-ALTER SERVER og_ds_flaky OPTIONS (SET port '1');
+DO $$ BEGIN
+    EXECUTE format('ALTER SERVER %I OPTIONS (SET port %L)',
+                   (SELECT server_name FROM og_catalog.datasource WHERE name = 'flaky'), '1');
+END $$;
 
 DO $$
 DECLARE n int; got jsonb;

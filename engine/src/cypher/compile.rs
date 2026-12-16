@@ -2012,7 +2012,9 @@ impl Compiler {
     /// `RETURN` packs them into one jsonb object per row; `WITH` keeps them as
     /// columns so the next segment can join against them. Both need the same
     /// SELECT underneath, so it is built once here.
-    fn build_core(&mut self, proj: &Projection) -> CResult<(String, String, String, Vec<String>)> {
+    /// `plain`: declared columns may go out as themselves (RETURN only; a WITH
+    /// column crosses as jsonb, Studio patch 0016).
+    fn build_core(&mut self, proj: &Projection, plain: bool) -> CResult<(String, String, String, Vec<String>)> {
         let mut cols = Vec::new();
         let mut names = Vec::new();
         let mut group_by = Vec::new();
@@ -2088,7 +2090,19 @@ impl Compiler {
                 Expr::Param(p) => format!("({PARAM} -> {})", sql_str(p)),
                 // A float column as the float8 itself, formatted once above.
                 e @ Expr::Prop(..) if self.float_typed(e) => self.expr(e, None)?,
-                _ => self.expr_for_output(&item.expr)?,
+                // Studio patch 0016:
+                // A declared property goes out as its own column. Both shapes built on
+                // this SELECT convert it one level up — `jsonb_build_object` for
+                // RETURN, `to_jsonb(t.c)` for WITH — to the same JSON `to_jsonb(col)`
+                // gave here. Wrapped here, it was also what GROUP BY, DISTINCT and
+                // `ORDER BY <alias>` saw, and a foreign source cannot group or sort by
+                // `to_jsonb(col)`: the join was sent, every joined row came back, and
+                // the counting happened here (a 10-hop count on Databricks fetched
+                // 4,971,200 rows to return 2 — 44 s against 9 s grouped at the source).
+                e => match self.plain_column(e).filter(|_| plain) {
+                    Some(col) => col,
+                    None => self.expr_for_output(e)?,
+                },
             };
             let name = item.name();
             // A constant groups nothing; `GROUP BY (- 1)` is read as a
@@ -2262,7 +2276,7 @@ impl Compiler {
 
     fn build_select(&mut self, proj: &Projection) -> CResult<Compiled> {
         let floats = self.out_floats(proj);
-        let (with, inner, tail, names) = self.build_core(proj)?;
+        let (with, inner, tail, names) = self.build_core(proj, true)?;
         let with = self.resolve_unlabelled(with);
         let inner = self.resolve_unlabelled(inner);
         let json_pairs: Vec<String> = names
@@ -2296,7 +2310,7 @@ impl Compiler {
     /// and it cannot join against a blob.
     fn build_tabular(&mut self, proj: &Projection) -> CResult<Compiled> {
         let floats = self.out_floats(proj);
-        let (with, inner, tail, names) = self.build_core(proj)?;
+        let (with, inner, tail, names) = self.build_core(proj, false)?;
         let with = self.resolve_unlabelled(with);
         let inner = self.resolve_unlabelled(inner);
         // Every column crosses the horizon as jsonb, whatever it was before.
@@ -3724,6 +3738,30 @@ impl Compiler {
             return format!("og__node_prop({alias}.id, {alias}.type_id, {}, {e})", sql_str(prop));
         }
         format!("(og_node_json({alias}.id) -> {})", sql_str(prop))
+    }
+
+    /// A declared property of a pattern variable as the column it is stored in,
+    /// when the column's type is one that groups, sorts and compares the way its
+    /// JSON form does — so a projection may carry the column itself (see
+    /// `build_core`). Not jsonb or other types (no promise of an equality
+    /// operator), not `_id`, and not an undeclared property: that one lives in a
+    /// jsonb document and has no column.
+    fn plain_column(&self, e: &Expr) -> Option<String> {
+        let Expr::Prop(base, p) = e else { return None };
+        let Expr::Var(v) = &**base else { return None };
+        if p == "_id" {
+            return None;
+        }
+        let (sql, ty) = match self.binds.get(v)? {
+            Bind::Node { alias, tid } => self.prop_sql(alias, *tid, p),
+            Bind::Rel { alias: Some(a), tid, .. } => self.rel_prop_sql(a, *tid, p),
+            _ => return None,
+        };
+        match ty.as_deref()? {
+            "text" | "int2" | "int4" | "int8" | "numeric" | "float4" | "float8" | "bool" | "date" | "timestamp"
+            | "timestamptz" | "uuid" => Some(sql),
+            _ => None,
+        }
     }
 
     /// An expression as it should appear in a result.
