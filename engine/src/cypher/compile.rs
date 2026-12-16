@@ -2681,7 +2681,9 @@ impl Compiler {
     ) -> CResult<()> {
         for (k, v) in props {
             let (lhs, ty) = self.prop_sql(alias, tid, k);
-            let lit = match self.merge_slot(v, ty.as_deref()) {
+            let json = ty.is_none() && tid.is_some();
+            let lhs = if json && self.is_merge_slot(v) { self.prop_sql_json(alias, tid, k) } else { lhs };
+            let lit = match self.merge_slot(v, ty.as_deref(), json) {
                 Some(Ok(rhs)) => {
                     self.constrain(format!("{lhs} = {rhs}"));
                     continue;
@@ -2731,9 +2733,21 @@ impl Compiler {
     /// the answer is the literal's: `Ok(rhs)`. Elsewhere (an undeclared
     /// property, a kind that never compares) the literal is compiled as
     /// before: `Err(literal)`. None: `v` is no slot.
-    fn merge_slot(&mut self, v: &Expr, ty: Option<&str>) -> Option<Result<String, Expr>> {
+    ///
+    /// `json`: the property is not declared on the element's type, so the
+    /// caller compares JSON values, its stored `__ext` value with the
+    /// literal's (D33); the slot is that same JSON value (D48: such a key
+    /// compiled its lookup for every row).
+    fn merge_slot(&mut self, v: &Expr, ty: Option<&str>, json: bool) -> Option<Result<String, Expr>> {
         let Expr::Param(p) = v else { return None };
         let lit = self.merge_slots.get(p)?.clone();
+        if json {
+            // A sub-select: the scan this filters reads `__ext` for every
+            // row, and the value is taken out of the parameters once per
+            // lookup, not once per row scanned (a kept plan is generic).
+            self.merge_slot_uses.0 += 1;
+            return Some(Ok(format!("(SELECT {PARAM} -> {})", sql_str(p))));
+        }
         let kind = ty.and_then(col_kind);
         let at = match (&lit, kind, ty) {
             // int4 or int8 as written; either compares as a whole number
@@ -2754,6 +2768,11 @@ impl Compiler {
                 Some(Err(lit))
             }
         }
+    }
+
+    /// Is `v` a MERGE key slot ([`Compiler::merge_slot`])?
+    fn is_merge_slot(&self, v: &Expr) -> bool {
+        matches!(v, Expr::Param(p) if self.merge_slots.contains_key(p))
     }
 
     /// An unlabelled node pattern scans the node registry, which holds only
@@ -3073,7 +3092,9 @@ impl Compiler {
     ) -> CResult<()> {
         for (k, v) in props {
             let (lhs, ty) = self.rel_prop_sql(alias, tid, k);
-            let lit = match self.merge_slot(v, ty.as_deref()) {
+            let json = ty.is_none() && tid.is_some();
+            let lhs = if json && self.is_merge_slot(v) { self.prop_sql_json(alias, tid, k) } else { lhs };
+            let lit = match self.merge_slot(v, ty.as_deref(), json) {
                 Some(Ok(rhs)) => {
                     self.constrain(format!("{lhs} = {rhs}"));
                     continue;
