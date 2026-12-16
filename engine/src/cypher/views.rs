@@ -64,12 +64,12 @@ fn view_properties_without(tid: i32, exclude: &[i32]) -> BTreeMap<String, (Strin
 /// [`view_properties`] of a type whose subtypes (itself included) the caller
 /// knows already: `subs` (D45).
 pub fn view_properties_among(subs: Vec<i32>) -> BTreeMap<String, (String, String)> {
-    let mut map = BTreeMap::new();
+    let mut map: BTreeMap<String, (String, String)> = BTreeMap::new();
     Spi::connect(|client| {
         let rows = client
             .select(
                 "SELECT name, column_name, data_type FROM og_catalog.property
-                  WHERE type_id = ANY($1)",
+                  WHERE type_id = ANY($1) ORDER BY type_id, name",
                 None,
                 &[subs.into()],
             )
@@ -78,10 +78,33 @@ pub fn view_properties_among(subs: Vec<i32>) -> BTreeMap<String, (String, String
             let name: String = r.get(1).unwrap().unwrap();
             let col: String = r.get(2).unwrap().unwrap();
             let dt: String = r.get(3).unwrap().unwrap();
-            map.insert(name, (col, dt));
+            // Subtypes may declare the same property with different types
+            // (`tier` text on one, int8 on another): the view needs one type
+            // per column, or its UNION ALL fails to build.
+            match map.get_mut(&name) {
+                None => {
+                    map.insert(name, (col, dt));
+                }
+                Some((_, have)) if *have != dt => *have = common_type(have, &dt),
+                Some(_) => {}
+            }
         }
     });
     map
+}
+
+/// One SQL type both columns convert to: the wider integer, numeric for mixed
+/// numbers, text otherwise.
+fn common_type(a: &str, b: &str) -> String {
+    const INT: &[&str] = &["int2", "int4", "int8"];
+    const NUM: &[&str] = &["int2", "int4", "int8", "numeric", "float4", "float8"];
+    if INT.contains(&a) && INT.contains(&b) {
+        "int8".into()
+    } else if NUM.contains(&a) && NUM.contains(&b) {
+        "numeric".into()
+    } else {
+        "text".into()
+    }
 }
 
 fn concrete_tables(tid: i32, want_edge: bool) -> Vec<(i32, String)> {
@@ -272,7 +295,9 @@ fn view_body(tid: i32, is_edge: bool, lead: &[(String, String)], exclude: &[i32]
                 .map(|(col, dt)| match col.as_str() {
                     "type_id" => format!("{sub}::int4 AS type_id"),
                     "id" | "src" | "dst" | "__ext" => col.clone(),
-                    _ if own.contains(col) && !stale.contains(col) => col.clone(),
+                    // A no-op when the column already has the view's type; converts
+                    // it when subtypes disagree (see view_properties_among).
+                    _ if own.contains(col) && !stale.contains(col) => format!("{col}::{dt} AS {col}"),
                     _ => format!("NULL::{dt} AS {col}"),
                 })
                 .collect();
