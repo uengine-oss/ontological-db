@@ -16,7 +16,7 @@
 //! CREATE DATASOURCE erp WITH ENGINE = 'postgres', PARAMETERS = {"host": …, "schema": "erp"}
 //! DROP DATASOURCE erp            REFRESH DATASOURCE erp
 //! SHOW DATASOURCES               SHOW TABLES FROM erp
-//! SHOW COLUMNS FROM erp.item
+//! SHOW COLUMNS FROM erp.item      SHOW ROWS FROM erp.item LIMIT 5
 //! CREATE GRAPH scm               SHOW GRAPHS              USE GRAPH scm
 //! CREATE VIRTUAL NODE Item FROM erp.item KEY item_id [PROPERTIES (name, safety_stock AS safety)]
 //! CREATE VIRTUAL RELATIONSHIP SHIPS FROM Shipment(ref_po_no) TO PurchaseOrder(po_id)
@@ -355,7 +355,7 @@ pub fn is_statement(stmt: &str) -> bool {
                 || (w1 == "DATABASE" && s.to_ascii_uppercase().split_whitespace().any(|x| x.starts_with("ENGINE")))
         }
         "DROP" => matches!(w1, "DATASOURCE" | "VIRTUAL"),
-        "SHOW" => matches!(w1, "DATASOURCES" | "TABLES" | "COLUMNS" | "VIRTUAL" | "GRAPHS"),
+        "SHOW" => matches!(w1, "DATASOURCES" | "TABLES" | "COLUMNS" | "ROWS" | "VIRTUAL" | "GRAPHS"),
         "REFRESH" => w1 == "DATASOURCE",
         "MATERIALIZE" => true,
         "EXPLAIN" => w1 == "FABRIC",
@@ -378,6 +378,7 @@ pub fn columns(stmt: &str) -> Vec<String> {
         ["SHOW", "DATASOURCES", ..] => &["name", "engine", "host", "tables"],
         ["SHOW", "TABLES", ..] => &["table", "columns", "virtual_node"],
         ["SHOW", "COLUMNS", ..] => &["column", "type", "nullable", "key"],
+        ["SHOW", "ROWS", ..] => &["row"],
         ["SHOW", "VIRTUAL", "NODES"] => &["node", "source", "key", "properties", "storage"],
         ["SHOW", "VIRTUAL", ..] => &["relationship", "from", "to"],
         ["EXPLAIN", "FABRIC", ..] => &["step", "place", "operation", "rows", "detail"],
@@ -699,6 +700,35 @@ fn translate(
                 lit(ds),
                 lit(rel)
             )
+        } else if p.kw("ROWS") {
+            // SHOW ROWS FROM <datasource>.<table> [LIMIT n] — a few rows of a source table as it is,
+            // before any node type reads it (a node type needs a key, chosen after looking).
+            if !(p.kw("FROM") || p.kw("IN")) {
+                return Err(format!("expected FROM <datasource>.<table>{}", p.near()));
+            }
+            let table = p.qualified("a datasource table")?;
+            let Some((ds, rel)) = table.split_once('.') else {
+                return Err(format!("expected <datasource>.<table>, found '{table}'"));
+            };
+            let limit = if p.kw("LIMIT") {
+                let n = p.word("a row count")?;
+                n.parse::<u32>().map_err(|_| format!("LIMIT expects a number, found '{n}'"))?
+            } else {
+                10
+            };
+            let local = one::<String>(
+                "SELECT format('%I.%I', n.nspname, c.relname) FROM pg_foreign_table ft
+                   JOIN pg_foreign_server s ON s.oid = ft.ftserver
+                   JOIN og_catalog.datasource d ON d.server_name = s.srvname
+                   JOIN pg_class c ON c.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+                  WHERE d.name = $1 AND c.relname = $2
+                  ORDER BY n.nspname = d.name DESC LIMIT 1",
+                &[ds.into(), rel.into()],
+            )
+            .ok()
+            .flatten()
+            .ok_or_else(|| format!("'{ds}.{rel}' is not a table of a registered datasource"))?;
+            format!("SELECT to_jsonb(t) AS row FROM {local} t LIMIT {}", limit.clamp(1, 200))
         } else if p.kw("VIRTUAL") {
             if p.kw("NODES") {
                 let graph = p.graph()?;

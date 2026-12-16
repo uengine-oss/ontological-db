@@ -80,6 +80,17 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
     let host = need(&p, "host");
     let user = need(&p, "user");
     let password = param(&p, "password").unwrap_or_default();
+    // The zone the source's zone-less date-times (MySQL DATETIME, PostgreSQL timestamp) are in;
+    // without it they are read in this server's zone (UTC here), hours off from the source's clock.
+    if let Some(tz) = param(&p, "timezone") {
+        let known = one::<bool>("SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $1)", &[tz.as_str().into()])
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+        if !known {
+            error!("unknown timezone '{tz}': use a name such as 'Asia/Seoul' or 'UTC'");
+        }
+    }
 
     let (fdw, server_opts, mapping_opts) = match engine.as_str() {
         "postgres" | "postgresql" => {
@@ -185,11 +196,8 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
                 error!("a schema named '{name}' already holds local tables; choose another datasource name");
             }
             Spi::run(&format!("CREATE SCHEMA IF NOT EXISTS {local}")).expect("schema");
-            Spi::run(&format!(
-                "IMPORT FOREIGN SCHEMA {} FROM SERVER {} INTO {local}{}",
-                ident(&remote), ident(&srv), import_options(&engine)
-            ))
-            .unwrap_or_else(|e| error!("failed to import '{remote}' from '{name}': {e}"));
+            import_schema(&engine, &srv, &remote, "", name)
+                .unwrap_or_else(|e| error!("failed to import '{remote}' from '{name}': {e}"));
             protect_server(&srv);
             one::<i64>(
                 "SELECT count(*) FROM pg_foreign_table ft JOIN pg_foreign_server s ON s.oid = ft.ftserver
@@ -248,6 +256,159 @@ fn import_options(engine: &str) -> &'static str {
     }
 }
 
+/// MySQL's spatial column types. mysql_fdw's IMPORT writes them under their MySQL names, which
+/// are no PostgreSQL types (or the wrong ones: `point`, `polygon`) — "type linestring does not exist".
+const MYSQL_SPATIAL: &[&str] = &[
+    "geometry", "point", "linestring", "polygon", "multipoint", "multilinestring", "multipolygon",
+    "geometrycollection", "geomcollection",
+];
+
+/// `IMPORT FOREIGN SCHEMA` for one remote schema, taking the column types a plain import refuses:
+///
+/// - MySQL spatial types: placeholder domains in `pg_temp` (searched first for type names) let the
+///   import through; the columns are then read as `bytea` — MySQL's internal value, a 4-byte SRID
+///   followed by WKB.
+/// - PostgreSQL enums: postgres_fdw writes such a column as `remote_schema.enum_name`, a type that
+///   does not exist here ("schema … does not exist"). A placeholder domain of that name lets the
+///   import through; the column then gets a local enum with the remote labels, in the datasource's
+///   schema. Comparisons on it run here, since postgres_fdw only ships built-in types — shipping
+///   the column as text would send `enum = text` to the source, which it rejects.
+///
+/// `clause` is the `LIMIT TO (…)` / `EXCEPT (…)` part, `local` the (unquoted) local schema.
+fn import_schema(engine: &str, srv: &str, remote: &str, clause: &str, local: &str) -> Result<(), String> {
+    let mysql = matches!(engine, "mysql" | "mariadb" | "mindsdb");
+    let enums = if matches!(engine, "postgres" | "postgresql") { remote_enums(srv) } else { Vec::new() };
+    if mysql {
+        for t in MYSQL_SPATIAL {
+            Spi::run(&format!("DROP DOMAIN IF EXISTS pg_temp.{t}; CREATE DOMAIN pg_temp.{t} AS bytea")).expect("shim");
+        }
+    }
+    // remote enums with no local type of that name: (shim type, created its schema, remote schema, name, labels)
+    let mut shims = Vec::new();
+    for (nsp, typ, labels) in enums {
+        let qualified = format!("{}.{}", ident(&nsp), ident(&typ));
+        if one::<bool>("SELECT to_regtype($1) IS NOT NULL", &[qualified.as_str().into()]).ok().flatten().unwrap_or(false) {
+            continue;
+        }
+        let new_schema = !one::<bool>("SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)", &[nsp.as_str().into()])
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+        if new_schema {
+            Spi::run(&format!("CREATE SCHEMA {}", ident(&nsp))).expect("shim schema");
+        }
+        Spi::run(&format!("CREATE DOMAIN {qualified} AS text")).expect("shim");
+        shims.push((qualified, new_schema, nsp, typ, labels));
+    }
+
+    Spi::run(&format!(
+        "IMPORT FOREIGN SCHEMA {}{clause} FROM SERVER {} INTO {}{}",
+        ident(remote), ident(srv), ident(local), import_options(engine)
+    ))
+    .map_err(|e| e.to_string())?;
+
+    if mysql {
+        let names = MYSQL_SPATIAL.iter().map(|t| lit(t)).collect::<Vec<_>>().join(", ");
+        for (table, column, _) in typed_columns(srv, &format!("t.typname IN ({names})")) {
+            Spi::run(&format!("ALTER FOREIGN TABLE {table} ALTER COLUMN {} TYPE bytea", ident(&column))).expect("retype");
+        }
+        for t in MYSQL_SPATIAL {
+            Spi::run(&format!("DROP DOMAIN IF EXISTS pg_temp.{t}")).ok();
+        }
+    }
+    for (qualified, new_schema, nsp, typ, labels) in shims {
+        let cols = typed_columns(srv, &format!("t.oid = {}::regtype", lit(&qualified)));
+        // off the placeholder first: the local enum may want its name (datasource named like the remote schema)
+        for (table, column, array) in &cols {
+            let to = if *array { "text[]" } else { "text" };
+            Spi::run(&format!("ALTER FOREIGN TABLE {table} ALTER COLUMN {} TYPE {to}", ident(column))).expect("retype");
+        }
+        Spi::run(&format!("DROP DOMAIN {qualified}")).expect("shim");
+        if new_schema {
+            Spi::run(&format!("DROP SCHEMA {} RESTRICT", ident(&nsp))).ok();
+        }
+        if cols.is_empty() {
+            continue;
+        }
+        let name = if nsp == remote { typ.clone() } else { format!("{nsp}__{typ}") };
+        let local_type = format!("{}.{}", ident(local), ident(&name));
+        let exists = one::<bool>("SELECT to_regtype($1) IS NOT NULL", &[local_type.as_str().into()]).ok().flatten().unwrap_or(false);
+        if !exists {
+            let list = labels.iter().map(|l| lit(l)).collect::<Vec<_>>().join(", ");
+            Spi::run(&format!("CREATE TYPE {local_type} AS ENUM ({list})")).expect("local enum");
+            Spi::run(&format!("COMMENT ON TYPE {local_type} IS {}", lit(&format!("og_fabric: enum {nsp}.{typ} of the source"))))
+                .expect("local enum");
+        }
+        for (table, column, array) in &cols {
+            let to = if *array { format!("{local_type}[]") } else { local_type.clone() };
+            // a foreign table's column type is only a declaration: no rewrite, no cast needed
+            Spi::run(&format!("ALTER FOREIGN TABLE {table} ALTER COLUMN {} TYPE {to}", ident(column))).expect("retype");
+        }
+    }
+    Ok(())
+}
+
+/// Columns of the server's foreign tables whose type (or element type) matches `cond` on `pg_type t`:
+/// (qualified table, column, is it the array type).
+fn typed_columns(srv: &str, cond: &str) -> Vec<(String, String, bool)> {
+    Spi::connect(|c| {
+        c.select(
+            &format!(
+                "SELECT format('%I.%I', n.nspname, cl.relname), a.attname::text, a.atttypid = t.typarray
+                   FROM pg_foreign_table ft JOIN pg_foreign_server s ON s.oid = ft.ftserver
+                   JOIN pg_class cl ON cl.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = cl.relnamespace
+                   JOIN pg_attribute a ON a.attrelid = cl.oid AND a.attnum > 0 AND NOT a.attisdropped
+                   JOIN pg_type t ON a.atttypid IN (t.oid, t.typarray)
+                  WHERE s.srvname = $1 AND {cond}"
+            ),
+            None,
+            &[srv.into()],
+        )
+        .expect("column scan failed")
+        .filter_map(|r| Some((r.get::<String>(1).ok()??, r.get::<String>(2).ok()??, r.get::<bool>(3).ok()??)))
+        .collect()
+    })
+}
+
+/// The source's enum types (outside its system schemas), read through the server itself:
+/// (schema, name, labels in order).
+fn remote_enums(srv: &str) -> Vec<(String, String, Vec<String>)> {
+    let scan = "og_fabric_scan";
+    Spi::run(&format!(
+        "DROP SCHEMA IF EXISTS {scan} CASCADE; CREATE SCHEMA {scan};
+         CREATE FOREIGN TABLE {scan}.t (oid oid, typname name, typnamespace oid, typtype \"char\") SERVER {s}
+           OPTIONS (schema_name 'pg_catalog', table_name 'pg_type');
+         CREATE FOREIGN TABLE {scan}.n (oid oid, nspname name) SERVER {s}
+           OPTIONS (schema_name 'pg_catalog', table_name 'pg_namespace');
+         CREATE FOREIGN TABLE {scan}.e (enumtypid oid, enumsortorder real, enumlabel name) SERVER {s}
+           OPTIONS (schema_name 'pg_catalog', table_name 'pg_enum')",
+        s = ident(srv)
+    ))
+    .expect("enum scan");
+    let found: Vec<(String, String, String)> = Spi::connect(|c| {
+        c.select(
+            &format!(
+                "SELECT n.nspname::text, t.typname::text, json_agg(e.enumlabel::text ORDER BY e.enumsortorder)::text
+                   FROM {scan}.t t JOIN {scan}.n n ON n.oid = t.typnamespace JOIN {scan}.e e ON e.enumtypid = t.oid
+                  WHERE t.typtype = 'e' AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+                  GROUP BY 1, 2"
+            ),
+            None,
+            &[],
+        )
+        .map(|rows| {
+            rows.filter_map(|r| Some((r.get::<String>(1).ok()??, r.get::<String>(2).ok()??, r.get::<String>(3).ok()??)))
+                .collect()
+        })
+        .unwrap_or_default()
+    });
+    Spi::run(&format!("DROP SCHEMA {scan} CASCADE")).expect("enum scan");
+    found
+        .into_iter()
+        .map(|(n, t, l)| (n, t, serde_json::from_str(&l).unwrap_or_default()))
+        .collect()
+}
+
 /// The remote schema a datasource is about, if its parameters name one.
 fn default_remote_schema(engine: &str, p: &Map<String, Value>) -> Option<String> {
     match engine {
@@ -303,7 +464,23 @@ fn og_drop_datasource(name: &str) -> String {
     }
     Spi::run(&format!("DROP SERVER IF EXISTS {} CASCADE", ident(&srv)))
         .unwrap_or_else(|e| error!("failed to drop server of '{name}': {e}"));
-    // Only ever held foreign tables, which went with the server.
+    // Only ever held foreign tables, which went with the server, and the enums made for them
+    // (import_schema) — those of the og_ext_* schemas of single imports too.
+    let enums: Vec<String> = Spi::connect(|c| {
+        c.select(
+            "SELECT format('%I.%I', n.nspname, t.typname) FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+              WHERE t.typtype = 'e' AND obj_description(t.oid, 'pg_type') LIKE 'og_fabric:%'
+                AND (n.nspname = $1 OR n.nspname LIKE 'og\\_ext\\_' || $2 || '\\_\\_%')",
+            None,
+            &[name.into(), sanitize(name).into()],
+        )
+        .expect("enum scan failed")
+        .filter_map(|r| r.get::<String>(1).ok().flatten())
+        .collect()
+    });
+    for t in enums {
+        Spi::run(&format!("DROP TYPE IF EXISTS {t}")).ok();
+    }
     Spi::run(&format!("DROP SCHEMA IF EXISTS {} RESTRICT", ident(name))).ok();
     Spi::run_with_args("DELETE FROM og_catalog.datasource WHERE name = $1", &[name.into()])
         .expect("datasource removal failed");
@@ -340,11 +517,8 @@ fn og_refresh_datasource(name: &str) -> String {
     } else {
         format!(" EXCEPT ({})", have.iter().map(|t| ident(t)).collect::<Vec<_>>().join(", "))
     };
-    Spi::run(&format!(
-        "IMPORT FOREIGN SCHEMA {}{except} FROM SERVER {} INTO {}{}",
-        ident(&remote), ident(&srv), ident(name), import_options(&engine)
-    ))
-    .unwrap_or_else(|e| error!("failed to refresh '{name}': {e}"));
+    import_schema(&engine, &srv, &remote, &except, name)
+        .unwrap_or_else(|e| error!("failed to refresh '{name}': {e}"));
     protect_server(&srv);
     let now = one::<i64>(
         "SELECT count(*) FROM pg_foreign_table ft JOIN pg_foreign_server s ON s.oid = ft.ftserver WHERE s.srvname = $1",
@@ -612,11 +786,8 @@ fn import_foreign(datasource: &str, remote: &str) -> (String, String) {
         .ok()
         .flatten()
         .unwrap_or_default();
-    Spi::run(&format!(
-        "IMPORT FOREIGN SCHEMA {} LIMIT TO ({}) FROM SERVER {} INTO {}{}",
-        ident(rschema), ident(rtable), ident(&srv), ident(&lschema), import_options(&engine)
-    ))
-    .unwrap_or_else(|e| error!("failed to import {remote} from '{datasource}': {e}"));
+    import_schema(&engine, &srv, rschema, &format!(" LIMIT TO ({})", ident(rtable)), &lschema)
+        .unwrap_or_else(|e| error!("failed to import {remote} from '{datasource}': {e}"));
     protect_server(&srv);
     (lschema, rtable.to_string())
 }
@@ -731,7 +902,13 @@ pub(crate) fn map_relation(
         _ => format!("og_make_id(0, {tid}, hashtextextended(({key})::text, 0) & {LOCAL_MASK})"),
     };
     let mut select = vec![format!("{id_expr} AS id")];
-    for (prop, col, _) in &picks {
+    // a datetime property is timestamptz: a zone-less source column is placed in the datasource's zone
+    let tz = datasource_of(&format!("{}.{}", ident(lschema), ident(rtable))).and_then(|d| {
+        one::<String>("SELECT options->>'timezone' FROM og_catalog.datasource WHERE name = $1", &[d.as_str().into()])
+            .ok()
+            .flatten()
+    });
+    for (prop, col, rtype) in &picks {
         let dtype = one::<String>(
             "SELECT data_type FROM og_catalog.property WHERE type_id = $1 AND name = $2",
             &[tid.into(), prop.as_str().into()],
@@ -739,7 +916,13 @@ pub(crate) fn map_relation(
         .ok()
         .flatten()
         .unwrap_or_else(|| "text".into());
-        select.push(format!("({})::{dtype} AS {}", ident(col), types::column_name(prop)));
+        let value = match &tz {
+            Some(tz) if rtype == "timestamp without time zone" && dtype == "timestamptz" => {
+                format!("{} AT TIME ZONE {}", ident(col), lit(tz))
+            }
+            _ => ident(col),
+        };
+        select.push(format!("({value})::{dtype} AS {}", types::column_name(prop)));
     }
     select.push("NULL::jsonb AS __ext".into());
 
