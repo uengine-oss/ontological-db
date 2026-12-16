@@ -221,8 +221,13 @@ pub struct Compiler {
     /// compile: every property read asks for them, and since D33 a comparison
     /// asks several times (two catalog queries each).
     type_props: std::cell::RefCell<HashMap<i32, std::rc::Rc<std::collections::BTreeMap<String, (String, String)>>>>,
-    /// This graph's stored node types, looked up once per compile.
-    unlabelled_types: Option<Vec<StoredNodeType>>,
+    /// This graph's stored node and relationship types, looked up once per
+    /// compile, or kept from an earlier one (D48).
+    unlabelled_types: Option<std::rc::Rc<Vec<StoredNodeType>>>,
+    /// Relationship-id expressions of untyped hops whose two ends this
+    /// compile has bound to nodes the role can see (D48): the relationship is
+    /// read by id from its type's table without `og_edge`'s check.
+    seen_edges: std::collections::HashSet<String>,
     /// The graph's node and relationship types stored in tables here, for
     /// reading elements by id in the statement itself (D48).
     stored_all: Option<std::rc::Rc<Vec<StoredNodeType>>>,
@@ -446,6 +451,67 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
+/// A catalog answer about one graph as read under one schema version (D48),
+/// kept between compiles as [`KeptGraphTypes`] is.
+struct Kept<T> {
+    epoch: i64,
+    xid: Option<pgrx::pg_sys::TransactionId>,
+    v: T,
+}
+
+impl<T: Clone> Kept<T> {
+    /// The answer kept for `gid` under `epoch`, if any.
+    fn get(
+        map: &'static std::thread::LocalKey<std::cell::RefCell<HashMap<i32, Kept<T>>>>,
+        gid: i32,
+        epoch: i64,
+    ) -> Option<T> {
+        map.with(|k| k.borrow().get(&gid).filter(|e| e.usable(epoch)).map(|e| e.v.clone()))
+    }
+
+    /// Keep `v`, read under `epoch`: not while a change of the graph is in
+    /// flight, and only for its transaction when read in one that changed
+    /// the graph's schema (the version is a sequence and does not roll back).
+    fn keep(
+        map: &'static std::thread::LocalKey<std::cell::RefCell<HashMap<i32, Kept<T>>>>,
+        gid: i32,
+        epoch: i64,
+        v: T,
+    ) {
+        if crate::catalog::schema_lock::schema_change_in_flight(gid) {
+            return;
+        }
+        let xid = schema_changed_in_this_transaction(gid).then(|| unsafe { pgrx::pg_sys::GetCurrentTransactionId() });
+        map.with(|k| {
+            let mut k = k.borrow_mut();
+            if k.len() >= 64 {
+                k.clear();
+            }
+            k.insert(gid, Kept { epoch, xid, v });
+        });
+    }
+
+    fn usable(&self, epoch: i64) -> bool {
+        self.epoch == epoch
+            && match self.xid {
+                None => true,
+                Some(x) => unsafe { pgrx::pg_sys::TransactionIdIsCurrentTransactionId(x) },
+            }
+    }
+}
+
+thread_local! {
+    /// graph id → its stored types, as [`Compiler::stored_types`] last read them.
+    static KEPT_STORED_TYPES: std::cell::RefCell<HashMap<i32, Kept<std::rc::Rc<Vec<StoredNodeType>>>>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// graph id → [`Compiler::temporal_types`], likewise.
+    static KEPT_TEMPORAL: std::cell::RefCell<HashMap<i32, Kept<std::rc::Rc<(Vec<i32>, Vec<i32>)>>>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// graph id → [`Compiler::rls_node_tables`], likewise.
+    static KEPT_RLS_TABLES: std::cell::RefCell<HashMap<i32, Kept<Vec<(i32, String)>>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
 thread_local! {
     /// `Compiler::float_fns` per graph: (schema version, answer).
     static FLOAT_FNS: std::cell::RefCell<std::collections::HashMap<i32, (i64, bool)>> =
@@ -541,6 +607,7 @@ impl Compiler {
             stored_all: None,
             path_value_parts: HashMap::new(),
             rel_list_sizes: HashMap::new(),
+            seen_edges: Default::default(),
             pinned_vars: Vec::new(),
             unlabelled_lookup: false,
             node_reader: std::cell::Cell::new(None),
@@ -740,6 +807,15 @@ impl Compiler {
             return v.clone();
         }
         let gid = self.gid;
+        // Kept between compiles (D48): which tables have row-level security
+        // is part of the schema version (og_enable_rls, and the event
+        // trigger for a plain ALTER TABLE, advance it). `to_regclass` per
+        // type made this 9 ms of every unlabelled compile at 300 types.
+        let epoch = self.epoch();
+        if let Some(v) = Kept::get(&KEPT_RLS_TABLES, gid, epoch) {
+            self.rls_nodes = Some(v.clone());
+            return v;
+        }
         let v: Vec<(i32, String)> = pgrx::spi::Spi::connect(|client| {
             client
                 .select(
@@ -759,8 +835,29 @@ impl Compiler {
                 })
                 .unwrap_or_default()
         });
+        Kept::keep(&KEPT_RLS_TABLES, gid, epoch, v.clone());
         self.rls_nodes = Some(v.clone());
         v
+    }
+
+    /// `temporal::temporal_tables` of this graph (`'n'` node, `'e'`
+    /// relationship types), kept between compiles (D48): a type becomes
+    /// temporal only by `og_enable_temporal`, which advances the schema
+    /// version, as does any change of the hierarchy it is inherited through.
+    fn temporal_types(&mut self, kind: char) -> Vec<i32> {
+        let epoch = self.epoch();
+        let both = match Kept::get(&KEPT_TEMPORAL, self.gid, epoch) {
+            Some(v) => v,
+            None => {
+                let v = std::rc::Rc::new((
+                    crate::temporal::temporal_tables(self.gid, 'n'),
+                    crate::temporal::temporal_tables(self.gid, 'e'),
+                ));
+                Kept::keep(&KEPT_TEMPORAL, self.gid, epoch, v.clone());
+                v
+            }
+        };
+        if kind == 'e' { both.1.clone() } else { both.0.clone() }
     }
 
     /// A predicate that is true when the node `id_expr` (of type `type_expr`)
@@ -883,13 +980,32 @@ impl Compiler {
     /// unlabelled pattern and are left out here too. Abstract types have no
     /// table.
     fn stored_node_types(&mut self) -> Vec<StoredNodeType> {
+        self.stored_types().iter().filter(|t| !t.edge).cloned().collect()
+    }
+
+    /// The graph's node and relationship types stored in tables here, with
+    /// their columns: read once per compile, and kept between compiles
+    /// under the schema version by the rules the graph's types are kept by
+    /// (`graph_types`, D45). Reading them was most of an unlabelled
+    /// pattern's compile (0.4 ms of `MATCH ()-[r]->()`'s 0.67, 12 ms at 300
+    /// types; D48). Everything listed is part of the schema version: a type,
+    /// a declared property or a column the compiled SQL names is written
+    /// under one, as that SQL is cached under it.
+    fn stored_types(&mut self) -> std::rc::Rc<Vec<StoredNodeType>> {
         if let Some(v) = &self.unlabelled_types {
             return v.clone();
         }
-        let v: Vec<StoredNodeType> = query_stored_node_types("t.graph_id = $1", self.gid)
-            .into_iter()
-            .map(|(_, t)| t)
-            .collect();
+        let epoch = self.epoch();
+        let v = match Kept::get(&KEPT_STORED_TYPES, self.gid, epoch) {
+            Some(v) => v,
+            None => {
+                let v: std::rc::Rc<Vec<StoredNodeType>> = std::rc::Rc::new(
+                    query_stored_types("t.graph_id = $1", self.gid, true).into_iter().map(|(_, t)| t).collect(),
+                );
+                Kept::keep(&KEPT_STORED_TYPES, self.gid, epoch, v.clone());
+                v
+            }
+        };
         self.unlabelled_types = Some(v.clone());
         v
     }
@@ -2891,7 +3007,7 @@ impl Compiler {
     /// what exists now. In a graph with temporal node types that cannot answer
     /// a point-in-time query, so it refuses to (spec 013 FR-010).
     fn guard_untyped_nodes(&mut self) {
-        if !crate::temporal::temporal_tables(self.gid, 'n').is_empty() {
+        if !self.temporal_types('n').is_empty() {
             self.constrain("og_require_current('an unlabelled node pattern')".into());
         }
     }
@@ -2918,7 +3034,7 @@ impl Compiler {
             let mut ids = Vec::new();
             for t in &rel.types {
                 if let Some(tid) = types::try_type_id(self.gid, t) {
-                    ids.extend(crate::catalog::labeling::og_subtypes(tid));
+                    ids.extend(self.subtypes_of(tid));
                 }
             }
             ids.sort_unstable();
@@ -2942,15 +3058,13 @@ impl Compiler {
         // know only the present, so a hop reads them from the edge tables —
         // current and history, filtered to the session's instant (spec 013).
         let temporal_rels: Vec<i32> = match &etypes {
-            Some(ids) => ids
-                .iter()
-                .copied()
-                .filter(|t| {
-                    types::storage_table(*t).is_some_and(|s| s.starts_with("og_data.e_"))
-                        && crate::temporal::is_temporal(*t)
-                })
-                .collect(),
-            None => crate::temporal::temporal_tables(self.gid, 'e'),
+            // The graph's temporal relationship types, kept between compiles
+            // (D48; two catalog queries per type before).
+            Some(ids) => {
+                let te = self.temporal_types('e');
+                ids.iter().copied().filter(|t| te.contains(t)).collect()
+            }
+            None => self.temporal_types('e'),
         };
 
         if let Some((min, upper)) = rel.range {
@@ -3166,6 +3280,12 @@ impl Compiler {
                     self.push_rel_prop_filters(&ea, Some(t), &rel.props)?;
                     return Ok(format!("to_jsonb({u}.eid)"));
                 }
+            }
+            // Both ends are bound by this hop's joins, in the same row: read
+            // by id without `og_edge`'s check (`seen_edge_read`, D48). Not
+            // for an OPTIONAL hop or one over temporal types.
+            if !optional && temporal_rels.is_empty() {
+                self.seen_edges.insert(format!("{u}.eid"));
             }
             self.binds
                 .insert(v.clone(), Bind::Rel { alias: None, tid: None, id_expr: format!("{u}.eid") });
@@ -3495,11 +3615,55 @@ impl Compiler {
     }
 
     /// `og_edge_json(id) -> prop` for a relationship without a view alias.
-    fn edge_prop_json(&self, id_expr: &str, prop: &str) -> String {
+    fn edge_prop_json(&mut self, id_expr: &str, prop: &str) -> String {
+        if let Some(sql) = self.seen_edge_read(id_expr, Some(prop)) {
+            return sql;
+        }
         match self.edge_reader() {
             Some(e) => format!("og__edge_prop({id_expr}, {}, {e})", sql_str(prop)),
             None => format!("(og_edge_json({id_expr}) -> {})", sql_str(prop)),
         }
+    }
+
+    /// A relationship matched without one type, read by id from its type's
+    /// table in the compiled SQL (D48): `CASE og_id_type(id) WHEN <type> THEN
+    /// (SELECT <what og__edge_json reads> FROM <its table> WHERE id = …) …
+    /// ELSE og__edge_json(…) END` — `prop` one property, as og__edge_prop.
+    ///
+    /// Only for a hop whose two ends this compile bound to nodes (`seen_edges`,
+    /// set in `join_rel` for a single, non-optional, non-temporal hop): those
+    /// nodes came through their tables' row-level security, so the role sees
+    /// both, and that is exactly when `og_edge`'s policy shows the
+    /// relationship (D20) — the check og__edge_json makes per row through
+    /// SPI, which was the gap to a typed `[r:K]` (whose view join relies on
+    /// the same ends). The subquery runs as the caller, as og__edge_json does.
+    /// None (the old reading) without og__edge_json or past 64 stored
+    /// relationship types.
+    fn seen_edge_read(&mut self, id_expr: &str, prop: Option<&str>) -> Option<String> {
+        if !self.seen_edges.contains(id_expr) {
+            return None;
+        }
+        let e = self.edge_reader()?;
+        let types = self.stored_types();
+        let edges: Vec<&StoredNodeType> = types.iter().filter(|t| t.edge).collect();
+        if edges.is_empty() || edges.len() > 64 {
+            return None;
+        }
+        let arms: Vec<String> = edges
+            .iter()
+            .map(|t| {
+                let what = match prop {
+                    None => stored_node_json(t),
+                    Some(p) => stored_node_prop(t, p),
+                };
+                format!("WHEN {} THEN (SELECT {what} FROM {} WHERE id = {id_expr})", t.tid, t.table)
+            })
+            .collect();
+        let other = match prop {
+            None => format!("og__edge_json({id_expr}, {e})"),
+            Some(p) => format!("og__edge_prop({id_expr}, {}, {e})", sql_str(p)),
+        };
+        Some(format!("(CASE og_id_type({id_expr}) {} ELSE {other} END)", arms.join(" ")))
     }
 
     /// [`Compiler::prop_sql`] for a relationship read through its view: `_src`
@@ -3949,6 +4113,13 @@ impl Compiler {
             Some(Bind::Node { alias, tid }) => Ok(self.node_json(&alias, tid)),
             Some(Bind::Rel { alias, tid, id_expr }) => Ok(match (alias, tid) {
                 (Some(a), Some(t)) => self.rel_json(&a, t),
+                _ if self.seen_edges.contains(&id_expr) => match self.seen_edge_read(&id_expr, None) {
+                    Some(sql) => sql,
+                    None => match self.edge_reader() {
+                        Some(e) => format!("og__edge_json({id_expr}, {e})"),
+                        None => format!("og_edge_json({id_expr})"),
+                    },
+                },
                 _ => match self.edge_reader() {
                     Some(e) => format!("og__edge_json({id_expr}, {e})"),
                     None => format!("og_edge_json({id_expr})"),

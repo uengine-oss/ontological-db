@@ -51,6 +51,15 @@ pub fn is_temporal(tid: i32) -> bool {
 /// Concrete temporal types of one kind (`'n'` node tables, `'e'` edge tables)
 /// in a graph.
 pub fn temporal_tables(gid: i32, kind: char) -> Vec<i32> {
+    // No temporal type anywhere — the usual case — needs no look at the
+    // graph's types (a query per type below; 8 ms of a compile at 300, D48).
+    let any = spiu::one::<bool>("SELECT EXISTS (SELECT 1 FROM og_catalog.temporal)", &[])
+        .ok()
+        .flatten()
+        .unwrap_or(true);
+    if !any {
+        return Vec::new();
+    }
     let pattern = format!("og_data.{kind}\\_%");
     let candidates: Vec<i32> = Spi::connect(|client| {
         client

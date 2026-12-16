@@ -118,13 +118,17 @@ the same way, by `og__edge_json(id, epoch)` and `og__edge_prop(id, prop,
 epoch)`: a statement per relationship type over its table, the type being the
 one in the id. They give what `og_edge_json(id)` gives, including its
 row-level security: a relationship with an end the role cannot see is NULL.
-Checking `og_edge` keeps a per-row index probe (and, with row-level
-security on a node type, its policy) that a typed `[r:K]`, read through the
-relationship's view, does not pay. (Before 2026-12-15 each row called
-`og_edge_json`: `MATCH ()-[r]->() RETURN r` over the 60,000 relationships of
-the standard graph took 1.9 s, now 0.57 s, 0.96 s for a reader under
-row-level security (2.3 s before); a typed `[r:K]` takes 0.35 s.) A database whose SQL predates them compiles to `og_edge_json` as
-before. Nodes and relationships the write path creates are read back the same
+A hop that binds both ends in the same row — not `OPTIONAL`, not over a
+temporal type, at most 64 stored relationship types in the graph — reads the
+relationship by id from its type's table in the compiled SQL instead
+(`CASE og_id_type(id) WHEN <type> THEN (SELECT … FROM <its table> WHERE id = …)`),
+without `og_edge`'s per-row check: its ends came through their tables'
+row-level security, which is when `og_edge` shows it, and a typed `[r:K]` relies
+on the same. (Before 2026-12-15 each row called `og_edge_json`: `MATCH
+()-[r]->() RETURN r` over the 60,000 relationships of the standard graph took
+1.9 s; 0.57 s, 0.96 s for a reader under row-level security, until 2026-12-16;
+now about 0.35 s for both, as a typed `[r:K]`.) A database whose SQL predates
+them compiles to `og_edge_json` as before. Nodes and relationships the write path creates are read back the same
 way, not through `og_node_json` / `og_edge_json`.
 
 Variable-length paths never repeat a relationship within one path, which is what

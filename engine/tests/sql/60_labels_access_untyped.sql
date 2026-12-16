@@ -160,4 +160,89 @@ DO $$ BEGIN
     END IF;
 END $$;
 
+-- ===========================================================================
+-- 3. Untyped relationship reads.
+--    Before: `MATCH ()-[r]->() RETURN r` read each relationship through
+--    og__edge_json, whose kept statement also checked og_edge's row-level
+--    security per row (the relationship is hidden when either end is).
+--    Now: a single, non-optional hop binds both ends to nodes the role can
+--    see, so the relationship is read by id from its type's table in the
+--    compiled SQL (`CASE og_id_type(id) WHEN …`), as `[r:K]` reads its view;
+--    an OPTIONAL hop keeps og__edge_json. The answers are og_edge_json's.
+SELECT og_create_graph('ut');
+SELECT og_create_type('ut', 'A', 'entity');
+SELECT og_add_property('ut', 'A', 'name', 'string');
+SELECT og_create_type('ut', 'B', 'entity', ARRAY['A']);
+SELECT og_create_type('ut', 'R', 'relation');
+SELECT og_add_property('ut', 'R', 'w', 'int');
+SELECT og_add_property('ut', 'R', 'f', 'float');
+SELECT og_create_type('ut', 'S', 'relation');
+SELECT og_create_type('ut', 'T', 'relation');
+SELECT og_create_type('ut', 'T2', 'relation', ARRAY['T']);
+SELECT og_cypher('ut', $$CREATE (a:A {name: 'a1'}), (b:B {name: 'b1'}), (h:B {name: 'h1'}), (c:A {name: 'c1'}),
+                                (a)-[:R {w: 1, f: 2.0, extra: 'e'}]->(b), (b)-[:R {w: 2, f: 0.5}]->(c), (c)-[:R]->(a),
+                                (a)-[:S]->(h), (h)-[:T {extra: 1}]->(c), (c)-[:T2 {z: 1.5}]->(a), (b)-[:S]->(b)
+                         RETURN 1$$);
+SELECT og_enable_rls('ut', 'A', $$p_name NOT LIKE 'h%'$$);
+ANALYZE;
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'og_t60_reader') THEN CREATE ROLE og_t60_reader; END IF;
+END $$;
+SELECT og_grant('og_t60_reader', 'read', 'ut');
+CREATE FUNCTION pg_temp.rows(q text, g text DEFAULT 'ut') RETURNS text LANGUAGE sql AS $f$
+    SELECT coalesce(string_agg(r::text, ' | ' ORDER BY r::text), '') FROM og_cypher(g, q) r
+$f$;
+-- What og_edge_json shows the role, every relationship of the graph.
+CREATE FUNCTION pg_temp.truth(k text) RETURNS text LANGUAGE sql AS $f$
+    SELECT coalesce(string_agg(jsonb_build_object(k, j)::text, ' | ' ORDER BY jsonb_build_object(k, j)::text), '')
+      FROM (SELECT og_edge_json(e.id) AS j FROM og_data.og_edge e
+             WHERE og_id_type(e.id) IN (SELECT type_id FROM og_catalog.type
+                                         WHERE graph_id = (SELECT graph_id FROM og_catalog.graph WHERE name = 'ut'))
+            OFFSET 0) x
+     WHERE j IS NOT NULL
+$f$;
+GRANT EXECUTE ON FUNCTION pg_temp.rows(text, text), pg_temp.truth(text) TO PUBLIC;
+DO $$ BEGIN
+    IF position('FROM og_data.e_' IN og_cypher_sql('ut', 'MATCH ()-[r]->() RETURN r')) = 0
+       OR position('FROM og_data.e_' IN og_cypher_sql('ut', 'MATCH (a)-[r]->(b) RETURN r.w')) = 0 THEN
+        RAISE EXCEPTION 'an untyped hop is not read by id: %', og_cypher_sql('ut', 'MATCH ()-[r]->() RETURN r');
+    END IF;
+    IF position('FROM og_data.e_' IN og_cypher_sql('ut', 'MATCH (a:A) OPTIONAL MATCH (a)-[r]->() RETURN r')) > 0 THEN
+        RAISE EXCEPTION 'an optional hop is read without og_edge''s check: %',
+            og_cypher_sql('ut', 'MATCH (a:A) OPTIONAL MATCH (a)-[r]->() RETURN r');
+    END IF;
+END $$;
+-- The owner sees all seven, the reader the five whose ends it sees.
+SELECT pg_temp.expect('owner: RETURN r', pg_temp.rows('MATCH ()-[r]->() RETURN r'), pg_temp.truth('r'));
+SELECT pg_temp.expect('owner: count', pg_temp.rows('MATCH ()-[r]->() RETURN count(r) AS c'), '{"c": 7}');
+SET ROLE og_t60_reader;
+SELECT pg_temp.expect('reader: RETURN r', pg_temp.rows('MATCH ()-[r]->() RETURN r'), pg_temp.truth('r'));
+SELECT pg_temp.expect('reader: count', pg_temp.rows('MATCH ()-[r]->() RETURN count(r) AS c'), '{"c": 5}');
+SELECT pg_temp.expect('reader: hidden ends never read',
+    pg_temp.rows('MATCH ()-[r]->() WITH r WHERE r._src IS NULL OR r._dst IS NULL OR r._type IS NULL RETURN count(*) AS c'), '{"c": 0}');
+SELECT pg_temp.expect('reader: = several types', pg_temp.rows('MATCH ()-[r]->() RETURN r'),
+    pg_temp.rows('MATCH ()-[r:R|S|T]->() RETURN r'));
+SELECT pg_temp.expect('reader: from a start', pg_temp.rows('MATCH (a:A)-[r]->() RETURN a.name AS a, r'),
+    pg_temp.rows('MATCH (a:A)-[r:R|S|T]->() RETURN a.name AS a, r'));
+SELECT pg_temp.expect('reader: into an end', pg_temp.rows('MATCH (a)<-[r]-(:B) RETURN a.name AS a, r.w AS w, r.extra AS x'),
+    '{"a": "b1", "w": null, "x": null} | {"a": "c1", "w": 2, "x": null}');
+SELECT pg_temp.expect('reader: properties, WHERE', pg_temp.rows('MATCH ()-[r]->() WHERE r.w > 0 RETURN r.w AS w, r.f AS f, r.z AS z ORDER BY w'),
+    '{"f": 0.5, "w": 2, "z": null} | {"f": 2.0, "w": 1, "z": null}');
+SELECT pg_temp.expect('reader: collect, keys', pg_temp.rows('MATCH (a)-[r]->() RETURN a.name AS a, size(collect(r)) AS n, collect(keys(r)) AS k'),
+    pg_temp.rows('MATCH (a)-[r:R|S|T]->() RETURN a.name AS a, size(collect(r)) AS n, collect(keys(r)) AS k'));
+SELECT pg_temp.expect('reader: OPTIONAL', pg_temp.rows('MATCH (a:A) OPTIONAL MATCH (a)-[r]->() RETURN a.name AS a, r._type AS t'),
+    '{"a": "a1", "t": "R"} | {"a": "b1", "t": "R"} | {"a": "b1", "t": "S"} | {"a": "c1", "t": "R"} | {"a": "c1", "t": "T2"}');
+RESET ROLE;
+-- The write path agrees (the reader may not write).
+SELECT pg_temp.expect('owner: write path', pg_temp.rows('MATCH ()-[x]->() SET x.seen = 2 RETURN x._id AS i, x._type AS t, x.seen AS s'),
+    pg_temp.rows('MATCH ()-[x]->() RETURN x._id AS i, x._type AS t, 2 AS s'));
+SELECT pg_temp.expect('owner: after the write', pg_temp.rows('MATCH ()-[r]->() RETURN r'), pg_temp.truth('r'));
+-- A relationship type added between statements is read.
+SELECT pg_temp.expect('new type', pg_temp.rows($$MATCH (a {name: 'a1'}), (c {name: 'c1'}) CREATE (a)-[:U {q: 7}]->(c) RETURN 1 AS one$$), '{"one": 1}');
+SELECT pg_temp.expect('new type read', pg_temp.rows('MATCH ()-[r]->() WHERE r.q = 7 RETURN r._type AS t, r.q AS q'), '{"q": 7, "t": "U"}');
+SELECT pg_temp.expect('owner: all', pg_temp.rows('MATCH ()-[r]->() RETURN r'), pg_temp.truth('r'));
+DROP OWNED BY og_t60_reader;
+DROP ROLE og_t60_reader;
+SELECT pg_temp.expect('integrity', (SELECT count(*) FROM og_check_integrity())::text, '0');
+
 \echo OG_TEST_END
