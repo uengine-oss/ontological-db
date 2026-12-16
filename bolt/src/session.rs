@@ -48,6 +48,9 @@ enum State {
 struct Session<'a> {
     config: &'a Config,
     pg: Option<Client>,
+    /// HELLO's principal and credentials, kept to open the PostgreSQL connection
+    /// again when the server dropped it (a backend crash restarts every backend).
+    login: Option<(String, String)>,
     state: State,
     graph: String,
     in_tx: bool,
@@ -119,6 +122,7 @@ pub fn serve(mut stream: TcpStream, config: &Config) -> io::Result<()> {
     let mut sess = Session {
         config,
         pg: None,
+        login: None,
         state: State::Ready,
         graph: config.default_graph.clone(),
         in_tx: false,
@@ -223,20 +227,12 @@ impl Session<'_> {
         let password =
             extra.map_get("credentials").and_then(Value::as_str).unwrap_or("").to_string();
 
-        let mut cfg = postgres::Config::new();
-        cfg.host(&self.config.pg_host)
-            .port(self.config.pg_port)
-            .dbname(&self.config.pg_database)
-            .user(&user)
-            .application_name("ontological-bolt");
-        if !password.is_empty() {
-            cfg.password(&password);
-        }
-        let client = cfg.connect(NoTls).map_err(|e| {
+        let client = self.connect(&user, &password).map_err(|e| {
             Failure::client("Neo.ClientError.Security.Unauthorized", pg_message(&e))
         })?;
         self.pg = Some(client);
         self.prepare_single_call();
+        self.login = Some((user, password));
 
         Ok(map(vec![
             // Drivers gate features on this string; we are Bolt 4.4, so we say so.
@@ -269,6 +265,38 @@ impl Session<'_> {
         }
     }
 
+    fn connect(&self, user: &str, password: &str) -> Result<Client, postgres::Error> {
+        let mut cfg = postgres::Config::new();
+        cfg.host(&self.config.pg_host)
+            .port(self.config.pg_port)
+            .dbname(&self.config.pg_database)
+            .user(user)
+            .application_name("ontological-bolt");
+        if !password.is_empty() {
+            cfg.password(password);
+        }
+        cfg.connect(NoTls)
+    }
+
+    /// **PostgreSQL 가 연결을 끊었으면(백엔드 하나가 죽으면 서버가 모든 백엔드를 다시
+    /// 띄운다) 같은 계정으로 다시 연결한다.** 이것이 없으면 Bolt 연결은 열린 채로 죽은
+    /// PostgreSQL 연결을 붙들고, 드라이버 풀에 남은 그 연결의 모든 질의가
+    /// `connection closed` 로 끝난다 — 게이트웨이를 다시 띄울 때까지(2026-12-01, FDW 가
+    /// 백엔드를 죽인 뒤 Studio·키네틱·코드 앱의 그래프 읽기가 모두 멈춤).
+    /// 트랜잭션 안에서는 하지 않는다: 그 트랜잭션은 이미 없어졌고, 새 연결에서 이어
+    /// 가면 앞의 문장이 빠진 채로 커밋된다. 실패를 돌려주면 드라이버가 RESET 한다.
+    fn revive(&mut self, dropped: bool) -> Result<(), Failure> {
+        if self.in_tx || !(dropped || self.pg.as_ref().is_some_and(Client::is_closed)) {
+            return Ok(());
+        }
+        let Some((user, password)) = self.login.clone() else { return Ok(()) };
+        let client = self.connect(&user, &password).map_err(|e| Failure::from_pg(&e))?;
+        self.pg = Some(client);
+        // Statements prepared on the dropped connection are gone with it.
+        self.prepare_single_call();
+        Ok(())
+    }
+
     fn reset(&mut self) -> Result<Value, Failure> {
         self.pending.clear();
         self.cursor = 0;
@@ -283,6 +311,7 @@ impl Session<'_> {
     }
 
     fn begin(&mut self, extra: Value) -> Result<Value, Failure> {
+        self.revive(false)?;
         self.select_graph(&extra);
         self.sql("BEGIN")?;
         self.in_tx = true;
@@ -354,13 +383,27 @@ impl Session<'_> {
         // read/write verdict is spec 003's, reached through a second transport
         // rather than reimplemented behind one.
         let (body, plan_only) = split_plan_prefix(&query);
+        // A connection PostgreSQL dropped is only seen as closed once something
+        // was sent on it. Before sending, connect again if it is already known closed.
+        // The single call is not retried: it may have written before the drop. Its
+        // failure marks the connection closed, so the driver's next RUN reconnects here.
+        self.revive(false)?;
         self.run_stats = None;
         if !plan_only {
             if let Some(stmt) = self.run_stmt.clone() {
                 return self.run_single_call(&stmt, &query, &params_json, &extra);
             }
         }
-        let write = self.is_write(body)?;
+        // `og_cypher_check` is the first thing the four-call path sends and it
+        // changes nothing, so failing there on a closed connection means nothing
+        // ran: connect again and ask once more.
+        let write = match self.is_write(body) {
+            Err(f) if f.closed && !self.in_tx && self.login.is_some() => {
+                self.revive(true)?;
+                self.is_write(body)?
+            }
+            other => other?,
+        };
         self.qtype = if write { "w" } else { "r" };
 
         if plan_only {
@@ -777,11 +820,13 @@ fn to_json(v: &Value) -> serde_json::Value {
 struct Failure {
     code: String,
     message: String,
+    /// PostgreSQL closed the connection (see `Session::revive`).
+    closed: bool,
 }
 
 impl Failure {
     fn client(code: &str, message: String) -> Self {
-        Failure { code: code.to_string(), message }
+        Failure { code: code.to_string(), message, closed: false }
     }
 
     /// The compiler's message is the valuable part — it names the construct and
@@ -789,6 +834,19 @@ impl Failure {
     /// (principle VIII). It is passed through verbatim; only the code is ours.
     fn from_pg(e: &postgres::Error) -> Self {
         let message = pg_message(e);
+
+        // 연결이 끊긴 것은 질의 탓이 아니다 — 일시 오류로 보내 드라이버가 재시도하게
+        // 한다(다음 RUN 은 `revive` 가 새 연결로 받는다).
+        // 57P01·57P02·57P03: 서버가 이 백엔드를 끝낸다고 알리고 끊는 경우(관리자 종료,
+        // 다른 백엔드의 충돌, 아직 기동 중).
+        let ended = e.as_db_error().is_some_and(|d| matches!(d.code().code(), "57P01" | "57P02" | "57P03"));
+        if e.is_closed() || ended {
+            return Failure {
+                code: "Neo.TransientError.General.DatabaseUnavailable".into(),
+                message,
+                closed: true,
+            };
+        }
 
         // **교착·직렬화 실패는 "질의가 틀렸다" 가 아니다 — 다시 하면 되는 것이다.**
         //
