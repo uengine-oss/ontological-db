@@ -542,8 +542,11 @@ range: overflow` or `underflow` where the write path gave null or 0.0.) Two
 cases keep PostgreSQL's float8 operators and so an error,
 SQLSTATE 22003 `Cypher float overflow` without the compiled SQL: an aggregate
 over a declared float column (`sum(n.f)` past the double range), and any float
-arithmetic in a graph with a mapped or virtual type, where a source database
-receives `+ - *` of floats as written. A column that once held
+arithmetic in a graph with a type mapped onto a foreign table or a view (a
+virtual type, `og_map_relation` of a view), where a source database receives
+`+ - *` of floats as written. A type mapped onto a plain table of this database
+sends nothing anywhere and gives null as every other graph (before 2026-12-16
+any mapping kept the operators). A column that once held
 integers and was promoted to `float8` returns them as floats (2.0). (Before
 2026-12-14 a whole float on the read path came back as an integer — `RETURN 2.5
 * 2` was 5, `n.f` of 2.0 was 2 —, values typed at run time were computed as

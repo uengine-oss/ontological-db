@@ -708,10 +708,14 @@ impl Compiler {
     /// Whether float arithmetic over declared values goes through
     /// og__float_op (D45), whose result is null where PostgreSQL's float8
     /// operators raise an overflow error — the write path's (and the run-time
-    /// helpers') answer. Only in a graph without mapped or virtual types: a
-    /// source database receives `+ - *` of floats (and an aggregate over
-    /// them) as written, and no function of ours. There, and in a database
-    /// whose SQL predates the helper (or the D44 ones), the operators stay.
+    /// helpers') answer. Only in a graph without mapped or virtual types
+    /// over a foreign source: a source database receives `+ - *` of floats
+    /// (and an aggregate over them) as written, and no function of ours.
+    /// There, and in a database whose SQL predates the helper (or the D44
+    /// ones), the operators stay. A type mapped onto a plain table of this
+    /// database (`og_map_table`, `og_map_relation` of a table) sends nothing
+    /// anywhere, so it keeps the helper (D48; it raised the overflow error).
+    /// A view counts as foreign: it may be over foreign tables.
     /// Kept per backend and graph under the schema version (a mapping bumps
     /// it, so the SQL is written again when one is added): the probe planned
     /// per compile cost 0.06 ms of a 0.18 ms compile.
@@ -730,7 +734,10 @@ impl Compiler {
                     let b = pgrx::spi::Spi::get_one_with_args::<bool>(
                         "SELECT to_regprocedure('og__float_op(float8,float8,int4)') IS NOT NULL \
                             AND NOT EXISTS (SELECT 1 FROM og_catalog.mapping m \
-                                              JOIN og_catalog.type t USING (type_id) WHERE t.graph_id = $1)",
+                                              JOIN og_catalog.type t USING (type_id) WHERE t.graph_id = $1 \
+                                               AND coalesce((SELECT c.relkind FROM pg_class c \
+                                                              WHERE c.oid = to_regclass(m.source_table)), 'f') \
+                                                   NOT IN ('r', 'p'))",
                         &[gid.into()],
                     )
                     .ok()

@@ -245,4 +245,30 @@ DROP OWNED BY og_t60_reader;
 DROP ROLE og_t60_reader;
 SELECT pg_temp.expect('integrity', (SELECT count(*) FROM og_check_integrity())::text, '0');
 
+-- ===========================================================================
+-- 4. Float overflow in a graph with a mapped type.
+--    Before: a graph with any mapped type kept PostgreSQL's float operators
+--    (a foreign source receives them as written), so `n.f * 1e10` past the
+--    float range raised 22003 where every other graph gives null (D45).
+--    Now: only a mapping onto a foreign table or a view keeps the
+--    operators; one onto a plain table of this database gives null.
+CREATE TABLE public.t60_src (id int8 PRIMARY KEY, f float8);
+INSERT INTO public.t60_src VALUES (1, 1e300), (2, 2.5);
+CREATE VIEW public.t60_view AS SELECT * FROM public.t60_src;
+SELECT og_create_graph('mt');
+SELECT og_map_relation('mt', 'T', 'public.t60_src', 'id') IS NOT NULL;
+SELECT og_create_graph('mv');
+SELECT og_map_relation('mv', 'T', 'public.t60_view', 'id') IS NOT NULL;
+SELECT pg_temp.expect('mapped table: overflow is null', pg_temp.q('mt', 'MATCH (n:T) RETURN n.f * 1e10 AS x ORDER BY x'),
+    '{"x": 25000000000.0} {"x": null}');
+SELECT pg_temp.expect('mapped table: as a plain graph', pg_temp.q('mt', 'MATCH (n:T) RETURN max(n.f * 1e10) AS x'),
+    '{"x": 25000000000.0}');
+SELECT pg_temp.expect('mapped view: the operators stay', pg_temp.q('mv', 'MATCH (n:T) RETURN n.f * 1e10 AS x ORDER BY x'),
+    'ERR 22003 Cypher float overflow: the result is outside the float range');
+DO $$ BEGIN
+    IF position('og__float_op' IN og_cypher_sql('mv', 'MATCH (n:T) RETURN n.f * 2.0 AS x')) > 0 THEN
+        RAISE EXCEPTION 'a view mapping got og__float_op: %', og_cypher_sql('mv', 'MATCH (n:T) RETURN n.f * 2.0 AS x');
+    END IF;
+END $$;
+
 \echo OG_TEST_END
