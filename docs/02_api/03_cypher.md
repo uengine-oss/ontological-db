@@ -358,8 +358,10 @@ p = (a)-[:KNOWS]->(b)        -- path variable
 - 라벨은 **타입과 그 모든 서브타입**에 매치된다. 컴파일 시점에 구간 인덱스로 한 번
   펼쳐지므로 행당 비용이 없다([compile.rs:826](../../engine/src/cypher/compile.rs#L826)).
 - 다중 라벨 `(a:A:B)`는 **가장 구체적인** 라벨로 해석된다. 두 라벨이 한 상속
-  체인에 없으면 아무것도 매치하지 않는다
-  ([engine/src/catalog/types.rs:152](../../engine/src/catalog/types.rs#L152)).
+  체인에 없으면 둘 모두의 아래 타입(부모가 여럿인 타입)과 매치한다. `CREATE`·`MERGE`는
+  그런 타입 중 가장 넓은 것이 하나면 그 타입으로 만든다(2026-12-16부터; 여럿이면 후보를
+  밝힌 오류, 없으면 오류)
+  ([engine/src/catalog/types.rs](../../engine/src/catalog/types.rs)).
 - **상한 없는 `*`, `*n..`는 `og.max_var_length`(기본 8, 1..64)에서 멈춘다.** 실제로 더 갈 수
   있었으면 문장당 한 번 NOTICE를 낸다. `*..12`처럼 상한을 쓰면 설정과 무관하다
   ([engine/src/cypher/mod.rs](../../engine/src/cypher/mod.rs)).
@@ -495,7 +497,8 @@ $$);
 | 읽기 질의에 쓰기 절 | `this clause is only valid in a write query` | [compile.rs:364](../../engine/src/cypher/compile.rs#L364) |
 | `RETURN` 없음 | `a read query must end with RETURN` | [compile.rs:368](../../engine/src/cypher/compile.rs#L368) |
 | 등록되지 않은 프로시저 | `procedure '<p>' is not available. supported: …` | [compat/procs.rs:154](../../engine/src/compat/procs.rs#L154) |
-| 한 체인에 없는 라벨 조합으로 `CREATE` | `no node can carry the labels (:A:B) at once — …` | [catalog/types.rs:224](../../engine/src/catalog/types.rs#L224) |
+| 한 체인에 없고 아래 타입도 없는 라벨 조합으로 `CREATE`·`MERGE` | `no node can carry the labels (:A:B) at once — …` | [catalog/types.rs](../../engine/src/catalog/types.rs) |
+| 아래 타입이 여럿인 라벨 조합으로 `CREATE`·`MERGE` | `the labels (:A:B) are carried by nodes of several types (…) — name the one to create` | [catalog/types.rs](../../engine/src/catalog/types.rs) |
 
 ### 4.4 ⚠️ 존재하지 않는 라벨 — 오류가 아니라 **NOTICE**
 

@@ -2698,6 +2698,9 @@ fn apply_set(items: &[SetOp], env: &mut eval::Env, params: &Value, written: &mut
                     if already {
                         continue;
                     }
+                    if let Some(msg) = add_label_refusal(id, l) {
+                        error!("{msg}");
+                    }
                     error!(
                         "cannot add label '{l}' to this node: a node's type is part of its \
                          identifier here, so it cannot gain one after creation. To rename a \
@@ -2709,6 +2712,43 @@ fn apply_set(items: &[SetOp], env: &mut eval::Env, params: &Value, written: &mut
         }
     }
     pending.flush();
+}
+
+/// Why `SET n:L` is refused when `L` exists on another chain than the node's
+/// type and one type is under both (D48): the node would have to become that
+/// type, and a node's type is part of its identifier — its id, and every
+/// relationship and reference holding it, would change. `None` when this is
+/// not the case (the general refusal applies). Only on the error path.
+fn add_label_refusal(id: i64, label: &str) -> Option<String> {
+    let own = crate::id::id_type(id);
+    let lt = crate::spiu::one::<i32>(
+        "SELECT t.type_id FROM og_catalog.type t JOIN og_catalog.type o ON o.graph_id = t.graph_id
+          WHERE o.type_id = $1 AND t.name = $2",
+        &[own.into(), label.into()],
+    )
+    .ok()
+    .flatten()?;
+    let own_name = crate::storage::type_name_of(own);
+    let tops = crate::catalog::types::common_subtype_tops(&[own, lt]);
+    let names: Vec<String> = tops.iter().map(|t| crate::storage::type_name_of(*t)).collect();
+    let (target, create) = match names.as_slice() {
+        // Labels no node can carry together: the general refusal says it.
+        [] => return None,
+        [t] => (
+            format!("a node with both labels is a '{t}', the one type under '{own_name}' and '{label}'"),
+            format!("(:{own_name}:{label})"),
+        ),
+        _ => (
+            format!("nodes with both labels are of the types {}", names.join(", ")),
+            format!("(:{})", names[0]),
+        ),
+    };
+    Some(format!(
+        "cannot add label '{label}' to this node of type '{own_name}': {target}, and a node's type \
+         is part of its identifier here, so it cannot change after creation. To give a node both \
+         labels, create it with them, e.g. {create}. To rename a class, write \
+         `REMOVE n:Old SET n:New` — that is applied to the type."
+    ))
 }
 
 fn write_props(id: i64, is_edge: bool, props: Value) {

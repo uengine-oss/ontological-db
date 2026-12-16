@@ -287,7 +287,9 @@ pub fn resolve_or_create_label_set(gid: i32, graph: &str, labels: &[String], kin
     // to create or adopt, so no catalog lock (D27). Taking it here on every
     // write serialised all Cypher writes to a graph until commit, whether or
     // not they changed its schema.
-    if let Some(t) = crate::storage::label_chain_kept(gid, labels, || existing_label_chain(gid, labels)) {
+    if let Some(t) = crate::storage::label_chain_kept(gid, labels, || {
+        existing_label_chain(gid, labels).or_else(|| existing_common_subtype(labels, gid))
+    }) {
         return t;
     }
     // Hold the graph's catalog lock across the whole look-then-create loop.
@@ -323,7 +325,8 @@ pub fn resolve_or_create_label_set(gid: i32, graph: &str, labels: &[String], kin
         Ok(LabelMatch::Any) => error!("CREATE requires a label per new node"),
         Ok(LabelMatch::Nothing | LabelMatch::Several(_)) => error!(
             "no node can carry the labels (:{}) at once — they are not on one \
-             inheritance chain, so there is no type to create",
+             inheritance chain and no type is under all of them, so there is no type \
+             to create. Declare one with these labels as its parents to create such nodes",
             labels.join(":")
         ),
         Err(e) => error!("{e}"),
@@ -343,6 +346,55 @@ fn existing_label_chain(gid: i32, labels: &[String]) -> Option<i32> {
         ids.push(t);
     }
     ids.last().copied()
+}
+
+/// The type to create for labels that all exist but lie on different
+/// inheritance chains (`(:A:D)`, D48): the one type under all of them that
+/// `MATCH (n:A:D)` compiles to — the single widest type below every label. A
+/// node of it carries every label written. Several such types: an error naming
+/// them, since which one is meant is not written. None: `None`, and the caller
+/// goes on as before (adopting a constraint's placeholder type, else refusing).
+/// A label set on one chain, or with a label not yet declared, is not this
+/// case (`None`).
+fn existing_common_subtype(labels: &[String], gid: i32) -> Option<i32> {
+    if labels.len() < 2 {
+        return None;
+    }
+    let mut ids: Vec<i32> = Vec::with_capacity(labels.len());
+    for name in labels {
+        ids.push(try_type_id(gid, name)?);
+    }
+    if ids.iter().any(|c| ids.iter().all(|o| c == o || labeling::og_is_subtype(*c, *o))) {
+        return None;
+    }
+    let tops = common_subtype_tops(&ids);
+    match tops.as_slice() {
+        [] => None,
+        [t] => Some(*t),
+        _ => error!(
+            "the labels (:{}) are carried by nodes of several types ({}) — name the one \
+             to create, e.g. (:{})",
+            labels.join(":"),
+            tops.iter().map(|t| crate::storage::type_name_of(*t)).collect::<Vec<_>>().join(", "),
+            crate::storage::type_name_of(tops[0])
+        ),
+    }
+}
+
+/// The widest types under every type in `ids`: of the types that are a subtype
+/// of each, those not under another such type. The rule `MATCH` uses for a
+/// label set on different chains (`common_subtypes` in the Cypher compiler).
+pub fn common_subtype_tops(ids: &[i32]) -> Vec<i32> {
+    let Some((first, rest)) = ids.split_first() else { return Vec::new() };
+    let common: Vec<i32> = labeling::og_subtypes(*first)
+        .into_iter()
+        .filter(|c| rest.iter().all(|o| c == o || labeling::og_is_subtype(*c, *o)))
+        .collect();
+    common
+        .iter()
+        .copied()
+        .filter(|m| !common.iter().any(|c| c != m && labeling::og_is_subtype(*m, *c)))
+        .collect()
 }
 
 /// Place an already-declared type under `parents`, if that is safe.

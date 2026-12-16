@@ -661,7 +661,7 @@ original names**, so an application moves by changing its URI.
 | `[x IN xs WHERE p \| e]` | list comprehension, both halves optional |
 | `[(a)-[:R]->(m) WHERE p \| e]` | pattern comprehension; variable-length patterns included |
 | `any` / `all` / `none` / `single` `(x IN xs WHERE p)` | list predicates |
-| multi-label patterns `(a:A:B)` | labels on one inheritance chain: the most specific decides. Labels on different chains: a node has them all when its type is under each (a type with several parents), in a pattern, in `WHERE a:A:B` and in `RETURN a:A:B` alike (before 2026-12-16 the pattern and the predicate matched nothing). `CREATE (:A:B)` of such labels still creates nothing. See "Differences" |
+| multi-label patterns `(a:A:B)` | labels on one inheritance chain: the most specific decides. Labels on different chains: a node has them all when its type is under each (a type with several parents), in a pattern, in `WHERE a:A:B` and in `RETURN a:A:B` alike (before 2026-12-16 the pattern and the predicate matched nothing). `CREATE (:A:B)` / `MERGE (:A:B …)` of such labels create a node of the one widest type under all of them — the type `MATCH (n:A:B)` reads; with several such types the error names them, with none it says so (before 2026-12-16 both were refused). See "Differences" |
 | `CREATE`/`DROP INDEX`, `CREATE`/`DROP CONSTRAINT` | see below |
 
 ### Procedures
@@ -835,7 +835,7 @@ cut. A NOTICE says when anything was cut. Unset, `0` or empty means no cap.
 |---|---|---|
 | `FOREACH` | rejected at parse time | `UNWIND` + write clause |
 | `CALL { … }` subqueries | rejected at parse time | `WITH` chains, or SQL around `og_cypher()` |
-| `SET a:Label` adding a *new* label | rejected with the reason | a node's type is part of its identifier here. To rename a class write `REMOVE n:Old SET n:New`; to move a node between types, create it under the target type |
+| `SET a:Label` adding a *new* label | rejected with the reason | a node's type is part of its identifier here. To rename a class write `REMOVE n:Old SET n:New`; to move a node between types, create it under the target type. When a type is under both the node's type and the label, the message names it and suggests creating the node with both labels |
 | `shortestPath`, `SHORTEST k` | not implemented | `og_vlp()` ordered by depth |
 | `range()` | unknown function | pass the list as a parameter, or `UNWIND` a literal list |
 | user-defined procedures | no mechanism | the `og_*` SQL function surface |

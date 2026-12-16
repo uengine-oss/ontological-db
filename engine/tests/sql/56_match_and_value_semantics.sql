@@ -81,8 +81,9 @@ SELECT pg_temp.both('ml', 'MATCH (m:D)', 'm', 'OPTIONAL MATCH',
 SELECT pg_temp.both('ml', 'MATCH (n)', 'n', 'no common type', 'MATCH (n:X:Y) RETURN count(*) AS c', '{"c": 0}');
 SELECT pg_temp.expect('no common type, predicate',
     pg_temp.q('ml', 'MATCH (n) WHERE n:X:Y RETURN count(*) AS c'), '{"c": 0}');
--- Writing such a set still creates nothing.
-SELECT pg_temp.expect('CREATE (:A:D)', (pg_temp.q('ml', 'CREATE (:A:D {k: 9})') LIKE 'ERR XX000 no node can carry the labels (:A:D) at once%')::text, 'true');
+-- Writing a set no type is under creates nothing (D48: a set with one type
+-- under it creates that type, see 60_labels_access_untyped.sql).
+SELECT pg_temp.expect('CREATE (:X:Y)', (pg_temp.q('ml', 'CREATE (:X:Y {k: 9})') LIKE 'ERR XX000 no node can carry the labels (:X:Y) at once%')::text, 'true');
 
 -- One type under both: the same SQL as for that type. A single label is unchanged.
 DO $$
