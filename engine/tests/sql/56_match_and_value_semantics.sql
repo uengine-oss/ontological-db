@@ -178,4 +178,98 @@ SELECT pg_temp.both('ob', 'MATCH (n:P)', 'n', 'aggregation, an item''s expressio
 SELECT pg_temp.both('ob', 'MATCH (n:P)', 'n', 'aggregation of an alias',
     'RETURN n.x % 2 AS r, sum(n.x) AS s ORDER BY s', '{"r": 0, "s": 2} {"r": 1, "s": 4}');
 
+-- ===========================================================================
+-- 3. Numeric functions, toFloat, toInteger, column names.
+--    Before: `abs('-3')` was 3.0 after a write clause and null (unwound) or 3
+--    (a literal) on the read path; `toFloat('1e400')` was null after a write
+--    clause and a float overflow error on the read path; ceil, floor, round,
+--    sqrt, toFloat and toInteger of a boolean, list or map were null on the
+--    write path and assorted SQL errors on the read path; `sign` did not
+--    exist; `[z.l]` of a list kept in `__ext` held its JSON text on the read
+--    path; `RETURN 1, count(*)` failed (GROUP BY position). A column without
+--    AS was named from the parsed expression: `toString(1.0e17)` as
+--    `toString(100000000000000000)`, `'a'` as `"a"`, an operator as `expr`.
+--    Now: abs, ceil, floor, round, sqrt, sign take a number or null, anything
+--    else is a Cypher type error (22000); toInteger takes a number, a string
+--    (parsed, null when it is none) or a boolean (1/0); toFloat a number or a
+--    string; a float with no real value is null. A column without AS is named
+--    by the expression as written. The same on both paths.
+SELECT og_create_graph('vf');
+SELECT og_cypher('vf', $$CREATE (:Z {k: 1, s: '-3', b: true, f: 2.5, i: -3}) RETURN 1$$);
+SELECT pg_temp.both('vf', 'MATCH (z:Z)', 'z', 'abs of a string', 'RETURN abs(''-3'') AS v',
+    'ERR 22000 Cypher type error: cannot apply abs() to string');
+SELECT pg_temp.both('vf', 'MATCH (z:Z)', 'z', 'abs of a string property', 'RETURN abs(z.s) AS v',
+    'ERR 22000 Cypher type error: cannot apply abs() to string');
+SELECT pg_temp.both('vf', 'MATCH (z:Z)', 'z', 'abs of an unwound string', 'UNWIND [''-3''] AS x RETURN abs(x) AS v',
+    'ERR 22000 Cypher type error: cannot apply abs() to string');
+SELECT pg_temp.both('vf', 'MATCH (z:Z)', 'z', 'toFloat past the float range', 'RETURN toFloat(''1e400'') AS v, toFloat(''x'') AS w',
+    '{"v": null, "w": null}');
+SELECT pg_temp.both('vf', 'MATCH (z:Z)', 'z', 'toFloat of an unwound string', 'UNWIND [''1e400'', ''-2.5'', null] AS x RETURN toFloat(x) AS v',
+    '{"v": null} {"v": -2.5} {"v": null}');
+
+-- The matrix: each function of each kind of value, as a literal, a property
+-- and an unwound value, all three ways.
+CREATE TEMP TABLE m (f text, v text, want text);
+INSERT INTO m VALUES
+  ('abs', '-3', '-> 3'), ('abs', '-2.5', '-> 2.5'), ('abs', 'null', '-> null'),
+  ('abs', '''x''', 'string'), ('abs', 'true', 'boolean'), ('abs', '[1]', 'array'), ('abs', '{a: 1}', 'object'),
+  ('ceil', '2.5', '-> 3.0'), ('ceil', '-3', '-> -3.0'), ('ceil', 'null', '-> null'),
+  ('ceil', '''2.5''', 'string'), ('ceil', 'false', 'boolean'), ('ceil', '[1]', 'array'), ('ceil', '{a: 1}', 'object'),
+  ('floor', '2.5', '-> 2.0'), ('floor', '''2.5''', 'string'), ('floor', 'true', 'boolean'), ('floor', '[1]', 'array'),
+  ('round', '2.5', '-> 3.0'), ('round', '''2.5''', 'string'), ('round', 'true', 'boolean'), ('round', '{a: 1}', 'object'),
+  ('sqrt', '4', '-> 2.0'), ('sqrt', '-4', '-> null'), ('sqrt', '''4''', 'string'), ('sqrt', 'true', 'boolean'), ('sqrt', '[4]', 'array'),
+  ('sign', '-3', '-> -1'), ('sign', '0', '-> 0'), ('sign', '2.5', '-> 1'), ('sign', 'null', '-> null'),
+  ('sign', '''1''', 'string'), ('sign', 'true', 'boolean'), ('sign', '[1]', 'array'),
+  ('toFloat', '3', '-> 3.0'), ('toFloat', '''2.5''', '-> 2.5'), ('toFloat', '''x''', '-> null'), ('toFloat', '''1e400''', '-> null'),
+  ('toFloat', 'null', '-> null'), ('toFloat', 'true', 'boolean'), ('toFloat', '[1]', 'array'), ('toFloat', '{a: 1}', 'object'),
+  ('toInteger', '2.7', '-> 2'), ('toInteger', '''-3''', '-> -3'), ('toInteger', '''x''', '-> null'), ('toInteger', 'true', '-> 1'),
+  ('toInteger', 'false', '-> 0'), ('toInteger', 'null', '-> null'), ('toInteger', '[1]', 'array'), ('toInteger', '{a: 1}', 'object');
+DO $$
+DECLARE r record; want text; fn text;
+BEGIN
+    FOR r IN SELECT * FROM m LOOP
+        fn := CASE r.f WHEN 'toFloat' THEN 'toFloat()' WHEN 'toInteger' THEN 'toInteger()' ELSE r.f || '()' END;
+        want := CASE WHEN r.want LIKE '-> %' THEN format('{"v": %s}', substr(r.want, 4))
+                ELSE format('ERR 22000 Cypher type error: cannot apply %s to %s', fn, r.want) END;
+        PERFORM pg_temp.both('vf', 'MATCH (z:Z)', 'z', format('%s(%s)', r.f, r.v), format('RETURN %s(%s) AS v', r.f, r.v), want);
+        PERFORM pg_temp.both('vf', 'MATCH (z:Z)', 'z', format('%s(%s) unwound', r.f, r.v),
+            format('UNWIND [%s] AS x RETURN %s(x) AS v', r.v, r.f), want);
+        PERFORM pg_temp.both('vf', 'MATCH (z:Z)', 'z', format('%s(%s) carried', r.f, r.v),
+            format('WITH z, %s AS x RETURN %s(x) AS v', r.v, r.f), want);
+    END LOOP;
+END $$;
+-- Declared columns: a string, a boolean, a float, an integer.
+SELECT pg_temp.both('vf', 'MATCH (z:Z)', 'z', 'columns',
+    'RETURN toFloat(z.s) AS a, toInteger(z.s) AS b, toInteger(z.b) AS c, sign(z.f) AS d, sign(z.i) AS e, ceil(z.i) AS g, abs(z.i) AS h',
+    '{"a": -3.0, "b": -3, "c": 1, "d": 1, "e": -1, "g": -3.0, "h": 3}');
+SELECT pg_temp.both('vf', 'MATCH (z:Z)', 'z', 'ceil of a boolean column', 'RETURN ceil(z.b) AS v',
+    'ERR 22000 Cypher type error: cannot apply ceil() to boolean');
+-- A list literal with a property kept as JSON keeps its type.
+SELECT og_cypher('vf', 'MATCH (z:Z) SET z.l = [1, -2], z.n = 3');
+SELECT pg_temp.both('vf', 'MATCH (z:Z)', 'z', 'list of __ext properties', 'RETURN [z.l, z.n] AS v, {a: z.l} AS m',
+    '{"m": {"a": [1, -2]}, "v": [[1, -2], 3]}');
+
+-- A constant beside an aggregate (GROUP BY (- 1) was read as a position).
+SELECT pg_temp.both('vf', 'MATCH (z:Z)', 'z', 'constants and count', 'RETURN -1 AS a, 2 AS b, count(*) AS c',
+    '{"a": -1, "b": 2, "c": 1}');
+
+-- Column names: the expression as written.
+SELECT pg_temp.both('vf', 'MATCH (z:Z)', 'z', 'column names',
+    $q$RETURN toString(1.0e17), 1.0e17, 1e3, 0.5, -1, 'sq', "dq", $p, {a: 1}, [1, 2], 1+2, 1 + 2, TRUE, z.k, count(*)$q$,
+    $w${"$p": 7, "-1": -1, "0.5": 0.5, "1+2": 3, "1e3": 1000.0, "z.k": 1, "\"dq\"": "dq", "'sq'": "sq", "TRUE": true, "1 + 2": 3, "1.0e17": 100000000000000000.0, "[1, 2]": [1, 2], "{a: 1}": {"a": 1}, "count(*)": 1, "toString(1.0e17)": "100000000000000000.0"}$w$,
+    '{"p": 7}');
+SELECT pg_temp.expect('og_cypher_columns',
+    array_to_string(og_cypher_columns($q$MATCH (z:Z) RETURN toString(1.0e17), 'sq', 1 + 2, z . k, z.k AS k$q$), '|'),
+    $w$toString(1.0e17)|'sq'|1 + 2|z . k|k$w$);
+-- Without og__arith (a database not migrated to D44) the old SQL forms.
+BEGIN;
+ALTER FUNCTION og__arith(jsonb, jsonb, int4) RENAME TO og__arith_gone;
+DO $$
+DECLARE s text;
+BEGIN
+    s := og_cypher_sql('vf', 'MATCH (z:Z) UNWIND $xs AS v RETURN ceil(v) AS a, toFloat(z.s) AS b, sign(z.i) AS c, round(''2'') AS d');
+    IF s ~ 'og__' THEN RAISE EXCEPTION 'helpers used without og__arith: %', s; END IF;
+END $$;
+ROLLBACK;
+
 \echo OG_TEST_END

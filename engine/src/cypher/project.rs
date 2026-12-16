@@ -87,7 +87,7 @@ impl<'a> Projector<'a> {
         let names = proj
             .items
             .iter()
-            .map(|i| i.alias.clone().unwrap_or_else(|| i.expr.default_alias()))
+            .map(|i| i.name())
             .collect();
         let mut calls = Vec::new();
         let (items, order) = if aggregating {
@@ -150,7 +150,7 @@ impl<'a> Projector<'a> {
                 }
                 continue;
             }
-            let name = item.alias.clone().unwrap_or_else(|| item.expr.default_alias());
+            let name = item.name();
             out.insert(name, Self::item_value(&item.expr, env, params, keep_paths)?);
         }
         Ok(out)

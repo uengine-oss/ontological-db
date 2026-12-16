@@ -1862,8 +1862,12 @@ impl Compiler {
                 e @ Expr::Prop(..) if self.float_typed(e) => self.expr(e, None)?,
                 _ => self.expr_for_output(&item.expr)?,
             };
-            let name = item.alias.clone().unwrap_or_else(|| item.expr.default_alias());
-            if has_agg && !item.expr.is_aggregate() {
+            let name = item.name();
+            // A constant groups nothing; `GROUP BY (- 1)` is read as a
+            // position in the select list and failed (D47).
+            let constant = matches!(&item.expr, Expr::Lit(_))
+                || matches!(&item.expr, Expr::Neg(a) if matches!(**a, Expr::Lit(_)));
+            if has_agg && !item.expr.is_aggregate() && !constant {
                 group_by.push(sql.clone());
             }
             cols.push(format!("{sql} AS c{i}"));
@@ -1877,7 +1881,7 @@ impl Compiler {
             .iter()
             .enumerate()
             .filter_map(|(i, item)| {
-                let name = item.alias.clone().unwrap_or_else(|| item.expr.default_alias());
+                let name = item.name();
                 cols.get(i).map(|c| {
                     let expr = c.rsplit_once(" AS ").map(|(e, _)| e.to_string()).unwrap_or_else(|| c.clone());
                     (name, expr)
@@ -1893,7 +1897,7 @@ impl Compiler {
             .items
             .iter()
             .map(|item| {
-                let name = item.alias.clone().unwrap_or_else(|| item.expr.default_alias());
+                let name = item.name();
                 (name, item.expr.is_aggregate())
             })
             .collect();
@@ -3606,6 +3610,9 @@ impl Compiler {
             Expr::Param(p) => format!("({PARAM} -> {})", sql_str(p)),
             // A map key keeps its JSON type: `[m.f]` was ["7.0"] (D44).
             _ if self.scalar_key(e) => self.expr_for_output(e)?,
+            // So does a property with no column: `[z.l]` of a list in
+            // `__ext` was ["[1, -2]"], `[n.k]` of a number ["3"] (D47).
+            _ if self.untyped_prop(e) => self.expr_for_output(e)?,
             _ if self.float_typed(e) => {
                 let x = self.expr(e, None)?;
                 self.float_json(&x)
@@ -4423,15 +4430,54 @@ impl Compiler {
 
     /// `abs(x)` of a value typed at run time and `toInteger(x)` of one or of
     /// a string literal, through og__arith (D45): jsonb, typed at run time.
+    /// Also of a value the compiler knows is no number (D47).
     fn dyn_unary(&self, name: &str, args: &[Expr]) -> bool {
-        let to_int = name.eq_ignore_ascii_case("tointeger");
-        (to_int || name.eq_ignore_ascii_case("abs"))
+        (name.eq_ignore_ascii_case("tointeger") || name.eq_ignore_ascii_case("abs"))
+            && args.first().is_some_and(|x| self.value_unknown(x))
+            && self.value_fns()
+    }
+
+    /// `ceil`, `floor`, `round`, `sqrt`, `sign`, `toFloat` of a value not
+    /// known to be a number (D47): the value's JSON type is tested per row, a
+    /// number computed as before (a float8, `sign` an int8), anything else
+    /// the write path's answer — a type error, or for `toFloat` of a string
+    /// the parsed number or null (og__arith). SQL's casts read a numeric
+    /// string as a number, failed on the others with their own errors, and
+    /// raised a float overflow for `toFloat('1e400')`.
+    ///
+    /// Not for run-time arithmetic other than `+` (`x * 0.5`, `-x`) or abs /
+    /// toInteger of a run-time value: a number or null, or it has failed
+    /// already — the test would only evaluate the operand twice.
+    fn checked_num_fn(&self, name: &str, args: &[Expr]) -> bool {
+        matches!(name.to_ascii_lowercase().as_str(), "ceil" | "floor" | "round" | "sqrt" | "sign" | "tofloat")
             && args.first().is_some_and(|x| {
-                self.dynamic_value(x)
-                    || matches!(x, Expr::Param(_))
-                    || (to_int && matches!(x, Expr::Lit(Lit::Str(_))))
+                self.value_unknown(x)
+                    && !matches!(x, Expr::Binary(BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow, ..) | Expr::Neg(_))
+                    && !self.dyn_unary_expr(x)
             })
             && self.value_fns()
+    }
+
+    /// A value whose type is only known at run time (typed at run time, a
+    /// parameter), or known to be no number — a string, a boolean, a list, a
+    /// map, a node (D47). A number the compiler can see is neither.
+    fn value_unknown(&self, x: &Expr) -> bool {
+        self.dynamic_value(x)
+            || matches!(x, Expr::Param(_))
+            || matches!(self.json_kind(x), Some("string" | "boolean"))
+            || match x {
+                // A node or relationship; a procedure's or WITH's typed
+                // column is an SQL scalar, an UNWIND alias dynamic.
+                Expr::Var(v) => matches!(self.binds.get(v), Some(Bind::Node { .. } | Bind::Rel { .. })),
+                _ => self.is_jsonb_valued(x) && !self.dyn_unary_expr(x),
+            }
+            || self.type_of(x).is_some_and(|t| t.ends_with("[]") || t == "jsonb")
+    }
+
+    /// Whether `e` is itself a function `dyn_unary` sends to og__arith —
+    /// jsonb, but a number or null.
+    fn dyn_unary_expr(&self, e: &Expr) -> bool {
+        matches!(e, Expr::Func { name, args, .. } if self.dyn_unary(name, args))
     }
 
     /// `sum(x)` of values the compiler knows are integers, which SQL sums as
@@ -5177,6 +5223,39 @@ impl Compiler {
                 let j = self.as_json(&args[0])?;
                 return Ok(format!("og__arith({j}, '0'::jsonb, {})", super::value_fn::OP_ABS));
             }
+            // Of a value the compiler does not know to be a number: a number
+            // as before, anything else the write path's answer (D47).
+            "ceil" | "floor" | "round" | "sqrt" | "sign" | "tofloat" if self.checked_num_fn(name, args) => {
+                let j = self.as_json(&args[0])?;
+                let n = format!("({j})");
+                let (num, ty) = match lname.as_str() {
+                    "ceil" => (format!("ceil({n}::float8)"), "float8"),
+                    "floor" => (format!("floor({n}::float8)"), "float8"),
+                    "round" => (format!("(round({n}::numeric))::float8"), "float8"),
+                    "sqrt" => (format!("sqrt((CASE WHEN {n}::float8 >= 0 THEN {n}::float8 END))"), "float8"),
+                    "sign" => (format!("sign({n}::float8)::int8"), "int8"),
+                    _ => (format!("{n}::float8"), "float8"),
+                };
+                let string = if lname == "tofloat" {
+                    format!(
+                        "WHEN 'string' THEN (og__arith({j}, '0'::jsonb, {}))::float8 ",
+                        super::value_fn::OP_TOFLOAT
+                    )
+                } else {
+                    String::new()
+                };
+                let fname = match lname.as_str() {
+                    "tofloat" => "toFloat()".to_string(),
+                    other => format!("{other}()"),
+                };
+                let err = self.raise_type_error(&format!(
+                    "'Cypher type error: cannot apply {fname} to ' || jsonb_typeof({j})"
+                ));
+                return Ok(format!(
+                    "(CASE jsonb_typeof({j}) WHEN 'number' THEN {num} WHEN 'null' THEN NULL \
+                     {string}ELSE (CASE WHEN {j} IS NOT NULL THEN ({err})::{ty} END) END)"
+                ));
+            }
             // Functions that consume a *list*. An undeclared property is read
             // with `->>`, which is text, and jsonb has no operator against
             // text — `hr.coupled_domains[0]` reached PostgreSQL as
@@ -5454,6 +5533,8 @@ impl Compiler {
             // No real root of a negative number: null, as on the write path
             // and as `^` and `/` by zero are (D44; PostgreSQL raised an error).
             "sqrt" => format!("sqrt((CASE WHEN ({0})::float8 >= 0 THEN ({0})::float8 END))", a[0]),
+            // -1, 0 or 1, an integer, as in Neo4j (D47: unknown).
+            "sign" => format!("sign(({})::float8)::int8", a[0]),
             "rand" => "random()".into(),
             // Neo4j 의 randomUUID(). PostgreSQL 13+ 는 gen_random_uuid() 를
             // 내장으로 제공한다. 없으면 SET 안에서 조용히 null 이 되어
@@ -5537,7 +5618,7 @@ impl Compiler {
                     "unknown function '{other}'. supported: count, sum, avg, min, max, collect, \
                      id, elementId, labels, type, length, size, head, last, range, toUpper, toLower, \
                      trim, substring, \
-                     replace, split, coalesce, abs, ceil, floor, round, sqrt, rand, toString, \
+                     replace, split, coalesce, abs, ceil, floor, round, sqrt, sign, rand, toString, \
                      toInteger, toFloat, timestamp, datetime, exists, keys, vector.similarity, \
                      vector.distance, genai.vector.encode"
                 ))

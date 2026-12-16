@@ -212,7 +212,7 @@ MATCH (o:Order) RETURN total(o.amount)
 ```
 
 ```text
-ERROR:  cypher error: unknown function 'total'. supported: count, sum, avg, min, max, collect, id, elementId, labels, type, length, size, head, last, range, toUpper, toLower, trim, substring, replace, split, coalesce, abs, ceil, floor, round, sqrt, rand, toString, toInteger, toFloat, timestamp, datetime, exists, keys, vector.similarity, vector.distance, genai.vector.encode
+ERROR:  cypher error: unknown function 'total'. supported: count, sum, avg, min, max, collect, id, elementId, labels, type, length, size, head, last, range, toUpper, toLower, trim, substring, replace, split, coalesce, abs, ceil, floor, round, sqrt, sign, rand, toString, toInteger, toFloat, timestamp, datetime, exists, keys, vector.similarity, vector.distance, genai.vector.encode
 ```
 
 ### 없는 라벨은 오류가 아니다

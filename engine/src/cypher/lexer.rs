@@ -40,6 +40,9 @@ pub struct Token {
     /// in a name position — `[r:CONTAINS]`, `(n:Order)` — and there the original
     /// spelling is the type name. Empty for tokens that are not words.
     pub raw: String,
+    /// The offset just past the token: with `pos`, its text in the source
+    /// (a result column's default name, D47).
+    pub end: usize,
 }
 
 impl<'a> Lexer<'a> {
@@ -84,7 +87,7 @@ impl<'a> Lexer<'a> {
             self.skip_trivia();
             let start = self.pos;
             let Some(c) = self.peek_byte() else {
-                out.push(Token { tok: Tok::Eof, pos: start, raw: String::new() });
+                out.push(Token { tok: Tok::Eof, pos: start, raw: String::new(), end: start });
                 return Ok(out);
             };
 
@@ -120,7 +123,7 @@ impl<'a> Lexer<'a> {
                 }
                 _ => self.take_punct()?,
             };
-            out.push(Token { tok, pos: start, raw });
+            out.push(Token { tok, pos: start, raw, end: self.pos });
         }
     }
 

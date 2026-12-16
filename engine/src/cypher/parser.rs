@@ -36,6 +36,12 @@ impl Parser {
         &self.toks[(self.i + n).min(self.toks.len() - 1)].tok
     }
 
+    /// The source text of the tokens from `first` up to the last one taken.
+    fn text_since(&self, first: usize) -> Option<String> {
+        let (a, b) = (self.toks.get(first)?, self.toks.get(self.i.checked_sub(1)?)?);
+        (self.i > first).then(|| self.src.get(a.pos..b.end).map(str::to_string)).flatten()
+    }
+
     fn bump(&mut self) -> Tok {
         let t = self.toks[self.i.min(self.toks.len() - 1)].tok.clone();
         if self.i < self.toks.len() - 1 {
@@ -213,14 +219,16 @@ impl Parser {
     fn parse_projection(&mut self) -> PResult<Projection> {
         let mut proj = Projection { distinct: self.eat_kw("distinct"), ..Default::default() };
         loop {
+            let first = self.i;
             let expr = if self.at_punct("*") {
                 self.bump();
                 Expr::Star
             } else {
                 self.parse_expr()?
             };
+            let text = self.text_since(first);
             let alias = if self.eat_kw("as") { Some(self.name()?) } else { None };
-            proj.items.push(ReturnItem { expr, alias });
+            proj.items.push(ReturnItem { expr, alias, text });
             if !self.eat_punct(",") {
                 break;
             }
@@ -1284,6 +1292,7 @@ fn projection_of(yields: &[(String, String)]) -> Projection {
             .map(|(_, alias)| ReturnItem {
                 expr: Expr::Var(alias.clone()),
                 alias: Some(alias.clone()),
+                text: None,
             })
             .collect(),
         distinct: false,
@@ -1303,6 +1312,13 @@ mod tests {
             Clause::Return(p) => p,
             _ => panic!(),
         }
+    }
+
+    #[test]
+    fn column_names_as_written() {
+        let p = last_proj("MATCH (z) RETURN toString(1.0e17), 'a', 1 + 2, z . k, z.k AS k, count( * )");
+        let names: Vec<String> = p.items.iter().map(|i| i.name()).collect();
+        assert_eq!(names, ["toString(1.0e17)", "'a'", "1 + 2", "z . k", "k", "count( * )"]);
     }
 
     #[test]

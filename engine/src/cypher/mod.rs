@@ -562,7 +562,7 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
                         } else {
                             Expr::Var(v.clone())
                         };
-                        ReturnItem { expr, alias: Some(v) }
+                        ReturnItem { expr, alias: Some(v), text: None }
                     })
                     .collect(),
                 ..Default::default()
@@ -1022,13 +1022,13 @@ fn compile_after_write(graph: &str, clauses: &[&Clause], rest: &[&Clause], sent:
     let mut c = compile::Compiler::new(graph);
     let carry = Clause::With {
         proj: Projection {
-            items: std::iter::once(ReturnItem { expr: Expr::Var(ORD.into()), alias: Some(ORD.into()) })
+            items: std::iter::once(ReturnItem { expr: Expr::Var(ORD.into()), alias: Some(ORD.into()), text: None })
                 .chain(sent.iter().map(|k| {
                     let expr = match sent {
                         [_] => Expr::Var(ROW.into()),
                         _ => Expr::Prop(Box::new(Expr::Var(ROW.into())), k.clone()),
                     };
-                    ReturnItem { expr, alias: Some(k.clone()) }
+                    ReturnItem { expr, alias: Some(k.clone()), text: None }
                 }))
                 .collect(),
             ..Default::default()
@@ -1065,7 +1065,7 @@ fn compile_after_write(graph: &str, clauses: &[&Clause], rest: &[&Clause], sent:
                     } else {
                         Expr::Var(v.clone())
                     };
-                    ReturnItem { expr, alias: Some(v) }
+                    ReturnItem { expr, alias: Some(v), text: None }
                 })
                 .collect(),
             ..Default::default()
@@ -1919,7 +1919,7 @@ fn merge_pattern(
         let proj = Projection {
             items: vars
                 .iter()
-                .map(|v| ReturnItem { expr: Expr::Var(v.clone()), alias: Some(v.clone()) })
+                .map(|v| ReturnItem { expr: Expr::Var(v.clone()), alias: Some(v.clone()), text: None })
                 .collect(),
             limit: Some(Expr::Lit(Lit::Int(1))),
             ..Default::default()
@@ -2307,7 +2307,7 @@ fn og_cypher_columns(query: &str) -> Vec<String> {
     }
     proj.items
         .iter()
-        .map(|it| it.alias.clone().unwrap_or_else(|| it.expr.default_alias()))
+        .map(|it| it.name())
         .collect()
 }
 
@@ -2343,6 +2343,7 @@ pub fn diagnose_pattern(graph: &str, q: &Query) -> Vec<Value> {
                 items: vec![ReturnItem {
                     expr: Expr::Func { name: "count".into(), args: vec![Expr::Star], distinct: false },
                     alias: Some("n".into()),
+                    text: None,
                 }],
                 ..Default::default()
             };

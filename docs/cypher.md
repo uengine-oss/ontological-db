@@ -24,7 +24,7 @@ SELECT og_cypher_run(graph, query, params);    -- Bolt gateway: header {ok, writ
 | `MATCH` | multiple patterns, comma-separated |
 | `OPTIONAL MATCH` | the whole pattern, its `WHERE` and inline properties included (also those on variables bound before), is one left join: it matches, or gives exactly one row of nulls (also as the first clause, and in the read part of a write statement). A clause that names only variables bound before it (`OPTIONAL MATCH (a) WHERE a.x = 1`, `OPTIONAL MATCH (a:Q)`) binds nothing new and keeps every row as it is |
 | `WHERE` | full expression language below |
-| `RETURN` | with `DISTINCT`, aliases, `*` |
+| `RETURN` | with `DISTINCT`, aliases, `*`. A column without `AS` is named by the expression as written: `RETURN toString(1.0e17), 'a', 1 + 2` gives the columns `toString(1.0e17)`, `'a'`, `1 + 2` (before 2026-12-16 they were rebuilt from the parsed expression: `toString(100000000000000000)`, `"a"`, `expr`) |
 | `ORDER BY` | ascending/descending. After `RETURN` or `WITH` it reads a projected name as the projected value, also when a variable bound before has that name (`RETURN n.name AS n ORDER BY n` sorts on the name), and in any expression (`ORDER BY y + 1`); other variables bound before stay visible. After `DISTINCT` or an aggregation only what was projected is left — a projected name, or an expression written exactly as one of the items (`RETURN DISTINCT n.name ORDER BY n.name`); anything else is Neo4j's error `In a WITH/RETURN with DISTINCT or an aggregation, it is not possible to access variables declared before the WITH/RETURN: n`. The same on both paths (before 2026-12-16 the read path read a shadowed name as the variable, and `RETURN count(*) ORDER BY n.x` grouped by `n.x`) |
 | `SKIP` / `LIMIT` | expressions allowed |
 | `UNWIND … AS x` | over a list expression |
@@ -514,11 +514,22 @@ helpers gets the CASE forms (same answers, slower) until it is migrated.
 | graph | `id`, `labels`, `type`, `nodes`, `relationships`, `length`, `size` |
 | list | `head`, `last`, `range(start, end[, step])` |
 | string | `toUpper`, `toLower`, `trim`, `substring`, `replace`, `split` |
-| numeric | `abs`, `ceil`, `floor`, `round`, `sqrt`, `rand` |
+| numeric | `abs`, `ceil`, `floor`, `round`, `sqrt`, `sign`, `rand` |
 | conversion | `toString`, `toInteger`, `toFloat` |
 | temporal | `timestamp`, `datetime` |
 | other | `coalesce`, `keys`, `exists` |
 | **vector** | `vector.similarity(a, b)`, `vector.distance(a, b)`, `vector.l2(a, b)`, `genai.vector.encode(text, provider, config)` |
+
+`abs`, `ceil`, `floor`, `round`, `sqrt` and `sign` take a number or null; a
+string (also a numeric one), a boolean, a list, a map or a node is a Cypher type
+error, SQLSTATE 22000 `Cypher type error: cannot apply abs() to string`, as in
+Neo4j. `sign` is an integer, -1, 0 or 1. `toInteger` takes a number, a string
+(null when it is no number) or a boolean (1 or 0); `toFloat` a number or a
+string (null when it is no number, or past the float range: `toFloat('1e400')`
+is null); anything else is the same type error. The same on both paths (before
+2026-12-16 the write path read a numeric string as a number — `abs('-3')` was
+3.0 — and gave null for the rest, while the read path gave null, a PostgreSQL
+error, or for `toFloat('1e400')` a float overflow error; `sign` did not exist).
 
 `vector.similarity` compiles to `1 - (a <=> b)` on a pgvector column, so it uses
 the HNSW index when the query is shaped for it.

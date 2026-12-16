@@ -136,6 +136,19 @@ pub enum ListPredKind {
 pub struct ReturnItem {
     pub expr: Expr,
     pub alias: Option<String>,
+    /// The expression as the query wrote it, for an item without `AS`.
+    pub text: Option<String>,
+}
+
+impl ReturnItem {
+    /// The item's result column name: its alias, else the expression as
+    /// written — `RETURN toString(1.0e17)` names its column
+    /// `toString(1.0e17)`, as Neo4j does (D47; it was rebuilt from the parsed
+    /// expression: `toString(100000000000000000)`, and `expr` for an
+    /// operator).
+    pub fn name(&self) -> String {
+        self.alias.clone().or_else(|| self.text.clone()).unwrap_or_else(|| self.expr.default_alias())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -288,7 +301,7 @@ impl Projection {
     fn order_alias(&self, name: &str) -> Option<&Expr> {
         self.items.iter().find_map(|i| match &i.expr {
             Expr::Star => None,
-            e => (i.alias.clone().unwrap_or_else(|| e.default_alias()) == name).then_some(e),
+            e => (i.name() == name).then_some(e),
         })
     }
 

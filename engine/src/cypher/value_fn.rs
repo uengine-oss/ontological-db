@@ -65,6 +65,11 @@ pub const OP_NEG: i32 = 16;
 pub const OP_ABS: i32 = 32;
 /// `toInteger(x)` of a value typed at run time (D45), as `eval::to_integer`.
 pub const OP_TOINT: i32 = 64;
+/// `toFloat(x)` of a string the compiler cannot parse itself (D47), as the
+/// write path's `eval::to_float`.
+pub const OP_TOFLOAT: i32 = 128;
+/// Every unary code: the right operand is unused.
+const OP_UNARY: i32 = OP_NEG | OP_ABS | OP_TOINT | OP_TOFLOAT;
 
 fn sym(op: i32) -> &'static str {
     match op & 7 {
@@ -646,12 +651,16 @@ unsafe fn scalar_text(j: J) -> Vec<u8> {
 
 /// `-x` (OP_NEG) and `abs(x)` (OP_ABS) of a jsonb value, as jsonb; None
 /// for null. An integer's is exact, i64::MIN's an overflow; past i64 a JSON
-/// number is a float, as in `arith`. `-` of anything else is a type error,
-/// as on the write path; abs of anything else is null, as there (where a
-/// numeric string is still read as a number).
+/// number is a float, as in `arith`. `-` or `abs` of anything else is a type
+/// error, as on the write path (D47: abs of a string was null here and read
+/// as a number there). `toInteger` (OP_TOINT) and `toFloat` (OP_TOFLOAT) as
+/// the write path's.
 unsafe fn unary_json(x: Datum, op: i32) -> Option<Datum> {
     if op & OP_TOINT != 0 {
         return to_integer_json(x);
+    }
+    if op & OP_TOFLOAT != 0 {
+        return to_float_json(x);
     }
     let neg = op & OP_NEG != 0;
     match read(x) {
@@ -667,9 +676,30 @@ unsafe fn unary_json(x: Datum, op: i32) -> Option<Datum> {
             Some(num_jsonb(Num::Float(if neg { -f } else { f.abs() })))
         }
         J::Null => None,
-        other if neg => type_error(&format!("{}: cannot apply unary - to {}", super::eval::TYPE_ERROR, other.kind())),
-        _ => None,
+        // `abs` of a string is no longer read as a number (D47).
+        other => type_error(&format!(
+            "{}: cannot apply {} to {}",
+            super::eval::TYPE_ERROR,
+            if neg { "unary -" } else { "abs()" },
+            other.kind()
+        )),
     }
+}
+
+/// `toFloat(x)` as the write path's `eval::to_float` (D47): a number as a
+/// float, a string parsed, null for a string that is no number or a float
+/// with no real value; a boolean, list or map a type error.
+unsafe fn to_float_json(x: Datum) -> Option<Datum> {
+    let f = match read(x) {
+        J::Num(n, _) => to_f64(n),
+        J::Str(p, n) => {
+            let s = std::str::from_utf8(std::slice::from_raw_parts(p, n)).unwrap_or("").trim();
+            s.parse::<f64>().ok()?
+        }
+        J::Null => return None,
+        other => type_error(&format!("{}: cannot apply toFloat() to {}", super::eval::TYPE_ERROR, other.kind())),
+    };
+    f.is_finite().then(|| num_jsonb(Num::Float(f)))
 }
 
 /// `toInteger(x)` as the write path's `eval::to_integer`: an integer as
@@ -686,7 +716,10 @@ unsafe fn to_integer_json(x: Datum) -> Option<Datum> {
             }
             s.parse::<f64>().ok()?
         }
-        _ => return None,
+        // 1 or 0, as in Neo4j; a list or map a type error (D47).
+        J::Bool(b) => return Some(numeric_jsonb(Datum::from(pg_sys::int64_to_numeric(b as i64)))),
+        J::Null => return None,
+        other => type_error(&format!("{}: cannot apply toInteger() to {}", super::eval::TYPE_ERROR, other.kind())),
     };
     if f.is_nan() {
         return None;
@@ -700,7 +733,7 @@ unsafe fn to_integer_json(x: Datum) -> Option<Datum> {
 
 /// `l op r` over two jsonb values, as jsonb; None for null.
 unsafe fn arith_json(l: Datum, r: Datum, op: i32) -> Option<Datum> {
-    if op & (OP_NEG | OP_ABS | OP_TOINT) != 0 {
+    if op & OP_UNARY != 0 {
         return unary_json(l, op);
     }
     let (a, b) = (read(l), read(r));

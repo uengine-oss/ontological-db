@@ -655,6 +655,13 @@ fn to_integer(v: &Value) -> Result<Value, String> {
     if let Some(i) = v.as_i64() {
         return Ok(json!(i));
     }
+    // A boolean is 1 or 0 and a list, a map, a node a type error, as in
+    // Neo4j (D47: null here, an SQL error on the read path).
+    match v {
+        Value::Bool(b) => return Ok(json!(*b as i64)),
+        Value::Array(_) | Value::Object(_) => return Err(num_fn_error("toInteger()", v)),
+        _ => {}
+    }
     if let Value::String(s) = v {
         if let Ok(i) = s.trim().parse::<i64>() {
             return Ok(json!(i));
@@ -669,6 +676,37 @@ fn to_integer(v: &Value) -> Result<Value, String> {
     Ok(json!(t as i64))
 }
 
+/// The type error of a numeric function given what it does not take (D47):
+/// the same words on the read path (`og__arith`).
+pub fn num_fn_error(f: &str, v: &Value) -> String {
+    format!("{TYPE_ERROR}: cannot apply {f} to {}", kind(v))
+}
+
+/// The argument of `abs`, `ceil`, `floor`, `round`, `sqrt`, `sign`: a
+/// number, or null for null. Anything else — a numeric string included — is
+/// a type error, as in Neo4j (D47: a string was read as a number here and was
+/// null or an SQL error on the read path).
+fn number_arg(f: &str, v: &Value) -> Result<Option<f64>, String> {
+    match v {
+        Value::Null => Ok(None),
+        Value::Number(n) => Ok(n.as_f64()),
+        _ => Err(num_fn_error(f, v)),
+    }
+}
+
+/// `toFloat(v)`: a number as a float, a string parsed (null when it is no
+/// number); a float with no real value — `'1e400'`, `'NaN'` — is null, as
+/// every float result is (D45). A boolean, list, map or node is a type
+/// error, as in Neo4j (D47).
+fn to_float(v: &Value) -> Result<Value, String> {
+    match v {
+        Value::Null => Ok(Value::Null),
+        Value::Number(n) => Ok(n.as_f64().map(|f| json!(f)).unwrap_or(Value::Null)),
+        Value::String(s) => Ok(s.trim().parse::<f64>().ok().filter(|f| f.is_finite()).map(|f| json!(f)).unwrap_or(Value::Null)),
+        _ => Err(num_fn_error("toFloat()", v)),
+    }
+}
+
 fn func(name: &str, a: &[Value]) -> Result<Value, String> {
     Ok(match name.to_ascii_lowercase().as_str() {
         "toupper" | "upper" => json!(as_str(&a[0]).to_uppercase()),
@@ -676,7 +714,7 @@ fn func(name: &str, a: &[Value]) -> Result<Value, String> {
         "trim" => json!(as_str(&a[0]).trim()),
         "tostring" => json!(as_str(&a[0])),
         "tointeger" => to_integer(&a[0])?,
-        "tofloat" => num(&a[0]).map(|f| json!(f)).unwrap_or(Value::Null),
+        "tofloat" => to_float(&a[0])?,
         "coalesce" => a.iter().find(|v| !v.is_null()).cloned().unwrap_or(Value::Null),
         "size" | "length" => match &a[0] {
             Value::Array(xs) => json!(xs.len()),
@@ -686,14 +724,19 @@ fn func(name: &str, a: &[Value]) -> Result<Value, String> {
         // An integer's is an integer, as the read path's abs(int8) (E45).
         "abs" => match a[0].as_i64() {
             Some(i) if !a[0].is_f64() => json!(i.checked_abs().ok_or_else(|| int_overflow("abs()"))?),
-            _ => num(&a[0]).map(|f| json!(f.abs())).unwrap_or(Value::Null),
+            _ => number_arg("abs()", &a[0])?.map(|f| json!(f.abs())).unwrap_or(Value::Null),
         },
         // Floats, as on the read path; round halves away from zero there too
         // (numeric round) (E45: these were null after a write clause).
-        "round" => num(&a[0]).map(|f| json!(f.round())).unwrap_or(Value::Null),
-        "ceil" => num(&a[0]).map(|f| json!(f.ceil())).unwrap_or(Value::Null),
-        "floor" => num(&a[0]).map(|f| json!(f.floor())).unwrap_or(Value::Null),
-        "sqrt" => num(&a[0]).filter(|f| *f >= 0.0).map(|f| json!(f.sqrt())).unwrap_or(Value::Null),
+        "round" => number_arg("round()", &a[0])?.map(|f| json!(f.round())).unwrap_or(Value::Null),
+        "ceil" => number_arg("ceil()", &a[0])?.map(|f| json!(f.ceil())).unwrap_or(Value::Null),
+        "floor" => number_arg("floor()", &a[0])?.map(|f| json!(f.floor())).unwrap_or(Value::Null),
+        "sqrt" => number_arg("sqrt()", &a[0])?.filter(|f| *f >= 0.0).map(|f| json!(f.sqrt())).unwrap_or(Value::Null),
+        // An integer, -1, 0 or 1, as in Neo4j (D47: unknown here and on the
+        // read path).
+        "sign" => number_arg("sign()", &a[0])?
+            .map(|f| json!(if f > 0.0 { 1 } else if f < 0.0 { -1 } else { 0 }))
+            .unwrap_or(Value::Null),
         // `xs[i]` (negative from the end) and `m[k]`, `head`, `last`: what the
         // read path answers, so a RETURN after a write can use them (D38).
         "element_at" => match (&a[0], a.get(1)) {
