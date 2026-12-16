@@ -27,10 +27,10 @@ pub fn eval(e: &Expr, env: &Env, params: &Value) -> Result<Value, String> {
             }
             other => other.cloned().unwrap_or(Value::Null),
         },
-        Expr::Prop(base, p) => {
-            let b = eval(base, env, params)?;
-            b.get(p).cloned().unwrap_or(Value::Null)
-        }
+        // A key of a map, node or relationship (all objects here); of null,
+        // null. Of anything else a type error, as in Neo4j and on the read
+        // path (D48) — this was null.
+        Expr::Prop(base, p) => prop_of(eval(base, env, params)?, p)?,
         Expr::List(xs) => {
             Value::Array(xs.iter().map(|x| eval(x, env, params)).collect::<Result<_, _>>()?)
         }
@@ -257,6 +257,22 @@ fn kind(v: &Value) -> &'static str {
         Value::Array(_) => "array",
         Value::Object(_) => "object",
     }
+}
+
+/// `v.p`: a key of a map, node or relationship (all objects here); of null,
+/// null; of anything else a type error (D48).
+fn prop_of(v: Value, p: &str) -> Result<Value, String> {
+    match v {
+        Value::Object(mut o) => Ok(o.remove(p).unwrap_or(Value::Null)),
+        Value::Null => Ok(Value::Null),
+        other => Err(prop_type_error(p, kind(&other))),
+    }
+}
+
+/// `x.p` on a value that has no properties (D48). The read path writes the
+/// same text in SQL (`compile.rs`, `prop_of_value`).
+pub fn prop_type_error(p: &str, kind: &str) -> String {
+    format!("{TYPE_ERROR}: cannot read property '{p}' of a value of type {kind} (expected a map, node or relationship)")
 }
 
 fn type_error(op: BinOp, a: &Value, b: &Value) -> String {
@@ -850,6 +866,21 @@ mod tests {
         // float overflow is null, underflow 0.0
         assert_eq!(b(BinOp::Mul, json!(1e308), json!(10)), Value::Null);
         assert_eq!(b(BinOp::Mul, json!(1e-308), json!(1e-308)).to_string(), "0.0");
+    }
+
+    #[test]
+    fn property_of_a_non_map_is_a_type_error() {
+        let p = |v: Value| prop_of(v, "k");
+        assert_eq!(p(json!({"k": 1})), Ok(json!(1)));
+        assert_eq!(p(json!({"j": 1})), Ok(Value::Null));
+        assert_eq!(p(Value::Null), Ok(Value::Null));
+        for v in [json!("s"), json!(1), json!(1.5), json!(true), json!([{"k": 1}])] {
+            assert!(p(v).unwrap_err().starts_with(TYPE_ERROR));
+        }
+        assert_eq!(
+            p(json!("s")).unwrap_err(),
+            "Cypher type error: cannot read property 'k' of a value of type string (expected a map, node or relationship)"
+        );
     }
 
     #[test]

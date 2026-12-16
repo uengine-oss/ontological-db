@@ -112,5 +112,52 @@ SELECT pg_temp.expect('SET n:D, several', pg_temp.q('ml', 'MATCH (n:A {k: 1}) SE
     'ERR XX000 cannot add label ''D'' to this node of type ''A'': nodes with both labels are of the types C, XY, XY2, and a node''s type is part of its identifier here, so it cannot change after creation. To give a node both labels, create it with them, e.g. (:C). To rename a class, write `REMOVE n:Old SET n:New` — that is applied to the type.');
 -- A chain is unchanged: the most specific label.
 SELECT pg_temp.expect('chain', pg_temp.q('ml', 'CREATE (n:A:B {k: 30}) RETURN labels(n)[-1] AS l'), '{"l": "B"}');
+-- ===========================================================================
+-- 2. Property access on a value that is not a map.
+--    Before: `x.p` of a string, number, boolean or list was null on both
+--    paths (`RETURN n.name AS n ORDER BY n.x` sorted by nothing).
+--    Now: a type error (22000), as in Neo4j; of null null, of a map its key,
+--    of a node or relationship its property — RETURN, WHERE, ORDER BY, WITH.
+SELECT og_create_graph('pa');
+SELECT og_cypher('pa', $$CREATE (:T {name: 'a', x: 1, l: [1, 2], b: true, m: 'x'}), (:T {name: 'b', x: 2}) RETURN 1$$);
+SELECT pg_temp.both('pa', 'MATCH (n:T)', 'n', 'ORDER BY a projected string', 'RETURN n.name AS n ORDER BY n.x',
+    'ERR 22000 Cypher type error: cannot read property ''x'' of a value of type string (expected a map, node or relationship)');
+SELECT pg_temp.both('pa', 'MATCH (n:T)', 'n', 'WITH a string', 'WITH n.name AS s RETURN s.x AS v',
+    'ERR 22000 Cypher type error: cannot read property ''x'' of a value of type string (expected a map, node or relationship)');
+SELECT pg_temp.both('pa', 'MATCH (n:T)', 'n', 'WHERE on a number', 'WITH n.x AS s WHERE s.y = 1 RETURN s',
+    'ERR 22000 Cypher type error: cannot read property ''y'' of a value of type number (expected a map, node or relationship)');
+SELECT pg_temp.both('pa', 'MATCH (n:T {name: ''a''})', 'n', 'a list', 'WITH n.l AS s RETURN s.y AS v',
+    'ERR 22000 Cypher type error: cannot read property ''y'' of a value of type array (expected a map, node or relationship)');
+SELECT pg_temp.both('pa', 'MATCH (n:T {name: ''a''})', 'n', 'a boolean', 'WITH n.b AS s RETURN s.y AS v',
+    'ERR 22000 Cypher type error: cannot read property ''y'' of a value of type boolean (expected a map, node or relationship)');
+SELECT pg_temp.both('pa', 'MATCH (n:T {name: ''a''})', 'n', 'a property of a property', 'RETURN n.m.y AS v',
+    'ERR 22000 Cypher type error: cannot read property ''y'' of a value of type string (expected a map, node or relationship)');
+SELECT pg_temp.both('pa', 'MATCH (n:T)', 'n', 'UNWIND a number', 'UNWIND [1] AS s RETURN s.k AS v',
+    'ERR 22000 Cypher type error: cannot read property ''k'' of a value of type number (expected a map, node or relationship)');
+SELECT pg_temp.both('pa', 'MATCH (n:T {name: ''b''})', 'n', 'null, a map, a missing key',
+    'UNWIND [null, {k: 1}, {j: 2}] AS s RETURN s.k AS v', '{"v": null} {"v": 1} {"v": null}');
+SELECT pg_temp.both('pa', 'MATCH (n:T)', 'n', 'a missing property is null', 'WITH n.zz AS s RETURN s.y AS v', '{"v": null} {"v": null}');
+SELECT pg_temp.both('pa', 'MATCH (n:T)', 'n', 'a node through WITH', 'WITH n AS s RETURN s.name AS v ORDER BY v',
+    '{"v": "a"} {"v": "b"}');
+SELECT pg_temp.both('pa', 'MATCH (n:T)', 'n', 'a node in a list', 'WITH collect(n) AS s RETURN s[0].x + s[1].x AS v',
+    '{"v": 3}');
+SELECT pg_temp.both('pa', 'MATCH (n:T {name: ''a''})', 'n', 'a map through WITH', 'WITH {a: {b: n.x}} AS s RETURN s.a.b AS v',
+    '{"v": 1}');
+SELECT pg_temp.both('pa', 'MATCH (n:T)', 'n', 'ORDER BY a node', 'WITH n AS m RETURN m.name AS v ORDER BY m.x DESC',
+    '{"v": "b"} {"v": "a"}');
+SELECT pg_temp.expect('a parameter', pg_temp.q('pa', 'RETURN $p.k AS v', '{"p": 3}'),
+    'ERR 22000 Cypher type error: cannot read property ''k'' of a value of type number (expected a map, node or relationship)');
+SELECT pg_temp.expect('a map parameter', pg_temp.q('pa', 'RETURN $p.k AS v', '{"p": {"k": 3}}'), '{"v": 3}');
+SELECT pg_temp.expect('a constant', pg_temp.q('pa', 'RETURN ''abc''.x AS v'),
+    'ERR 22000 Cypher type error: cannot read property ''x'' of a value of type string (expected a map, node or relationship)');
+-- Compiled SQL for a node's property and a map literal's key is unchanged.
+DO $$ BEGIN
+    IF og_cypher_sql('pa', 'MATCH (n:T) RETURN n.name AS v, {a: 1}.a AS w') ~ 'og__type_error|jsonb_typeof' THEN
+        RAISE EXCEPTION 'a node property is checked: %', og_cypher_sql('pa', 'MATCH (n:T) RETURN n.name AS v, {a: 1}.a AS w');
+    END IF;
+    IF og_cypher_sql('pa', 'MATCH (n:T) WITH n RETURN n.name AS v') ~ 'og__type_error|jsonb_typeof' THEN
+        RAISE EXCEPTION 'a carried node property is checked: %', og_cypher_sql('pa', 'MATCH (n:T) WITH n RETURN n.name AS v');
+    END IF;
+END $$;
 
 \echo OG_TEST_END

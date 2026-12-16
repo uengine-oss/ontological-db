@@ -499,6 +499,7 @@ $$);
 | 등록되지 않은 프로시저 | `procedure '<p>' is not available. supported: …` | [compat/procs.rs:154](../../engine/src/compat/procs.rs#L154) |
 | 한 체인에 없고 아래 타입도 없는 라벨 조합으로 `CREATE`·`MERGE` | `no node can carry the labels (:A:B) at once — …` | [catalog/types.rs](../../engine/src/catalog/types.rs) |
 | 아래 타입이 여럿인 라벨 조합으로 `CREATE`·`MERGE` | `the labels (:A:B) are carried by nodes of several types (…) — name the one to create` | [catalog/types.rs](../../engine/src/catalog/types.rs) |
+| 문자열·숫자·불리언·목록의 속성 읽기 (`'a'.x`) | `Cypher type error: cannot read property 'x' of a value of type string …` (22000) | [cypher/eval.rs](../../engine/src/cypher/eval.rs), [compile.rs](../../engine/src/cypher/compile.rs) |
 
 ### 4.4 ⚠️ 존재하지 않는 라벨 — 오류가 아니라 **NOTICE**
 

@@ -3579,15 +3579,19 @@ impl Compiler {
                     Some(Bind::Rel { id_expr, .. }) => {
                         return Ok(self.edge_prop_json(&id_expr, prop))
                     }
-                    Some(Bind::Scalar { sql }) => {
+                    Some(Bind::Scalar { sql }) if self.known_object(&sql) => {
                         return Ok(format!("(({sql}) -> {})", sql_str(prop)))
                     }
+                    Some(Bind::Scalar { sql }) => return Ok(self.prop_of_value(&sql, prop, Some("jsonb"))),
                     _ => {}
                 }
             } else {
                 // `{v: 1}.v`, `m.a.b`, `$m.v` (D45).
                 let doc = self.as_json(base)?;
-                return Ok(format!("(({doc}) -> {})", sql_str(prop)));
+                if matches!(&**base, Expr::Map(_)) {
+                    return Ok(format!("(({doc}) -> {})", sql_str(prop)));
+                }
+                return Ok(self.prop_of_value(&format!("({doc})"), prop, Some("jsonb")));
             }
         }
         self.expr(e, None)
@@ -4071,7 +4075,10 @@ impl Compiler {
                 // an error, and the write path answered).
                 let Expr::Var(v) = &**base else {
                     let doc = self.as_json(base)?;
-                    return Ok(json_key(&doc, p, hint));
+                    if matches!(&**base, Expr::Map(_)) {
+                        return Ok(json_key(&doc, p, hint));
+                    }
+                    return Ok(self.prop_of_value(&doc, p, hint));
                 };
                 match self.binds.get(v).cloned() {
                     Some(Bind::Node { alias, tid }) => self.prop_sql(&alias, tid, p).0,
@@ -4087,7 +4094,10 @@ impl Compiler {
                         Some(_) => json_key_of(&self.edge_prop_json(&id_expr, p), hint),
                         None => json_key(&format!("og_edge_json({id_expr})"), p, hint),
                     },
-                    Some(Bind::Scalar { sql }) => json_key(&sql, p, hint),
+                    // A node this statement carried is a node; any other
+                    // value's type is known only at run time (D48).
+                    Some(Bind::Scalar { sql }) if self.known_object(&sql) => json_key(&sql, p, hint),
+                    Some(Bind::Scalar { sql }) => self.prop_of_value(&sql, p, hint),
                     Some(Bind::Path { .. }) => {
                         return Err(format!("'{v}' is a path; use length({v}) or nodes({v})"))
                     }
@@ -5314,6 +5324,33 @@ impl Compiler {
             format!("og__type_error({msg})")
         } else {
             format!("((({msg}))::int)::text")
+        }
+    }
+
+    /// A scalar binding whose property is read as it always was: a node this
+    /// statement carried, or a procedure's column (not a jsonb value).
+    fn known_object(&self, sql: &str) -> bool {
+        self.carried_nodes.contains(sql) || matches!(self.sql_typed_scalars.get(sql), Some(None))
+    }
+
+    /// Key `p` of `doc`, a jsonb value whose JSON type is known only at run
+    /// time (D48): of a map, node or relationship (an object) the key, of null
+    /// null, of anything else the Cypher type error the write path raises
+    /// (`eval::prop_type_error`). Was null for every non-object. The type is
+    /// tested only when the key reads null, so a found key costs what it did.
+    fn prop_of_value(&self, doc: &str, p: &str, hint: Option<&str>) -> String {
+        let read = json_key(doc, p, hint);
+        let msg = format!(
+            "{} || jsonb_typeof({doc}) || ' (expected a map, node or relationship)'",
+            sql_str(&format!("{}: cannot read property '{p}' of a value of type ", super::eval::TYPE_ERROR))
+        );
+        let check = format!(
+            "CASE WHEN coalesce(jsonb_typeof({doc}), 'object') IN ('object', 'null') THEN NULL ELSE {} END",
+            self.raise_type_error(&msg)
+        );
+        match hint {
+            Some("text") | None => format!("coalesce({read}, {check})"),
+            Some(t) => format!("coalesce({read}, ({check})::{t})"),
         }
     }
 

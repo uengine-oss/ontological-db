@@ -434,7 +434,15 @@ one jsonb constant; `x IN [constants]` against a declared property is SQL's
 A key of any map reads with `.`: `{v: 1}.v`, `m.a.b`, `$m.v`, `[{v: 1}][0].v`;
 a missing key is null. (Before 2026-12-15 only a variable's key read on the read
 path — the others failed with "property access is only supported on pattern
-variables" — while the write path answered.)
+variables" — while the write path answered.) `x.k` of null is null; of a string,
+number, boolean or list it is a Cypher type error, SQLSTATE 22000 `Cypher type
+error: cannot read property 'k' of a value of type string (expected a map, node
+or relationship)`, as in Neo4j — in `RETURN`, `WHERE`, `ORDER BY` and `WITH`,
+on both paths (before 2026-12-16 it was null, so `RETURN n.name AS n ORDER BY
+n.x` sorted by nothing). A property of a node or relationship compiles as
+before; a value whose type is known only when the query runs (an `UNWIND` or
+`WITH` variable, a parameter, a key of a key) has its type tested only when the
+key reads null.
 
 Comparisons follow Cypher's value equality whether or not the property has a
 declared column. A property without one — on an unlabelled node (`(m {x: 1})`,
