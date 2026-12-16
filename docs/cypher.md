@@ -279,8 +279,12 @@ the lookup runs through a plan kept for the connection. A key is a parameter
 where it compares exactly as the literal did — a whole number against an
 integer, numeric or float8 property, a float against a number property, a
 string against a string or date/time property, a boolean against a boolean
-one; against an undeclared property (or a kind that never matches) the value
-is written into the lookup for that row, as before. A label or property
+one, and any of these against a property not declared on the type (kept in
+`__ext`, compared as JSON values; since 2026-12-16, D48 — before, that lookup
+was compiled for every row: 2,000 such `MERGE`s by a role that may not
+declare properties, half of them new, 0.50 s, before 0.87 s; each still scans
+the type's `__ext`); against a kind that never matches the value is written
+into the lookup for that row, as before. A label or property
 column an earlier row of the statement creates or promotes is seen by the next
 row's lookup, as is one another session commits meanwhile. What a `MERGE`
 creates and nothing reads afterwards (`ON CREATE SET n.c = 1` writes, it does
@@ -292,6 +296,28 @@ key each row still scans the type's table (20,000 rows over 20,000 nodes:
 once are not serialised by `MERGE` itself: without a uniqueness constraint a
 key both looked up before either created it is created twice; with one, the
 later session fails on the constraint.
+
+**Created elements read back** (since 2026-12-16, D48). A node or relationship
+a `CREATE` or `MERGE` creates row by row and a later clause reads is not read
+back from its table where what was written is exactly what the read gives: a
+table of this engine with no trigger, rule, column default, identity,
+generated or domain-typed column, no row-level security applying to the role
+(for a relationship, nor on `og_edge`) and `SELECT` on it, and every written
+value one its column returns unchanged — an integer in an integer column, a
+string in a text column, a boolean, a number in a float column (as the float
+it reads as), anything kept in `__ext`. Otherwise, when only the final
+`RETURN` reads the variable and every write clause is a `CREATE`, `SET` or
+`REMOVE`, the elements of all rows are read back in one statement per type at
+the end (before a schema change the statement makes, such as a column a later
+row promotes, what is pending is read first), and the row's own `SET` and
+`REMOVE` are laid over what was read, as before; anything else is read back
+row by row as before. `SET og.read_back_created = on` reads every one back
+row by row, as before (for comparing). `id(x)`, `elementId(x)`, `labels(x)`
+and, for a relationship, `type(x)` do not count as reading `x`: they need
+only what the write already has. 2,000 `CREATE (a)-[w:W]->(b) SET w.k = 1
+RETURN w` take 0.14 s, about as long as without `RETURN w` (before: 0.17 s);
+2,000 nodes read at the end (a date column) 0.064 s against 0.048 s unread
+(before: 0.076 s).
 
 **Bulk creation.** `UNWIND $rows AS r CREATE (n:L {…})` and
 `UNWIND $rows AS r MATCH (a …), (b …) CREATE (a)-[:T {…}]->(b)` are written

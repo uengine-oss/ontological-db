@@ -565,6 +565,11 @@ fn reconcile_props(type_id: i32, payloads: &[&Value], existing: &[(String, Strin
         }
     }
 
+    // Elements the running Cypher statement put off reading are read as they
+    // are before the change (D48).
+    if !steps.is_empty() {
+        crate::cypher::read_later_now();
+    }
     let mut changed = true;
     let mut retyped: Vec<String> = Vec::new();
     for step in steps {
@@ -1426,6 +1431,181 @@ struct StatementAnswers {
     write_ok: std::collections::HashSet<(i32, u8, Vec<String>, u32)>,
     /// (graph, label set) -> the type an existing label chain resolves to.
     chain: std::collections::HashMap<(i32, Vec<String>), i32>,
+    /// (type, role) -> how its rows read back, when that is known from a
+    /// write alone ([`written_element`], D48).
+    echo: std::collections::HashMap<(i32, u32), Option<std::rc::Rc<Echo>>>,
+}
+
+/// What reading a row of one type back gives, as far as a write decides it
+/// (D48): the type's name and, per declared property, how its column gives
+/// back a value written to it.
+struct Echo {
+    name: String,
+    /// property -> 'i' (an integer column), 'f' (float8), 's' (text,
+    /// varchar), 'b' (bool), 'x' (any other: a value written there is
+    /// read back as the column's type makes it, not as written).
+    cols: std::collections::HashMap<String, char>,
+}
+
+/// The element a CREATE has just written, as reading it back by its id
+/// (`og_node_json` / `og_edge_json`, the write path's `element_value`) would
+/// give it — built from what was written, without the read (D48: about
+/// 20 µs a row, an SPI execution that must see the statement's own write).
+///
+/// Only where the two are equal by construction, else None and the caller
+/// reads:
+/// * the table is a plain table of this engine (`og_data.n_`/`a_`/`e_`) with
+///   no trigger of its own, no rule, no column default, identity, generated
+///   column or column of a domain type — nothing but the written values
+///   lands in the row;
+/// * no row-level security applies to the caller on it (nor, for a
+///   relationship, on `og_edge`, which decides whether one is shown), and the
+///   caller may SELECT from it: the read would see the row;
+/// * every written value is one its column gives back unchanged — an
+///   integer in an integer column, a string in text, a boolean in bool, a
+///   number in float8 (as the float the read prints; a fraction, or a whole
+///   number from 1e15 on, only while `extra_float_digits` keeps float8 text
+///   exact) — or is kept in `__ext`, where it is read back as written (a
+///   null there too). A null in a declared column is no property.
+///
+/// Called after the INSERT, so the columns are the ones a write-time
+/// promotion of this very write declared. Only inside a statement scope:
+/// what is kept per type is forgotten when the schema changes.
+pub fn written_element(tid: i32, id: i64, ends: Option<(i64, i64)>, props: &Value) -> Option<Value> {
+    if !scoped() {
+        return None;
+    }
+    let role = unsafe { pg_sys::GetUserId() }.to_u32();
+    let echo = match ANSWERS.with(|a| a.borrow().echo.get(&(tid, role)).cloned()) {
+        Some(e) => e,
+        None => {
+            let e = echo_of(tid, ends.is_some()).map(std::rc::Rc::new);
+            ANSWERS.with(|a| a.borrow_mut().echo.insert((tid, role), e.clone()));
+            e
+        }
+    }?;
+    let exact_floats = unsafe { pg_sys::extra_float_digits } >= 1;
+    let mut m = serde_json::Map::new();
+    for (k, v) in props.as_object()? {
+        let Some(kind) = echo.cols.get(k) else {
+            // Not declared: in `__ext`, as written.
+            m.insert(k.clone(), v.clone());
+            continue;
+        };
+        let x = match (kind, v) {
+            (_, Value::Null) => continue,
+            ('i', Value::Number(n)) if n.is_i64() => v.clone(),
+            ('s', Value::String(_)) | ('b', Value::Bool(_)) => v.clone(),
+            ('f', Value::Number(n)) => {
+                let f = match n.as_i64() {
+                    Some(i) if i.unsigned_abs() <= 1 << 53 => i as f64,
+                    Some(_) => return None,
+                    None if n.is_f64() => n.as_f64()?,
+                    None => return None,
+                };
+                // -0.0 reads back as 0.0.
+                if f == 0.0 && f.is_sign_negative() {
+                    return None;
+                }
+                if !(exact_floats || (f == f.trunc() && f.abs() < 1e15)) {
+                    return None;
+                }
+                serde_json::json!(f)
+            }
+            _ => return None,
+        };
+        m.insert(k.clone(), x);
+    }
+    m.insert("_id".into(), serde_json::json!(id));
+    m.insert("_type".into(), Value::String(echo.name.clone()));
+    if let Some((src, dst)) = ends {
+        m.insert("_src".into(), serde_json::json!(src));
+        m.insert("_dst".into(), serde_json::json!(dst));
+    }
+    Some(Value::Object(m))
+}
+
+/// [`Echo`] of type `tid` for the calling role, or None where a write does
+/// not decide what the read gives (see [`written_element`]). From the
+/// relation cache, which DDL on the table invalidates; the catalog only for
+/// the table's and the properties' names.
+fn echo_of(tid: i32, edge: bool) -> Option<Echo> {
+    let table = storage_table_of(tid)?;
+    let ours = if edge { table.starts_with("og_data.e_") } else { table.starts_with("og_data.n_") || table.starts_with("og_data.a_") };
+    if !ours {
+        return None;
+    }
+    let (oid, edge_oid) = crate::spiu::with_kept(
+        "SELECT to_regclass($1)::oid, 'og_data.og_edge'::regclass::oid",
+        &[table.as_str().into()],
+        false,
+        |mut t| match t.next() {
+            Some(r) => Ok((r.get::<pg_sys::Oid>(1)?, r.get::<pg_sys::Oid>(2)?)),
+            None => Ok((None, None)),
+        },
+    )
+    .ok()?;
+    let (oid, edge_oid) = (oid?, edge_oid?);
+    let name = types::try_type_name(tid)?;
+    let visible = |rel: pg_sys::Oid| unsafe {
+        pg_sys::check_enable_rls(rel, pg_sys::InvalidOid, false) as u32 != pg_sys::CheckEnableRlsResult::RLS_ENABLED
+            && pg_sys::pg_class_aclcheck(rel, pg_sys::GetUserId(), pg_sys::ACL_SELECT as pg_sys::AclMode)
+                == pg_sys::AclResult::ACLCHECK_OK
+    };
+    if !visible(oid) || (edge && !visible(edge_oid)) {
+        return None;
+    }
+    // Column -> type of every column the table has, if nothing but the
+    // written values can land in a row.
+    let columns: Vec<(String, pg_sys::Oid)> = unsafe {
+        let rel = pg_sys::RelationIdGetRelation(oid);
+        if rel.is_null() {
+            return None;
+        }
+        let plain = (|| {
+            if (*(*rel).rd_rel).relkind as u8 != pg_sys::RELKIND_RELATION || !(*rel).rd_rules.is_null() {
+                return None;
+            }
+            let trig = (*rel).trigdesc;
+            if !trig.is_null() {
+                let all = std::slice::from_raw_parts((*trig).triggers, (*trig).numtriggers as usize);
+                if all.iter().any(|t| !t.tgisinternal) {
+                    return None;
+                }
+            }
+            let td = (*rel).rd_att;
+            let constr = (*td).constr;
+            if !constr.is_null() && ((*constr).num_defval > 0 || (*constr).has_generated_stored) {
+                return None;
+            }
+            let mut cols = Vec::new();
+            for a in (*td).attrs.as_slice((*td).natts as usize) {
+                if a.attisdropped {
+                    continue;
+                }
+                if a.attidentity != 0 || a.attgenerated != 0 || pg_sys::get_typtype(a.atttypid) as u8 == pg_sys::TYPTYPE_DOMAIN {
+                    return None;
+                }
+                let n = std::ffi::CStr::from_ptr(a.attname.data.as_ptr()).to_string_lossy().into_owned();
+                cols.push((n, a.atttypid));
+            }
+            Some(cols)
+        })();
+        pg_sys::RelationClose(rel);
+        plain?
+    };
+    let mut cols = std::collections::HashMap::new();
+    for (prop, col, _) in property_rows(tid).iter() {
+        let kind = match columns.iter().find(|(c, _)| c == col).map(|(_, t)| *t) {
+            Some(pg_sys::INT2OID | pg_sys::INT4OID | pg_sys::INT8OID) => 'i',
+            Some(pg_sys::FLOAT8OID) => 'f',
+            Some(pg_sys::TEXTOID | pg_sys::VARCHAROID) => 's',
+            Some(pg_sys::BOOLOID) => 'b',
+            _ => 'x',
+        };
+        cols.insert(prop.clone(), kind);
+    }
+    Some(Echo { name, cols })
 }
 
 /// Is a statement scope open for the statement running now?

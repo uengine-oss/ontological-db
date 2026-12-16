@@ -660,6 +660,29 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
             _ => Vec::new(),
         })
         .collect();
+    // Per CREATE clause: the variables it creates that only the final
+    // RETURN reads, when every write clause is a CREATE, SET or REMOVE (D48).
+    // A row's element is then read back with every other row's, in one
+    // statement at the end (`Later`), where it is not known from the write.
+    let later_ok = !renamed
+        && matches!(write_clauses.last(), Some(Clause::Return(_)))
+        && write_clauses[..write_clauses.len() - 1]
+            .iter()
+            .all(|c| matches!(c, Clause::Create(_) | Clause::Set(_) | Clause::Remove(_)))
+        && !read_back_forced();
+    let later: Vec<Vec<String>> = write_clauses
+        .iter()
+        .enumerate()
+        .map(|(i, c)| match c {
+            Clause::Create(pats) if later_ok => created_unread(pats, &write_clauses[i + 1..write_clauses.len() - 1])
+                .into_iter()
+                .filter(|v| !unread[i].contains(v))
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    let holding = later.iter().any(|v| !v.is_empty());
+    let _frame = holding.then(Later::frame);
     let mut rows = envs;
     let mut start = 0;
     loop {
@@ -696,7 +719,7 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
                 match clause {
                     Clause::Create(pats) => {
                         for p in pats {
-                            create_pattern(graph, gid, p, &mut env, params, &unread[ci]);
+                            create_pattern(graph, gid, p, &mut env, params, &unread[ci], &later[ci]);
                         }
                     }
                     Clause::Merge { pattern, on_create, on_match } => {
@@ -767,6 +790,8 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
                         }
                         env = next;
                     }
+                    // Held until the elements read later are in (below).
+                    Clause::Return(_) if holding => {}
                     Clause::Return(_) => {
                         if let Some(r) = returned.as_mut() {
                             if let Err(e) = r.push(&env, params) {
@@ -782,6 +807,22 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
             kept.push(env);
         }
         if end == write_clauses.len() {
+            if holding {
+                let read = Later::finish();
+                let vars: Vec<&String> = later.iter().flatten().collect();
+                if let Some(r) = returned.as_mut() {
+                    for mut env in kept {
+                        for v in &vars {
+                            if let Some(b) = env.get_mut(v.as_str()) {
+                                Later::fill(b, &read);
+                            }
+                        }
+                        if let Err(e) = r.push(&env, params) {
+                            value_fn::raise(&e);
+                        }
+                    }
+                }
+            }
             break;
         }
         if reading(&write_clauses[end]) {
@@ -1748,38 +1789,11 @@ fn clauses_read_beyond_set(clauses: &[&Clause], var: &str, rel: bool) -> bool {
 /// binding is then the id alone, as before. Edges, and a type not stored in a
 /// table here, are read per id as before.
 fn bind_bulk(envs: &mut [eval::Env], var: &str, ids: &[i64], full: bool, node_type: Option<i32>) {
-    let values: Vec<Value> = if full {
-        let stored = match node_type {
-            Some(tid) => {
-                compile::stored_node_types_beside(tid).into_iter().map(|(_, t)| t).find(|t| t.tid() == tid)
-            }
-            // Edges of one type, in its table, likewise (D45).
-            None => ids.first().map(|id| crate::id::id_type(*id)).and_then(|tid| {
-                compile::stored_types_beside(tid).into_iter().map(|(_, t)| t).find(|t| t.tid() == tid && t.is_edge())
-            }),
-        };
-        let sql = match &stored {
-            Some(t) => format!(
-                "SELECT (SELECT {} FROM {} WHERE id = u.id{}) \
-                   FROM unnest($1::int8[]) WITH ORDINALITY AS u(id, o) ORDER BY u.o",
-                compile::stored_node_json(t),
-                t.table(),
-                compile::stored_visible(t, "u.id")
-            ),
-            None => {
-                let json_fn = if node_type.is_some() { "og_node_json" } else { "og_edge_json" };
-                format!("SELECT {json_fn}(u.id) FROM unnest($1::int8[]) WITH ORDINALITY AS u(id, o) ORDER BY u.o")
-            }
-        };
-        Spi::connect(|client| {
-            client
-                .select(&sql, None, &[ids.to_vec().into()])
-                .unwrap_or_else(|e| error!("bulk CREATE: could not read back the created rows: {e}"))
-                .map(|r| r.get::<JsonB>(1).ok().flatten().map(|j| j.0).unwrap_or(Value::Null))
-                .collect()
-        })
-    } else {
-        ids.iter().map(|id| json!({ "_id": id })).collect()
+    let values: Vec<Value> = match (full, node_type, ids.first()) {
+        (true, Some(tid), _) => read_back(ids, tid, false),
+        // Edges of one type, in its table, likewise (D45).
+        (true, None, Some(first)) => read_back(ids, crate::id::id_type(*first), true),
+        _ => ids.iter().map(|id| json!({ "_id": id })).collect(),
     };
     for (env, (v, id)) in envs.iter_mut().zip(values.into_iter().zip(ids)) {
         let v = if v.is_null() { json!({ "_id": id }) } else { v };
@@ -1788,8 +1802,18 @@ fn bind_bulk(envs: &mut [eval::Env], var: &str, ids: &[i64], full: bool, node_ty
 }
 
 /// `unread`: variables bound to what was created without reading it back —
-/// see `created_unread`.
-fn create_pattern(graph: &str, gid: i32, p: &Pattern, env: &mut eval::Env, params: &Value, unread: &[String]) {
+/// see `created_unread`; `later`: those read at the end of the statement
+/// where the write does not say what a read gives (`Later`).
+#[allow(clippy::too_many_arguments)]
+fn create_pattern(
+    graph: &str,
+    gid: i32,
+    p: &Pattern,
+    env: &mut eval::Env,
+    params: &Value,
+    unread: &[String],
+    later: &[String],
+) {
     let mut prev: Option<i64> = None;
     let mut pending: Option<&RelPat> = None;
 
@@ -1814,16 +1838,20 @@ fn create_pattern(graph: &str, gid: i32, p: &Pattern, env: &mut eval::Env, param
                         );
                         let label = np.labels.last().map(String::as_str).unwrap_or("");
                         let props = props_json(&np.props, env, params);
+                        let read = np.var.as_ref().filter(|v| !unread.contains(v)).map(|_| props.clone());
                         let id = crate::storage::create_node_inner(gid, tid, label, props);
                         if let Some(v) = &np.var {
-                            let bound = if unread.contains(v) { json!({ "_id": id }) } else { node_json(id, tid) };
+                            let bound = match &read {
+                                None => json!({ "_id": id }),
+                                Some(p) => written_or_read(tid, id, None, p, later.contains(v)),
+                            };
                             env.insert(v.clone(), bound);
                         }
                         id
                     }
                 };
                 if let (Some(src), Some(rel)) = (prev, pending.take()) {
-                    create_rel(graph, gid, rel, src, id, env, params, unread);
+                    create_rel(graph, gid, rel, src, id, env, params, unread, later);
                 }
                 prev = Some(id);
             }
@@ -1833,7 +1861,17 @@ fn create_pattern(graph: &str, gid: i32, p: &Pattern, env: &mut eval::Env, param
 }
 
 #[allow(clippy::too_many_arguments)]
-fn create_rel(graph: &str, gid: i32, rel: &RelPat, a: i64, b: i64, env: &mut eval::Env, params: &Value, unread: &[String]) {
+fn create_rel(
+    graph: &str,
+    gid: i32,
+    rel: &RelPat,
+    a: i64,
+    b: i64,
+    env: &mut eval::Env,
+    params: &Value,
+    unread: &[String],
+    later: &[String],
+) {
     if rel.types.len() != 1 {
         error!("CREATE requires exactly one relationship type");
     }
@@ -1850,15 +1888,220 @@ fn create_rel(graph: &str, gid: i32, rel: &RelPat, a: i64, b: i64, env: &mut eva
         "relation",
     );
     let props = props_json(&rel.props, env, params);
+    let read = rel.var.as_ref().filter(|v| !unread.contains(v)).map(|_| props.clone());
     let eid = crate::storage::create_edge_inner(gid, tid, &rel.types[0], src, dst, props);
     if let Some(v) = &rel.var {
         // `_src` is what tells a relationship from a node (`apply_set`).
-        let bound = if unread.contains(v) {
-            json!({ "_id": eid, "_type": rel.types[0], "_src": src, "_dst": dst })
-        } else {
-            edge_json(eid)
+        let bound = match &read {
+            None => json!({ "_id": eid, "_type": rel.types[0], "_src": src, "_dst": dst }),
+            // What was written, where that is what a read would give (D48).
+            Some(p) => written_or_read(tid, eid, Some((src, dst, &rel.types[0])), p, later.contains(v)),
         };
         env.insert(v.clone(), bound);
+    }
+}
+
+/// A created element's value: what was written where that is what a read
+/// gives (`storage::written_element`, D48), else read back — with `later`,
+/// at the end of the statement (`Later`), bound meanwhile as an unread one
+/// is. `og.read_back_created = on` reads every one back at once, as before
+/// D48 (for comparing the two).
+fn written_or_read(tid: i32, id: i64, ends: Option<(i64, i64, &str)>, props: &Value, later: bool) -> Value {
+    if !read_back_forced() {
+        if let Some(v) = crate::storage::written_element(tid, id, ends.map(|(s, d, _)| (s, d)), props) {
+            return v;
+        }
+    }
+    if later {
+        return Later::add(id, tid, ends);
+    }
+    match ends {
+        None => node_json(id, tid),
+        Some(_) => edge_json(id),
+    }
+}
+
+/// Created elements whose read back is put off to the end of the write
+/// statement (D48): one statement per type for every row, where each row
+/// read its own (about 20 µs a row: an SPI execution that sees the
+/// statement's own writes). Only where nothing but the final RETURN reads
+/// them and nothing but this row's SET and REMOVE writes them — every write
+/// clause a CREATE, SET or REMOVE (`run_write`) — so the table at the end
+/// holds what it held after the row's CREATE, but for those writes, which
+/// the row's binding carries and lays over the read (`fill`). A schema
+/// change the statement makes (a column declared or promoted by a later
+/// row's write, which could change how a row already written reads) reads
+/// what is pending first (`read_now`, from `storage::reconcile_props`).
+///
+/// One frame per write statement running in this backend, innermost last.
+#[derive(Default)]
+struct Later {
+    /// (id, type, is a relationship) not read yet, in order.
+    pending: Vec<(i64, i32, bool)>,
+    /// What was read: the element, or null where the role cannot see it.
+    read: HashMap<i64, Value>,
+}
+
+thread_local! {
+    static LATER: RefCell<Vec<Later>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The frame of one statement, taken off when it ends, also by an error.
+struct LaterFrame;
+
+impl Drop for LaterFrame {
+    fn drop(&mut self) {
+        LATER.with(|l| l.borrow_mut().pop());
+    }
+}
+
+impl Later {
+    fn frame() -> LaterFrame {
+        LATER.with(|l| l.borrow_mut().push(Later::default()));
+        LaterFrame
+    }
+
+    /// Put off reading element `id`; its binding until then, as an unread
+    /// one, marked `_later` (see `see_write`).
+    fn add(id: i64, tid: i32, ends: Option<(i64, i64, &str)>) -> Value {
+        LATER.with(|l| {
+            if let Some(f) = l.borrow_mut().last_mut() {
+                f.pending.push((id, tid, ends.is_some()));
+            }
+        });
+        match ends {
+            None => json!({ "_id": id, "_later": true }),
+            Some((src, dst, ty)) => json!({
+                "_id": id,
+                "_type": ty,
+                "_src": src,
+                "_dst": dst,
+                "_later": true,
+            }),
+        }
+    }
+
+    /// Read every element pending in any frame.
+    fn read_now() {
+        let pending: Vec<(usize, Vec<(i64, i32, bool)>)> = LATER.with(|l| {
+            l.borrow_mut()
+                .iter_mut()
+                .enumerate()
+                .filter(|(_, f)| !f.pending.is_empty())
+                .map(|(i, f)| (i, std::mem::take(&mut f.pending)))
+                .collect()
+        });
+        for (i, p) in pending {
+            // One statement per (type, kind), in the order first met.
+            let mut groups: Vec<((i32, bool), Vec<i64>)> = Vec::new();
+            for (id, tid, edge) in p {
+                match groups.iter_mut().find(|(k, _)| *k == (tid, edge)) {
+                    Some((_, ids)) => ids.push(id),
+                    None => groups.push(((tid, edge), vec![id])),
+                }
+            }
+            let mut got: Vec<(i64, Value)> = Vec::new();
+            for ((tid, edge), ids) in groups {
+                let values = read_back(&ids, tid, edge);
+                got.extend(ids.into_iter().zip(values));
+            }
+            LATER.with(|l| {
+                if let Some(f) = l.borrow_mut().get_mut(i) {
+                    f.read.extend(got);
+                }
+            });
+        }
+    }
+
+    /// Read what is pending and hand back everything read in this
+    /// statement's frame.
+    fn finish() -> HashMap<i64, Value> {
+        Self::read_now();
+        LATER.with(|l| l.borrow_mut().last_mut().map(|f| std::mem::take(&mut f.read)).unwrap_or_default())
+    }
+
+    /// The binding `b` of a variable whose element was read later: as it
+    /// would be had it been read at its CREATE — the element read (or only
+    /// its id, where the role cannot see it) with the properties the row's
+    /// SET and REMOVE wrote since laid over it, a removed one (null) taken
+    /// off.
+    fn fill(b: &mut Value, read: &HashMap<i64, Value>) {
+        if b.get("_later").is_none() {
+            return;
+        }
+        let Some(id) = b.get("_id").and_then(Value::as_i64) else { return };
+        let mut v = match read.get(&id) {
+            Some(Value::Object(m)) => Value::Object(m.clone()),
+            _ => json!({ "_id": id }),
+        };
+        if let (Value::Object(m), Value::Object(w)) = (&mut v, &*b) {
+            for (k, x) in w {
+                if k.starts_with('_') {
+                    continue;
+                }
+                if x.is_null() {
+                    m.remove(k);
+                } else {
+                    m.insert(k.clone(), x.clone());
+                }
+            }
+        }
+        *b = v;
+    }
+}
+
+/// Before the statement changes the schema (`storage::reconcile_props`):
+/// read the elements whose read was put off, as they are before it.
+pub(crate) fn read_later_now() {
+    Later::read_now();
+}
+
+/// Elements `ids`, all of type `tid` (`edge`: relationships), as reading
+/// each back by its id gives it (`og_node_json` / `og_edge_json`, or the
+/// kept statement `node_read::element_value` uses), in one statement;
+/// null where the role cannot see one.
+fn read_back(ids: &[i64], tid: i32, edge: bool) -> Vec<Value> {
+    let stored = if edge {
+        compile::stored_types_beside(tid).into_iter().map(|(_, t)| t).find(|t| t.tid() == tid && t.is_edge())
+    } else {
+        compile::stored_node_types_beside(tid).into_iter().map(|(_, t)| t).find(|t| t.tid() == tid)
+    };
+    let sql = match &stored {
+        Some(t) => format!(
+            "SELECT (SELECT {} FROM {} WHERE id = u.id{}) \
+               FROM unnest($1::int8[]) WITH ORDINALITY AS u(id, o) ORDER BY u.o",
+            compile::stored_node_json(t),
+            t.table(),
+            compile::stored_visible(t, "u.id")
+        ),
+        None => {
+            let json_fn = if edge { "og_edge_json" } else { "og_node_json" };
+            format!("SELECT {json_fn}(u.id) FROM unnest($1::int8[]) WITH ORDINALITY AS u(id, o) ORDER BY u.o")
+        }
+    };
+    Spi::connect(|client| {
+        client
+            .select(&sql, None, &[ids.to_vec().into()])
+            .unwrap_or_else(|e| error!("could not read back the created rows: {e}"))
+            .map(|r| r.get::<JsonB>(1).ok().flatten().map(|j| j.0).unwrap_or(Value::Null))
+            .collect()
+    })
+}
+
+/// `og.read_back_created`: on reads every created element back by its id
+/// (the behaviour before D48); off or unset, the default, does not where the
+/// write itself says what the read would give. Read without SPI: it is asked
+/// for every created row.
+fn read_back_forced() -> bool {
+    let v = unsafe { pg_sys::GetConfigOption(c"og.read_back_created".as_ptr(), true, false) };
+    if v.is_null() {
+        return false;
+    }
+    let s = unsafe { std::ffi::CStr::from_ptr(v) }.to_string_lossy().trim().to_ascii_lowercase();
+    match s.as_str() {
+        "" | "off" | "false" | "0" => false,
+        "on" | "true" | "1" => true,
+        other => error!("og.read_back_created must be 'on' or 'off', got '{other}'"),
     }
 }
 
@@ -1971,7 +2214,7 @@ fn merge_pattern(
         apply_set(on_match, env, params, written);
         return;
     }
-    create_pattern(graph, gid, &frozen, env, params, unread);
+    create_pattern(graph, gid, &frozen, env, params, unread, &[]);
     apply_set(on_create, env, params, written);
 }
 
@@ -2362,8 +2605,11 @@ fn see_write(
             if replace {
                 e.retain(|k, _| k.starts_with('_'));
             }
+            // An element read later keeps a removal as null, to take the
+            // property off what is read (`Later::fill`).
+            let later = e.contains_key("_later");
             for (k, x) in props {
-                if x.is_null() {
+                if x.is_null() && !later {
                     e.remove(k);
                 } else {
                     e.insert(k.clone(), x.clone());
