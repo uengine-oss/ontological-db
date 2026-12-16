@@ -1903,16 +1903,26 @@ impl Compiler {
         // Whether a sort key is computed over a column of the (then fenced)
         // inner SELECT rather than inside it (D41).
         let mut fenced = false;
+        // A projected name read in ORDER BY is the projected value, also when
+        // a variable bound before has that name (D47): `RETURN n.name AS n
+        // ORDER BY n`. In a larger key the name is replaced by its expression.
         for (i, o) in proj.order.iter().enumerate() {
             let mut names_an_aggregate = false;
+            let inlined = match &o.expr {
+                Expr::Var(_) => None,
+                e => proj.order_inlined(e),
+            };
+            let oexpr = inlined.as_ref().unwrap_or(&o.expr);
+            let projected_name = matches!(oexpr, Expr::Var(v)
+                if !self.binds.contains_key(v) || proj.order_inlined(oexpr).is_some());
             // A value typed only at run time sorts on its JSON value: as text
             // `10` came before `9` (D33). Values of different types sort in
             // Cypher's order — lists, strings, booleans, numbers, then null.
-            if !matches!(&o.expr, Expr::Var(v) if !self.binds.contains_key(v))
-                && self.dynamic_operand(&o.expr)
+            if !projected_name
+                && self.dynamic_operand(oexpr)
             {
-                let j = self.as_json(&o.expr)?;
-                if has_agg && !o.expr.is_aggregate() && !group_by.contains(&j) {
+                let j = self.as_json(oexpr)?;
+                if has_agg && !oexpr.is_aggregate() && !group_by.contains(&j) {
                     group_by.push(j.clone());
                 }
                 let dir = if o.desc { " DESC" } else { "" };
@@ -1941,17 +1951,17 @@ impl Compiler {
                 order_by.extend(json_sort_keys(&v).into_iter().map(|k| format!("{k}{dir}")));
                 continue;
             }
-            let sql = match &o.expr {
-                Expr::Var(v) if !self.binds.contains_key(v) => {
+            let sql = match oexpr {
+                Expr::Var(v) if projected_name => {
                     names_an_aggregate = alias_is_agg.get(v).copied().unwrap_or(false);
                     alias_sql
                         .get(v)
                         .cloned()
                         .ok_or_else(|| format!("ORDER BY refers to unknown name '{v}'"))?
                 }
-                _ => self.expr(&o.expr, None)?,
+                _ => self.expr(oexpr, None)?,
             };
-            if has_agg && !o.expr.is_aggregate() && !names_an_aggregate && !group_by.contains(&sql) {
+            if has_agg && !oexpr.is_aggregate() && !names_an_aggregate && !group_by.contains(&sql) {
                 group_by.push(sql.clone());
             }
             order_cols.push(format!("{sql} AS o{i}"));

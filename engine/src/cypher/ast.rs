@@ -276,3 +276,180 @@ impl Expr {
         }
     }
 }
+
+/// `ORDER BY` after a projection (D47). The sort keys are read in the
+/// projection's scope: a projected name means the projected value, also where
+/// it has the name of a variable bound before (`RETURN n.name AS n ORDER BY
+/// n` sorts on the name). Other variables bound before stay visible, except
+/// after DISTINCT or an aggregation, where only what was projected is left —
+/// an expression written as one of the items counts as projected (`RETURN
+/// DISTINCT n.name ORDER BY n.name`), as in Neo4j.
+impl Projection {
+    fn order_alias(&self, name: &str) -> Option<&Expr> {
+        self.items.iter().find_map(|i| match &i.expr {
+            Expr::Star => None,
+            e => (i.alias.clone().unwrap_or_else(|| e.default_alias()) == name).then_some(e),
+        })
+    }
+
+    /// `e` (an ORDER BY key) with each projected name that stands for another
+    /// expression replaced by that expression, so that it can be read against
+    /// the variables bound before the projection. `None` when nothing is
+    /// replaced.
+    pub fn order_inlined(&self, e: &Expr) -> Option<Expr> {
+        let mut changed = false;
+        let out = map_free_vars(e, &mut Vec::new(), &mut |v| match self.order_alias(v) {
+            Some(Expr::Var(w)) if w == v => None,
+            Some(x) => {
+                changed = true;
+                Some(x.clone())
+            }
+            None => None,
+        });
+        changed.then_some(out)
+    }
+
+    /// The error Neo4j gives for an ORDER BY after DISTINCT or an
+    /// aggregation that reads a variable the projection did not keep.
+    pub fn check_order_scope(&self) -> Result<(), String> {
+        let aggregating = self.items.iter().any(|i| i.expr.is_aggregate());
+        if self.order.is_empty()
+            || !(self.distinct || aggregating)
+            || self.items.iter().any(|i| matches!(i.expr, Expr::Star))
+        {
+            return Ok(());
+        }
+        let projected: Vec<String> = self.items.iter().map(|i| format!("{:?}", i.expr)).collect();
+        let mut bad: Vec<String> = Vec::new();
+        for o in &self.order {
+            order_scope_walk(&o.expr, &projected, self, &mut Vec::new(), &mut bad);
+        }
+        match bad.first() {
+            None => Ok(()),
+            Some(v) => Err(format!(
+                "In a WITH/RETURN with DISTINCT or an aggregation, it is not possible to access \
+                 variables declared before the WITH/RETURN: {v}"
+            )),
+        }
+    }
+}
+
+fn order_scope_walk(e: &Expr, projected: &[String], proj: &Projection, locals: &mut Vec<String>, bad: &mut Vec<String>) {
+    // An aggregate call reads the rows of its group, not one row.
+    let agg_call = matches!(e, Expr::Func { name, .. }
+        if Expr::Func { name: name.clone(), args: vec![], distinct: false }.is_aggregate());
+    if agg_call || projected.contains(&format!("{e:?}")) {
+        return;
+    }
+    match e {
+        Expr::Var(v) => {
+            if !locals.contains(v) && proj.order_alias(v).is_none() {
+                bad.push(v.clone());
+            }
+        }
+        Expr::Prop(b, _) | Expr::Not(b) | Expr::Neg(b) | Expr::IsNull(b, _) | Expr::HasLabel(b, _) => order_scope_walk(b, projected, proj, locals, bad),
+        Expr::Binary(_, a, b) => {
+            order_scope_walk(a, projected, proj, locals, bad);
+            order_scope_walk(b, projected, proj, locals, bad);
+        }
+        Expr::Func { args, .. } | Expr::List(args) => args.iter().for_each(|a| order_scope_walk(a, projected, proj, locals, bad)),
+        Expr::Map(kv) => kv.iter().for_each(|(_, v)| order_scope_walk(v, projected, proj, locals, bad)),
+        Expr::Case { operand, whens, else_ } => {
+            operand.iter().for_each(|o| order_scope_walk(o, projected, proj, locals, bad));
+            whens.iter().for_each(|(a, b)| {
+                order_scope_walk(a, projected, proj, locals, bad);
+                order_scope_walk(b, projected, proj, locals, bad);
+            });
+            else_.iter().for_each(|x| order_scope_walk(x, projected, proj, locals, bad));
+        }
+        Expr::ListComp { var, source, filter, project } => {
+            order_scope_walk(source, projected, proj, locals, bad);
+            locals.push(var.clone());
+            filter.iter().for_each(|f| order_scope_walk(f, projected, proj, locals, bad));
+            project.iter().for_each(|p| order_scope_walk(p, projected, proj, locals, bad));
+            locals.pop();
+        }
+        Expr::ListPred { var, source, filter, .. } => {
+            order_scope_walk(source, projected, proj, locals, bad);
+            locals.push(var.clone());
+            order_scope_walk(filter, projected, proj, locals, bad);
+            locals.pop();
+        }
+        Expr::MapProjection { var, items } => {
+            if !locals.contains(var) && proj.order_alias(var).is_none() {
+                bad.push(var.clone());
+            }
+            for it in items {
+                if let MapProjItem::Entry(_, x) = it {
+                    order_scope_walk(x, projected, proj, locals, bad);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `e` with each free variable `v` for which `f(v)` gives an expression
+/// replaced by it. Variables a list comprehension or predicate binds are not
+/// free inside it; patterns are left as they are.
+fn map_free_vars(e: &Expr, locals: &mut Vec<String>, f: &mut dyn FnMut(&str) -> Option<Expr>) -> Expr {
+    match e {
+        Expr::Var(v) if !locals.contains(v) => match f(v) {
+            Some(x) => x,
+            None => e.clone(),
+        },
+        Expr::Prop(b, p) => Expr::Prop(Box::new(map_free_vars(b, locals, f)), p.clone()),
+        Expr::Binary(op, a, b) => {
+            let a = Box::new(map_free_vars(a, locals, f));
+            Expr::Binary(*op, a, Box::new(map_free_vars(b, locals, f)))
+        }
+        Expr::Not(a) => Expr::Not(Box::new(map_free_vars(a, locals, f))),
+        Expr::Neg(a) => Expr::Neg(Box::new(map_free_vars(a, locals, f))),
+        Expr::IsNull(a, n) => Expr::IsNull(Box::new(map_free_vars(a, locals, f)), *n),
+        Expr::HasLabel(a, l) => Expr::HasLabel(Box::new(map_free_vars(a, locals, f)), l.clone()),
+        Expr::Func { name, args, distinct } => Expr::Func {
+            name: name.clone(),
+            args: args.iter().map(|a| map_free_vars(a, locals, f)).collect(),
+            distinct: *distinct,
+        },
+        Expr::List(xs) => Expr::List(xs.iter().map(|a| map_free_vars(a, locals, f)).collect()),
+        Expr::Map(kv) => Expr::Map(kv.iter().map(|(k, v)| (k.clone(), map_free_vars(v, locals, f))).collect()),
+        Expr::Case { operand, whens, else_ } => Expr::Case {
+            operand: operand.as_ref().map(|o| Box::new(map_free_vars(o, locals, f))),
+            whens: whens.iter().map(|(a, b)| (map_free_vars(a, locals, f), map_free_vars(b, locals, f))).collect(),
+            else_: else_.as_ref().map(|x| Box::new(map_free_vars(x, locals, f))),
+        },
+        Expr::ListComp { var, source, filter, project } => {
+            let source = Box::new(map_free_vars(source, locals, f));
+            locals.push(var.clone());
+            let filter = filter.as_ref().map(|x| Box::new(map_free_vars(x, locals, f)));
+            let project = project.as_ref().map(|x| Box::new(map_free_vars(x, locals, f)));
+            locals.pop();
+            Expr::ListComp { var: var.clone(), source, filter, project }
+        }
+        Expr::ListPred { kind, var, source, filter } => {
+            let source = Box::new(map_free_vars(source, locals, f));
+            locals.push(var.clone());
+            let filter = Box::new(map_free_vars(filter, locals, f));
+            locals.pop();
+            Expr::ListPred { kind: *kind, var: var.clone(), source, filter }
+        }
+        Expr::MapProjection { var, items } if !locals.contains(var) => {
+            // `n {.x}` where `n` is a projected name: only another variable
+            // can stand in for it.
+            let var = match f(var) {
+                Some(Expr::Var(w)) => w,
+                _ => var.clone(),
+            };
+            let items = items
+                .iter()
+                .map(|it| match it {
+                    MapProjItem::Entry(k, x) => MapProjItem::Entry(k.clone(), map_free_vars(x, locals, f)),
+                    other => other.clone(),
+                })
+                .collect();
+            Expr::MapProjection { var, items }
+        }
+        _ => e.clone(),
+    }
+}

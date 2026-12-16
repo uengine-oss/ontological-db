@@ -129,4 +129,53 @@ SELECT og_schema_apply('ml', '{"kind":"add_parent","type":"X","parent":"D"}') IS
 SELECT pg_temp.both('ml', 'MATCH (n:A:D)', 'n', 'after add_parent', 'RETURN n.k AS k ORDER BY k',
     '{"k": 3} {"k": 4} {"k": 5} {"k": 8}');
 
+-- ===========================================================================
+-- 2. ORDER BY after a projection.
+--    Before: a name the projection gave that a variable bound before also
+--    had (`RETURN n.name AS n ORDER BY n`) was the node on the read path and
+--    the projected value on the write path; `ORDER BY y + 0` of an alias y
+--    failed on the read path; `RETURN count(*) ORDER BY n.x` gave a row per
+--    n.x on the read path, one row on the write path; DISTINCT or an
+--    aggregation with an ORDER BY of a variable it did not keep was taken.
+--    Now: ORDER BY reads a projected name as the projected value (the alias
+--    wins), other variables bound before as before; after DISTINCT or an
+--    aggregation only what was projected (an item's own expression too),
+--    else Neo4j's error.
+SELECT og_create_graph('ob');
+SELECT og_cypher('ob', $$CREATE (:P {name: 'c', x: 1}), (:P {name: 'a', x: 3}), (:P {name: 'b', x: 2}) RETURN 1$$);
+SELECT pg_temp.both('ob', 'MATCH (n:P)', 'n', 'alias shadows the node',
+    'RETURN n.name AS n ORDER BY n', '{"n": "a"} {"n": "b"} {"n": "c"}');
+SELECT pg_temp.both('ob', 'MATCH (n:P)', 'n', 'alias shadows the node, DESC',
+    'RETURN n.name AS n ORDER BY n DESC', '{"n": "c"} {"n": "b"} {"n": "a"}');
+SELECT pg_temp.both('ob', 'MATCH (n:P)', 'n', 'alias shadows the node, a key of it',
+    'RETURN {v: n.x} AS n ORDER BY n.v DESC', '{"n": {"v": 3}} {"n": {"v": 2}} {"n": {"v": 1}}');
+SELECT pg_temp.both('ob', 'MATCH (n:P)', 'n', 'WITH alias shadows the node',
+    'WITH n.name AS n ORDER BY n DESC RETURN n', '{"n": "c"} {"n": "b"} {"n": "a"}');
+SELECT pg_temp.both('ob', 'MATCH (n:P)', 'n', 'alias in an expression',
+    'RETURN n.x * 2 AS y ORDER BY y + 0 DESC', '{"y": 6} {"y": 4} {"y": 2}');
+SELECT pg_temp.both('ob', 'MATCH (n:P)', 'n', 'alias of the same name',
+    'RETURN n.x AS x ORDER BY x DESC', '{"x": 3} {"x": 2} {"x": 1}');
+SELECT pg_temp.both('ob', 'MATCH (n:P)', 'n', 'a variable not projected',
+    'RETURN n.name AS name ORDER BY n.x', '{"name": "c"} {"name": "b"} {"name": "a"}');
+-- DISTINCT and aggregation: only what was projected.
+SELECT pg_temp.both('ob', 'MATCH (n:P)', 'n', 'DISTINCT, not projected',
+    'RETURN DISTINCT n.name AS name ORDER BY n.x',
+    'ERR XX000 cypher parse error: In a WITH/RETURN with DISTINCT or an aggregation, it is not possible to access variables declared before the WITH/RETURN: n');
+SELECT pg_temp.both('ob', 'MATCH (n:P)', 'n', 'DISTINCT, the item itself',
+    'RETURN DISTINCT n.name ORDER BY n.name DESC', '{"n.name": "c"} {"n.name": "b"} {"n.name": "a"}');
+SELECT pg_temp.both('ob', 'MATCH (n:P)', 'n', 'DISTINCT, an alias',
+    'RETURN DISTINCT n.x % 2 AS r ORDER BY r', '{"r": 0} {"r": 1}');
+SELECT pg_temp.both('ob', 'MATCH (n:P)', 'n', 'aggregation, not projected',
+    'RETURN count(*) AS c ORDER BY n.x',
+    'ERR XX000 cypher parse error: In a WITH/RETURN with DISTINCT or an aggregation, it is not possible to access variables declared before the WITH/RETURN: n');
+SELECT pg_temp.both('ob', 'MATCH (n:P)', 'n', 'WITH aggregation, not projected',
+    'WITH n.name AS name, count(*) AS c ORDER BY n.x RETURN name',
+    'ERR XX000 cypher parse error: In a WITH/RETURN with DISTINCT or an aggregation, it is not possible to access variables declared before the WITH/RETURN: n');
+SELECT pg_temp.both('ob', 'MATCH (n:P)', 'n', 'aggregation, projected',
+    'RETURN n.name AS name, count(*) AS c ORDER BY c DESC, name', '{"c": 1, "name": "a"} {"c": 1, "name": "b"} {"c": 1, "name": "c"}');
+SELECT pg_temp.both('ob', 'MATCH (n:P)', 'n', 'aggregation, an item''s expression',
+    'RETURN n.name, count(*) AS c ORDER BY n.name DESC', '{"c": 1, "n.name": "c"} {"c": 1, "n.name": "b"} {"c": 1, "n.name": "a"}');
+SELECT pg_temp.both('ob', 'MATCH (n:P)', 'n', 'aggregation of an alias',
+    'RETURN n.x % 2 AS r, sum(n.x) AS s ORDER BY s', '{"r": 0, "s": 2} {"r": 1, "s": 4}');
+
 \echo OG_TEST_END

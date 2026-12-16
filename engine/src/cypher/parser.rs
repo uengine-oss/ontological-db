@@ -247,6 +247,7 @@ impl Parser {
         if self.eat_kw("limit") {
             proj.limit = Some(self.parse_expr()?);
         }
+        proj.check_order_scope()?;
         Ok(proj)
     }
 
@@ -1296,6 +1297,32 @@ fn projection_of(yields: &[(String, String)]) -> Projection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn last_proj(q: &str) -> Projection {
+        match parse(q).unwrap().clauses.pop().unwrap() {
+            Clause::Return(p) => p,
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn order_by_scope() {
+        // The alias wins over the variable of the same name.
+        let p = last_proj("MATCH (n) RETURN n.name AS n ORDER BY n");
+        assert!(p.order_inlined(&p.order[0].expr).is_some());
+        // A name that is the variable itself is left alone.
+        let p = last_proj("MATCH (n) RETURN n ORDER BY n.x");
+        assert!(p.order_inlined(&p.order[0].expr).is_none());
+        // A comprehension's own variable is not the alias.
+        let p = last_proj("MATCH (n) RETURN n.x AS x ORDER BY [x IN [1] | x]");
+        assert!(p.order_inlined(&p.order[0].expr).is_none());
+        // DISTINCT and aggregation keep only what was projected.
+        assert!(parse("MATCH (n) RETURN DISTINCT n.a AS a ORDER BY n.b").is_err());
+        assert!(parse("MATCH (n) RETURN count(*) AS c ORDER BY n.b").is_err());
+        assert!(parse("MATCH (n) RETURN DISTINCT n.a ORDER BY n.a").is_ok());
+        assert!(parse("MATCH (n) RETURN n.a AS a, count(*) AS c ORDER BY a, c, count(*)").is_ok());
+        assert!(parse("MATCH (n) RETURN n.a AS a ORDER BY n.b").is_ok());
+    }
 
     #[test]
     fn simple_match_return() {
