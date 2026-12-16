@@ -197,6 +197,12 @@ pub struct Compiler {
     /// property of r matched against a typed column also yields the whole
     /// list as a constant array — see [`Compiler::unwound_list_filter`].
     unwind_params: HashMap<String, (String, String)>,
+    /// MERGE lookup slots (D47): parameter name → the literal it stands for
+    /// in this row. See [`Compiler::merge_slot`].
+    pub merge_slots: HashMap<String, Expr>,
+    /// How many slots were compiled as the parameter, and how many as their
+    /// literal (the SQL then holds this row's value and is not reusable).
+    pub merge_slot_uses: (usize, usize),
     /// `og.max_var_length`, the upper bound of `*` / `*n..` (part of the
     /// plan-cache key, see `cypher::compile_cached`).
     max_var_length: u32,
@@ -480,6 +486,8 @@ impl Compiler {
             carried_nodes: Default::default(),
             rls_nodes: None,
             unwind_params: HashMap::new(),
+            merge_slots: HashMap::new(),
+            merge_slot_uses: (0, 0),
             max_var_length: crate::cypher::max_var_length(),
             have_cut_probe: None,
             have_rls_walkers: None,
@@ -2673,6 +2681,15 @@ impl Compiler {
     ) -> CResult<()> {
         for (k, v) in props {
             let (lhs, ty) = self.prop_sql(alias, tid, k);
+            let lit = match self.merge_slot(v, ty.as_deref()) {
+                Some(Ok(rhs)) => {
+                    self.constrain(format!("{lhs} = {rhs}"));
+                    continue;
+                }
+                Some(Err(lit)) => Some(lit),
+                None => None,
+            };
+            let v = lit.as_ref().unwrap_or(v);
             // An undeclared property has no SQL type to read the value at:
             // compare the JSON values, as `WHERE n.k = v` does (D33). Read as
             // text it met an integer as `text = integer`, and `{k: 1}` matched
@@ -2701,6 +2718,42 @@ impl Compiler {
             }
         }
         Ok(())
+    }
+
+    /// A MERGE key slot (D47): the write path compiles a row's MERGE lookup
+    /// once per statement with each key value as a parameter, run through a
+    /// kept plan for every row. Where the literal compares with the column
+    /// as a value of its own SQL type — a whole number (int8) against an
+    /// integer, numeric or float8 column, a float (float8) against a number
+    /// column, a boolean against bool, a string
+    /// against text or a date/time type (read at that type) — the parameter
+    /// is read at that same type, so PostgreSQL picks the same operator and
+    /// the answer is the literal's: `Ok(rhs)`. Elsewhere (an undeclared
+    /// property, a kind that never compares) the literal is compiled as
+    /// before: `Err(literal)`. None: `v` is no slot.
+    fn merge_slot(&mut self, v: &Expr, ty: Option<&str>) -> Option<Result<String, Expr>> {
+        let Expr::Param(p) = v else { return None };
+        let lit = self.merge_slots.get(p)?.clone();
+        let kind = ty.and_then(col_kind);
+        let at = match (&lit, kind, ty) {
+            // int4 or int8 as written; either compares as a whole number
+            // with these (float4 is left out: no int = float4 operator).
+            (Expr::Lit(Lit::Int(_)), _, Some("int2" | "int4" | "int8" | "numeric" | "float8")) => Some("int8"),
+            (Expr::Lit(Lit::Float(_)), Some("number"), _) => Some("float8"),
+            (Expr::Lit(Lit::Bool(_)), Some("boolean"), _) => Some("bool"),
+            (Expr::Lit(Lit::Str(_)), Some("string" | "temporal"), Some(t)) => Some(t),
+            _ => None,
+        };
+        match at {
+            Some(t) => {
+                self.merge_slot_uses.0 += 1;
+                Some(Ok(format!("({PARAM} ->> {})::{t}", sql_str(p))))
+            }
+            None => {
+                self.merge_slot_uses.1 += 1;
+                Some(Err(lit))
+            }
+        }
     }
 
     /// An unlabelled node pattern scans the node registry, which holds only
@@ -3020,6 +3073,15 @@ impl Compiler {
     ) -> CResult<()> {
         for (k, v) in props {
             let (lhs, ty) = self.rel_prop_sql(alias, tid, k);
+            let lit = match self.merge_slot(v, ty.as_deref()) {
+                Some(Ok(rhs)) => {
+                    self.constrain(format!("{lhs} = {rhs}"));
+                    continue;
+                }
+                Some(Err(lit)) => Some(lit),
+                None => None,
+            };
+            let v = lit.as_ref().unwrap_or(v);
             // An undeclared property has no SQL type to read the value at:
             // compare the JSON values, as `WHERE n.k = v` does (D33). Read as
             // text it met an integer as `text = integer`, and `{k: 1}` matched

@@ -271,8 +271,27 @@ A variable created row by row that the rest of the statement only writes to
 property another session adds while the statement runs is picked up by the
 next row that writes it. 20,000 rows of `MATCH (n:P) SET n.v = 1` take about
 0.27 s (before: 3.0 s); 20,000 relationships created and `SET` row by row
-1.4 s (before: 14 s). `MERGE` row by row still compiles and plans its lookup
-for every row (2.3 ms a row).
+1.4 s (before: 14 s).
+
+`MERGE` run for many rows (since 2026-12-16, D47) compiles its lookup once per
+statement: the key values and the ids of bound variables are parameters, and
+the lookup runs through a plan kept for the connection. A key is a parameter
+where it compares exactly as the literal did — a whole number against an
+integer, numeric or float8 property, a float against a number property, a
+string against a string or date/time property, a boolean against a boolean
+one; against an undeclared property (or a kind that never matches) the value
+is written into the lookup for that row, as before. A label or property
+column an earlier row of the statement creates or promotes is seen by the next
+row's lookup, as is one another session commits meanwhile. What a `MERGE`
+creates and nothing reads afterwards (`ON CREATE SET n.c = 1` writes, it does
+not read) is not read back. 2,000 `MERGE (a)-[:W]->(b)` between matched nodes
+take about 0.18 s (before: 5.0 s); 20,000 `MERGE (n:X {x_id: r.id})` on an
+indexed key, half of them new, 0.36 s (before: 132 s). Without an index on the
+key each row still scans the type's table (20,000 rows over 20,000 nodes:
+13 s, before: 157 s). Two sessions merging the same keys at
+once are not serialised by `MERGE` itself: without a uniqueness constraint a
+key both looked up before either created it is created twice; with one, the
+later session fails on the constraint.
 
 **Bulk creation.** `UNWIND $rows AS r CREATE (n:L {…})` and
 `UNWIND $rows AS r MATCH (a …), (b …) CREATE (a)-[:T {…}]->(b)` are written

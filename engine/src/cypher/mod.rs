@@ -77,9 +77,12 @@ pub fn max_var_length() -> u32 {
 /// that ran the DDL — the cache is thread-local, one per backend — so the
 /// version belongs in the key. Reading it costs one lookup of a sequence's
 /// `last_value`, which is O(1) and does not grow with the number of schema
-/// changes the way `max(version)` over the table would.
+/// changes the way `max(version)` over the table would. Through a kept plan
+/// (D47): the write path asks once per created element it reads back and per
+/// MERGE row, and parsing and planning the lookup each time was most of its
+/// cost.
 pub(crate) fn schema_epoch() -> i64 {
-    crate::spiu::one::<i64>("SELECT last_value FROM og_catalog.schema_version_seq", &[])
+    crate::spiu::one_kept::<i64>("SELECT last_value FROM og_catalog.schema_version_seq", &[])
         .ok()
         .flatten()
         .unwrap_or(0)
@@ -619,6 +622,8 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
     // before the first write, so a later row — or another variable naming
     // the same node — would otherwise see the entity as it was before.
     let mut written = Written::new();
+    // Each MERGE's lookup, compiled once for the statement (D47).
+    let mut lookups = MergeLookups::default();
     // RETURN is formed over every row (aggregates, DISTINCT, ORDER BY, SKIP,
     // LIMIT — D38); each row's values are taken as that row reaches it.
     let mut returned = write_clauses.iter().find_map(|c| match c {
@@ -646,6 +651,12 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
         .enumerate()
         .map(|(i, c)| match c {
             Clause::Create(pats) => created_unread(pats, &write_clauses[i + 1..]),
+            // What a MERGE creates (D47), read by its ON CREATE SET or later.
+            Clause::Merge { pattern, on_create, .. } => {
+                let set = Clause::Set(on_create.clone());
+                let rest: Vec<&Clause> = std::iter::once(&set).chain(write_clauses[i + 1..].iter().copied()).collect();
+                created_unread(std::slice::from_ref(pattern), &rest)
+            }
             _ => Vec::new(),
         })
         .collect();
@@ -689,7 +700,7 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
                         }
                     }
                     Clause::Merge { pattern, on_create, on_match } => {
-                        merge_pattern(graph, gid, pattern, on_create, on_match, &mut env, params, &mut written);
+                        merge_pattern(graph, gid, pattern, on_create, on_match, &mut env, params, &mut written, &mut lookups, &unread[ci]);
                     }
                     Clause::Set(items) => apply_set(items, &mut env, params, &mut written),
                     // `REMOVE n:L` changes no node (D45): of the node's own type
@@ -1802,6 +1813,22 @@ fn create_rel(graph: &str, gid: i32, rel: &RelPat, a: i64, b: i64, env: &mut eva
     }
 }
 
+/// A MERGE key value as the literal the lookup compares with.
+fn lit_of(v: &Value) -> Option<Expr> {
+    match v {
+        Value::String(s) => Some(Expr::Lit(Lit::Str(s.clone()))),
+        Value::Bool(b) => Some(Expr::Lit(Lit::Bool(*b))),
+        Value::Number(n) => n
+            .as_i64()
+            .map(|i| Expr::Lit(Lit::Int(i)))
+            .or_else(|| n.as_f64().map(|f| Expr::Lit(Lit::Float(f)))),
+        // Null and containers are deliberately not frozen. A null key would
+        // match everything with that column unset, and a list or map is not
+        // a scalar the pattern compiler can compare against a column.
+        _ => None,
+    }
+}
+
 /// Freeze a MERGE pattern's inline properties into literals, using the bindings
 /// the write path already has.
 ///
@@ -1822,20 +1849,6 @@ fn create_rel(graph: &str, gid: i32, rel: &RelPat, a: i64, b: i64, env: &mut eva
 /// parameter references the compiler handles on its own, and replacing those
 /// with NULL would turn a working lookup into a broken one.
 fn freeze_pattern_props(p: &Pattern, env: &eval::Env, params: &Value) -> Pattern {
-    fn lit_of(v: &Value) -> Option<Expr> {
-        match v {
-            Value::String(s) => Some(Expr::Lit(Lit::Str(s.clone()))),
-            Value::Bool(b) => Some(Expr::Lit(Lit::Bool(*b))),
-            Value::Number(n) => n
-                .as_i64()
-                .map(|i| Expr::Lit(Lit::Int(i)))
-                .or_else(|| n.as_f64().map(|f| Expr::Lit(Lit::Float(f)))),
-            // Null and containers are deliberately not frozen. A null key would
-            // match everything with that column unset, and a list or map is not
-            // a scalar the pattern compiler can compare against a column.
-            _ => None,
-        }
-    }
     fn freeze(props: &[(String, Expr)], env: &eval::Env, params: &Value) -> Vec<(String, Expr)> {
         props
             .iter()
@@ -1868,6 +1881,7 @@ fn freeze_pattern_props(p: &Pattern, env: &eval::Env, params: &Value) -> Pattern
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn merge_pattern(
     graph: &str,
     gid: i32,
@@ -1877,6 +1891,8 @@ fn merge_pattern(
     env: &mut eval::Env,
     params: &Value,
     written: &mut Written,
+    lookups: &mut MergeLookups,
+    unread: &[String],
 ) {
     // Try to find it first, with the pattern's inline properties as the key.
     // The key has to be resolved against `env` before compiling — see
@@ -1895,50 +1911,237 @@ fn merge_pattern(
         }
     }
     let frozen = freeze_pattern_props(p, env, params);
-    let p = &frozen;
-    let mut c = compile::Compiler::new(graph);
-    if c.compile_pattern(p, false).is_ok() {
-        let vars = c.bound_vars();
-        // Variables an earlier clause already bound are fixed points, not free
-        // ones to match again: `MERGE (a)-[:DIRECTED]->(m)` must look for an
-        // edge between *these* two nodes. Without pinning, the pattern matches
-        // any DIRECTED edge in the graph and MERGE never creates a second one.
-        for v in &vars {
-            let Some(id) = env.get(v).and_then(|e| e.get("_id")).and_then(Value::as_i64) else {
-                continue;
-            };
-            match c.binding(v) {
-                Some(compile::Bind::Node { alias, .. })
-                | Some(compile::Bind::Rel { alias: Some(alias), .. }) => {
-                    let w = format!("{alias}.id = {id}");
-                    c.push_where(w);
-                }
-                _ => {}
-            }
+    let found = match merge_find(graph, gid, p, &frozen, env, params, lookups) {
+        Some(found) => found,
+        None => merge_find_frozen(graph, &frozen, env, params),
+    };
+    if let Some(m) = found {
+        for (k, v) in m {
+            env.insert(k, v);
         }
-        let proj = Projection {
-            items: vars
-                .iter()
-                .map(|v| ReturnItem { expr: Expr::Var(v.clone()), alias: Some(v.clone()), text: None })
-                .collect(),
-            limit: Some(Expr::Lit(Lit::Int(1))),
-            ..Default::default()
+        apply_set(on_match, env, params, written);
+        return;
+    }
+    create_pattern(graph, gid, &frozen, env, params, unread);
+    apply_set(on_create, env, params, written);
+}
+
+/// The lookup of a MERGE as it was compiled for every row: the key values
+/// frozen into literals, the bound variables pinned to their ids.
+fn merge_find_frozen(graph: &str, p: &Pattern, env: &eval::Env, params: &Value) -> Option<Map<String, Value>> {
+    let mut c = compile::Compiler::new(graph);
+    c.compile_pattern(p, false).ok()?;
+    let vars = c.bound_vars();
+    // Variables an earlier clause already bound are fixed points, not free
+    // ones to match again: `MERGE (a)-[:DIRECTED]->(m)` must look for an
+    // edge between *these* two nodes. Without pinning, the pattern matches
+    // any DIRECTED edge in the graph and MERGE never creates a second one.
+    for v in &vars {
+        let Some(id) = env.get(v).and_then(|e| e.get("_id")).and_then(Value::as_i64) else {
+            continue;
         };
-        if !proj.items.is_empty() {
-            if let Ok(compiled) = c.build_select_pub(&proj) {
-                let rows = exec_json(&compiled.sql, params);
-                if let Some(Value::Object(m)) = rows.into_iter().next() {
-                    for (k, v) in m {
-                        env.insert(k, v);
+        match c.binding(v) {
+            Some(compile::Bind::Node { alias, .. }) | Some(compile::Bind::Rel { alias: Some(alias), .. }) => {
+                let w = format!("{alias}.id = {id}");
+                c.push_where(w);
+            }
+            _ => {}
+        }
+    }
+    let proj = merge_projection(&vars)?;
+    let compiled = c.build_select_pub(&proj).ok()?;
+    match exec_json(&compiled.sql, params).into_iter().next() {
+        Some(Value::Object(m)) => Some(m),
+        _ => None,
+    }
+}
+
+/// `RETURN v AS v, … LIMIT 1` over the lookup's variables; None without any.
+fn merge_projection(vars: &[String]) -> Option<Projection> {
+    if vars.is_empty() {
+        return None;
+    }
+    Some(Projection {
+        items: vars.iter().map(|v| ReturnItem { expr: Expr::Var(v.clone()), alias: Some(v.clone()), text: None }).collect(),
+        limit: Some(Expr::Lit(Lit::Int(1))),
+        ..Default::default()
+    })
+}
+
+/// The MERGE lookups of one statement (D47), by (pattern, kinds of its key
+/// values, variables pinned to ids, schema version): the SQL and whether it
+/// may be run through a kept plan.
+///
+/// A row-by-row MERGE compiled its lookup for every row (0.44 ms) with the
+/// key values and the bound ids written into the SQL as literals, so
+/// PostgreSQL parsed and planned a new statement every row as well — 2.35 ms
+/// a row for 2,000 `MERGE (a)-[:W]->(b)`. Now each value is a parameter
+/// (`Compiler::merge_slot` says where that compares exactly as the literal
+/// did; elsewhere the literal stays and the SQL is used for that row only),
+/// the SQL is compiled once and run through a kept plan.
+///
+/// The schema version is part of the key, so a label or property column a
+/// row creates (write-time promotion, D27) is seen by the next row's lookup
+/// as it was when every row compiled afresh. SQL compiled while another
+/// session's schema change is in flight is not kept (as `compile_cached`).
+/// The map lives for one statement.
+#[derive(Default)]
+struct MergeLookups {
+    sql: HashMap<(usize, String, Vec<String>, i64), std::rc::Rc<String>>,
+}
+
+/// The name of key slot `i` in the lookup's parameters; no Cypher parameter
+/// can be spelt so without backquotes.
+fn merge_slot_name(i: usize) -> String {
+    format!("og:mk{i}")
+}
+
+/// Find the MERGE pattern `p` for this row through the statement's compiled
+/// lookup: `Some(found)`, or None when the lookup cannot be formed with
+/// parameters (the caller compiles it with literals, as before). `frozen` is
+/// `p` after `freeze_pattern_props`: the key values this row looks for (and
+/// creates with).
+fn merge_find(
+    graph: &str,
+    gid: i32,
+    p: &Pattern,
+    frozen: &Pattern,
+    env: &eval::Env,
+    params: &Value,
+    lookups: &mut MergeLookups,
+) -> Option<Option<Map<String, Value>>> {
+    // Each key value written as an expression that froze to a literal is put
+    // in a parameter slot; what did not freeze stays as written.
+    let mut kinds = String::new();
+    let mut slots: Vec<(String, Expr)> = Vec::new();
+    let mut args = Map::new();
+    let mut slot = |props: &[(String, Expr)], frozen: &[(String, Expr)]| -> Vec<(String, Expr)> {
+        props
+            .iter()
+            .zip(frozen)
+            .map(|((k, e), (_, f))| {
+                let v = match (e, f) {
+                    (Expr::Lit(_), _) => return (k.clone(), e.clone()),
+                    (_, Expr::Lit(Lit::Int(i))) => json!(i),
+                    (_, Expr::Lit(Lit::Float(x))) => json!(x),
+                    (_, Expr::Lit(Lit::Str(x))) => json!(x),
+                    (_, Expr::Lit(Lit::Bool(b))) => json!(b),
+                    _ => {
+                        kinds.push('x');
+                        return (k.clone(), e.clone());
                     }
-                    apply_set(on_match, env, params, written);
-                    return;
+                };
+                kinds.push(match f {
+                    Expr::Lit(Lit::Int(_)) => 'i',
+                    Expr::Lit(Lit::Float(_)) => 'f',
+                    Expr::Lit(Lit::Str(_)) => 's',
+                    _ => 'b',
+                });
+                let name = merge_slot_name(slots.len());
+                args.insert(name.clone(), v);
+                slots.push((name.clone(), f.clone()));
+                (k.clone(), Expr::Param(name))
+            })
+            .collect()
+    };
+    let slotted = Pattern {
+        path_var: p.path_var.clone(),
+        elems: p
+            .elems
+            .iter()
+            .zip(&frozen.elems)
+            .map(|(el, fr)| match (el, fr) {
+                (PatElem::Node(n), PatElem::Node(f)) => PatElem::Node(NodePat { props: slot(&n.props, &f.props), ..n.clone() }),
+                (PatElem::Rel(r), PatElem::Rel(f)) => PatElem::Rel(RelPat { props: slot(&r.props, &f.props), ..r.clone() }),
+                _ => el.clone(),
+            })
+            .collect(),
+    };
+    // The pattern's variables an earlier clause bound, pinned to their ids.
+    let mut pinned: Vec<String> = Vec::new();
+    for el in &p.elems {
+        let var = match el {
+            PatElem::Node(n) => n.var.as_deref(),
+            PatElem::Rel(r) => r.var.as_deref(),
+        };
+        if let Some(v) = var {
+            if let Some(id) = env.get(v).and_then(|e| e.get("_id")).and_then(Value::as_i64) {
+                if !pinned.iter().any(|x| x == v) {
+                    pinned.push(v.to_string());
+                    args.insert(format!("og:id:{v}"), json!(id));
                 }
             }
         }
     }
-    create_pattern(graph, gid, p, env, params, &[]);
-    apply_set(on_create, env, params, written);
+    pinned.sort();
+    // A parameter of the query the pattern still names is passed along.
+    let named = format!("{slotted:?}");
+    if named.matches("Param(").count() > named.matches("Param(\"og:mk").count() {
+        if let Value::Object(m) = params {
+            for (k, v) in m {
+                args.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+    }
+    let epoch = schema_epoch();
+    let key = (p as *const Pattern as usize, kinds, pinned, epoch);
+    let (sql, kept) = match lookups.sql.get(&key) {
+        Some(sql) => (sql.clone(), true),
+        None => {
+            let mut c = compile::Compiler::new(graph);
+            c.set_epoch(epoch);
+            c.merge_slots = slots.iter().cloned().collect();
+            c.compile_pattern(&slotted, false).ok()?;
+            let vars = c.bound_vars();
+            for v in &key.2 {
+                match c.binding(v) {
+                    Some(compile::Bind::Node { alias, .. }) | Some(compile::Bind::Rel { alias: Some(alias), .. }) => {
+                        let w = format!("{alias}.id = ({} ->> {})::int8", compile::PARAM, crate::spiu::lit(&format!("og:id:{v}")));
+                        c.push_where(w);
+                    }
+                    _ => {}
+                }
+            }
+            let proj = merge_projection(&vars)?;
+            let compiled = c.build_select_pub(&proj).ok()?;
+            // Every slot is compiled once, at a property filter; anything
+            // else is a shape this was not written for.
+            let (as_param, as_lit) = c.merge_slot_uses;
+            if as_param + as_lit != slots.len() {
+                return None;
+            }
+            let sql = std::rc::Rc::new(compiled.sql);
+            let keep = as_lit == 0
+                && (crate::catalog::schema_lock::graph_lock_held_by_me(gid)
+                    || !crate::catalog::schema_lock::schema_change_in_flight(gid));
+            if keep {
+                lookups.sql.insert(key, sql.clone());
+            }
+            (sql, keep)
+        }
+    };
+    let rows = if kept { exec_json_kept(&sql, Value::Object(args)) } else { exec_json_owned(&sql, Value::Object(args)) };
+    Some(match rows.into_iter().next() {
+        Some(Value::Object(m)) => Some(m),
+        _ => None,
+    })
+}
+
+/// [`exec_json_owned`] through a kept plan (`spiu::with_kept`): for SQL run
+/// many times in a statement with different parameters.
+fn exec_json_kept(sql: &str, params: Value) -> Vec<Value> {
+    let fresh = unsafe { pg_sys::GetCurrentTransactionIdIfAny() } == pg_sys::InvalidTransactionId;
+    if fresh {
+        unsafe { pg_sys::PushActiveSnapshot(pg_sys::GetTransactionSnapshot()) };
+    }
+    let rows = crate::spiu::with_kept(sql, &[value_fn::CypherJson(params).into()], false, |t| {
+        Ok(t.filter_map(|r| r.get::<JsonB>(1).ok().flatten().map(|j| j.0)).collect::<Vec<Value>>())
+    })
+    .unwrap_or_else(|e| error!("cypher execution failed: {e}\n--- compiled SQL ---\n{sql}"));
+    if fresh {
+        unsafe { pg_sys::PopActiveSnapshot() };
+    }
+    rows
 }
 
 /// Recognise `REMOVE n:Old SET n:New` and carry it out as a rename.
