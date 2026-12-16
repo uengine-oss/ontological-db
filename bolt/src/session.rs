@@ -256,7 +256,12 @@ impl Session<'_> {
         }
         let Some(pg) = self.pg.as_mut() else { return };
         let have = pg
-            .query_one("SELECT to_regprocedure('og_cypher_run(text,text,jsonb)') IS NOT NULL", &[])
+            .query_one(
+                // Present, and callable by this login: a role granted before
+                // og_cypher_run was in og_grant's read list cannot execute it.
+                "SELECT coalesce(has_function_privilege(to_regprocedure('og_cypher_run(text,text,jsonb)'), 'EXECUTE'), false)",
+                &[],
+            )
             .map(|r| r.get::<_, bool>(0))
             .unwrap_or(false);
         if have {

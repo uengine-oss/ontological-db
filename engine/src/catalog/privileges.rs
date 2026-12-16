@@ -40,7 +40,7 @@ const READ: &[&str] = &[
     "og_apoc_meta_schema", "og_as_of", "og_check_integrity",
     "og_csr_hops",
     "og_csr_reach", "og_csr_stats", "og_cypher", "og_cypher_check",
-    "og_cypher_columns", "og_cypher_explain", "og_cypher_json", "og_cypher_sql",
+    "og_cypher_columns", "og_cypher_explain", "og_cypher_json", "og_cypher_run", "og_cypher_sql",
     "og_cypher_stats", "og_degree", "og_degree_all", "og_degree_distribution",
     "og_diagnose_empty", "og_dump_rdf", "og_edge_json", "og_edges",
     "og_embedding_stats", "og_estimate", "og_expand", "og_expand_batch",

@@ -63,6 +63,16 @@ SET og.max_rows = 2;
 SELECT pg_temp.expect('capped', jsonb_array_length(pg_temp.body('MATCH (n:N) RETURN n.i'))::text::jsonb, '2');
 RESET og.max_rows;
 
+\echo '=== a read role may call it, as it may call og_cypher (the Bolt gateway does) ==='
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'og_sc_reader') THEN CREATE ROLE og_sc_reader; END IF;
+END $$;
+SELECT og_grant('og_sc_reader', 'read', 'sc');
+SET ROLE og_sc_reader;
+SELECT pg_temp.expect('reader', (SELECT count(*) FROM og_cypher_run('sc', 'MATCH (n:N) RETURN n.i'))::text::jsonb,
+       (SELECT count(*) + 1 FROM og_cypher('sc', 'MATCH (n:N) RETURN n.i'))::text::jsonb);
+RESET ROLE;
+
 \echo OG_TEST_END
 
 -- EXPECT_ERROR: anything but a parse error is raised, as og_cypher raises it.
