@@ -436,8 +436,8 @@ struct KeptStoredTypes {
 }
 
 thread_local! {
-    /// graph id → its stored types, as [`Compiler::stored_of_kind`] last read them.
-    static KEPT_STORED_TYPES: std::cell::RefCell<HashMap<i32, KeptStoredTypes>> =
+    /// graph id → its stored types, as [`Compiler::stored_of_kind`] last read them (D48 vpl; the unlabelled list kept by D48 cxl is `KEPT_STORED_TYPES`).
+    static KEPT_STORED_ALL: std::cell::RefCell<HashMap<i32, KeptStoredTypes>> =
         std::cell::RefCell::new(HashMap::new());
 }
 
@@ -3876,7 +3876,7 @@ impl Compiler {
                 e.epoch == epoch
                     && e.xid.map_or(true, |x| unsafe { pgrx::pg_sys::TransactionIdIsCurrentTransactionId(x) })
             };
-            let kept = KEPT_STORED_TYPES
+            let kept = KEPT_STORED_ALL
                 .with(|k| k.borrow().get(&gid).filter(|e| usable(e)).map(|e| (e.xid.is_some(), e.v.clone())));
             let (changed, all) = match kept {
                 Some(k) => k,
@@ -3887,7 +3887,7 @@ impl Compiler {
                     );
                     if !crate::catalog::schema_lock::schema_change_in_flight(gid) {
                         let xid = changed.then(|| unsafe { pgrx::pg_sys::GetCurrentTransactionId() });
-                        KEPT_STORED_TYPES.with(|k| {
+                        KEPT_STORED_ALL.with(|k| {
                             let mut k = k.borrow_mut();
                             if k.len() >= 64 {
                                 k.clear();
