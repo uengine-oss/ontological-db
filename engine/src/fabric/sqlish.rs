@@ -638,11 +638,13 @@ fn translate(
                FROM og_catalog.graph g ORDER BY 1"
                 .to_string()
         } else if p.kw("DATASOURCES") {
-            "SELECT d.name, d.engine, d.options->>'host' AS host, \
-                    (SELECT count(*) FROM pg_foreign_table ft JOIN pg_foreign_server s ON s.oid = ft.ftserver \
-                      WHERE s.srvname = d.server_name) AS tables \
-               FROM og_catalog.datasource d ORDER BY d.name"
-                .to_string()
+            format!(
+                "SELECT d.name, d.engine, d.options->>'host' AS host, \
+                        (SELECT count(*) FROM pg_foreign_table ft JOIN pg_class c ON c.oid = ft.ftrelid \
+                           JOIN pg_namespace n ON n.oid = c.relnamespace WHERE {}) AS tables \
+                   FROM og_catalog.datasource d ORDER BY d.name",
+                super::owns_sql("d.name", "n.nspname")
+            )
         } else if p.kw("TABLES") {
             if !(p.kw("FROM") || p.kw("IN")) {
                 return Err(format!("expected FROM <datasource>{}", p.near()));
@@ -663,10 +665,11 @@ fn translate(
                         (SELECT string_agg(t.name, ', ' ORDER BY t.name) FROM og_catalog.mapping m \
                            JOIN og_catalog.type t USING (type_id) \
                           WHERE to_regclass(m.source_table) = c.oid) AS virtual_node \
-                   FROM pg_foreign_table ft JOIN pg_foreign_server s ON s.oid = ft.ftserver \
-                   JOIN og_catalog.datasource d ON d.server_name = s.srvname \
+                   FROM pg_foreign_table ft \
                    JOIN pg_class c ON c.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+                   JOIN og_catalog.datasource d ON {} \
                   WHERE d.name = {} ORDER BY 1",
+                super::owns_sql("d.name", "n.nspname"),
                 lit(&ds)
             )
         } else if p.kw("COLUMNS") {
@@ -692,11 +695,12 @@ fn translate(
                         NOT a.attnotnull AS nullable, \
                         EXISTS (SELECT 1 FROM og_catalog.mapping m \
                                  WHERE to_regclass(m.source_table) = c.oid AND m.id_column = a.attname) AS key \
-                   FROM pg_foreign_table ft JOIN pg_foreign_server s ON s.oid = ft.ftserver \
-                   JOIN og_catalog.datasource d ON d.server_name = s.srvname \
+                   FROM pg_foreign_table ft \
                    JOIN pg_class c ON c.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+                   JOIN og_catalog.datasource d ON {} \
                    JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
                   WHERE d.name = {} AND c.relname = {} ORDER BY a.attnum",
+                super::owns_sql("d.name", "n.nspname"),
                 lit(ds),
                 lit(rel)
             )
@@ -717,12 +721,14 @@ fn translate(
                 10
             };
             let local = one::<String>(
-                "SELECT format('%I.%I', n.nspname, c.relname) FROM pg_foreign_table ft
-                   JOIN pg_foreign_server s ON s.oid = ft.ftserver
-                   JOIN og_catalog.datasource d ON d.server_name = s.srvname
-                   JOIN pg_class c ON c.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-                  WHERE d.name = $1 AND c.relname = $2
-                  ORDER BY n.nspname = d.name DESC LIMIT 1",
+                &format!(
+                    "SELECT format('%I.%I', n.nspname, c.relname) FROM pg_foreign_table ft
+                       JOIN pg_class c ON c.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+                       JOIN og_catalog.datasource d ON {}
+                      WHERE d.name = $1 AND c.relname = $2
+                      ORDER BY n.nspname = d.name DESC LIMIT 1",
+                    super::owns_sql("d.name", "n.nspname")
+                ),
                 &[ds.into(), rel.into()],
             )
             .ok()

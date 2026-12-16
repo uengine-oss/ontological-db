@@ -42,8 +42,229 @@ fn sanitize(s: &str) -> String {
         .collect()
 }
 
-fn server_name(ds: &str) -> String {
-    format!("og_ds_{}", sanitize(ds))
+/// One FDW server per distinct connection — engine, server options and the PUBLIC user mapping —
+/// shared by every datasource registered with that connection. PostgreSQL offers a join to the
+/// FDW (to run at the source) only when both tables are on the same server object, so
+/// `kr_oss` and `kr_ran` registered separately against one warehouse were joined here, after
+/// fetching both. Datasources stay what they were (a name, a local schema of tables); only
+/// the server underneath is shared, named `og_src_<hash of the connection>`.
+///
+/// The server options are read back from the catalog as `k=v` (sorted); the mapping's are
+/// given in the same form, so `og_fabric_share_servers` — which reads both from the catalog —
+/// arrives at the same name for servers made before this.
+const SRV_OPTS_SQL: &str =
+    "coalesce((SELECT string_agg(o, ',' ORDER BY o COLLATE \"C\") FROM unnest(s.srvoptions) o), '')";
+
+fn attach_server(ds: &str, fdw: &str, server_opts: &str, mapping_opts: &str, mapping_key: &str) -> String {
+    let tmp = format!("og_new_{}", sanitize(ds));
+    Spi::run(&format!("DROP SERVER IF EXISTS {} CASCADE", ident(&tmp))).ok();
+    Spi::run(&format!("CREATE SERVER {} FOREIGN DATA WRAPPER {fdw} OPTIONS ({server_opts})", ident(&tmp)))
+        .unwrap_or_else(|e| error!("failed to create server for '{ds}': {e}"));
+    let srv = one::<String>(
+        &format!(
+            "SELECT 'og_src_' || left(md5(s.srvfdw::text || '|' || {SRV_OPTS_SQL} || '|' || $2), 12)
+               FROM pg_foreign_server s WHERE s.srvname = $1"
+        ),
+        &[tmp.as_str().into(), mapping_key.into()],
+    )
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| error!("failed to name the server of '{ds}'"));
+    let exists = one::<bool>("SELECT EXISTS (SELECT 1 FROM pg_foreign_server WHERE srvname = $1)", &[srv.as_str().into()])
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    if exists {
+        Spi::run(&format!("DROP SERVER {} CASCADE", ident(&tmp))).expect("drop provisional server");
+    } else {
+        Spi::run(&format!("ALTER SERVER {} RENAME TO {}", ident(&tmp), ident(&srv))).expect("rename server");
+        Spi::run(&format!("CREATE USER MAPPING FOR PUBLIC SERVER {} OPTIONS ({mapping_opts})", ident(&srv)))
+            .unwrap_or_else(|e| error!("failed to create user mapping for '{ds}': {e}"));
+    }
+    srv
+}
+
+/// `k=v` pairs as `pg_user_mapping.umoptions` holds them, sorted and joined — the mapping's part
+/// of the connection key.
+fn mapping_key(pairs: &[(&str, &str)]) -> String {
+    let mut kv: Vec<String> = pairs.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    kv.sort();
+    kv.join(",")
+}
+
+fn like_ext(d: &str) -> String {
+    format!("('og\\_ext\\_' || replace({d}, '_', '\\_') || '\\_\\_%')")
+}
+
+/// SQL: schema `nsp` holds tables of datasource `d` (both SQL expressions) — the datasource's own
+/// schema, or one of its single-table import schemas `og_ext_<d>__<remote schema>` (when one
+/// datasource name extends another, the longer one owns it). A server is no longer one
+/// datasource's (see `attach_server`), so ownership is by schema.
+pub(crate) fn owns_sql(d: &str, nsp: &str) -> String {
+    format!(
+        "({nsp} = {d} OR ({nsp} LIKE {} AND NOT EXISTS (SELECT 1 FROM og_catalog.datasource d2
+                 WHERE length(d2.name) > length({d}) AND {nsp} LIKE {})))",
+        like_ext(d),
+        like_ext("d2.name")
+    )
+}
+
+/// The datasource's foreign tables, qualified.
+fn owned_tables(ds: &str) -> Vec<String> {
+    Spi::connect(|c| {
+        c.select(
+            &format!(
+                "SELECT format('%I.%I', n.nspname, c.relname) FROM pg_foreign_table ft
+                   JOIN pg_class c ON c.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+                  WHERE {}",
+                owns_sql("$1", "n.nspname")
+            ),
+            None,
+            &[ds.into()],
+        )
+        .expect("foreign table scan failed")
+        .filter_map(|r| r.get::<String>(1).ok().flatten())
+        .collect()
+    })
+}
+
+/// Drop the datasource's foreign tables (and what was built on them, as dropping its own
+/// server used to). The server stays: other datasources may share it.
+fn drop_owned_tables(ds: &str) {
+    for t in owned_tables(ds) {
+        Spi::run(&format!("DROP FOREIGN TABLE IF EXISTS {t} CASCADE"))
+            .unwrap_or_else(|e| error!("failed to drop {t}: {e}"));
+    }
+}
+
+/// Fabric servers no datasource names and no foreign table uses any more.
+fn drop_unused_servers() {
+    let unused: Vec<String> = Spi::connect(|c| {
+        c.select(
+            "SELECT s.srvname::text FROM pg_foreign_server s
+              WHERE (s.srvname LIKE 'og\\_src\\_%' OR s.srvname LIKE 'og\\_ds\\_%' OR s.srvname LIKE 'og\\_new\\_%')
+                AND NOT EXISTS (SELECT 1 FROM og_catalog.datasource d WHERE d.server_name = s.srvname)
+                AND NOT EXISTS (SELECT 1 FROM pg_foreign_table ft WHERE ft.ftserver = s.oid)",
+            None,
+            &[],
+        )
+        .expect("server scan failed")
+        .filter_map(|r| r.get::<String>(1).ok().flatten())
+        .collect()
+    });
+    for s in unused {
+        Spi::run(&format!("DROP SERVER IF EXISTS {} CASCADE", ident(&s))).ok();
+    }
+}
+
+fn foreign_table_count(schema: &str) -> i64 {
+    one::<i64>(
+        "SELECT count(*) FROM pg_foreign_table ft JOIN pg_class c ON c.oid = ft.ftrelid
+           JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1",
+        &[schema.into()],
+    )
+    .ok()
+    .flatten()
+    .unwrap_or(0)
+}
+
+/// Move the datasources registered before servers were shared onto one server per connection
+/// (see `attach_server`). Tables are re-pointed in the catalog — PostgreSQL has no `ALTER
+/// FOREIGN TABLE … SERVER` — so the views, virtual types and grants built on them stay as they
+/// are. Superuser only (it writes `pg_foreign_table`). Safe to run again: a database already
+/// shared reports no moves.
+#[pg_extern]
+fn og_fabric_share_servers() -> JsonB {
+    if !unsafe { pg_sys::superuser() } {
+        error!("og_fabric_share_servers: superuser only");
+    }
+    let rows: Vec<(String, String)> = Spi::connect(|c| {
+        c.select(
+            &format!(
+                "SELECT s.srvname::text, 'og_src_' || left(md5(s.srvfdw::text || '|' || {SRV_OPTS_SQL} || '|' ||
+                        coalesce((SELECT string_agg(o, ',' ORDER BY o COLLATE \"C\") FROM pg_user_mapping m, unnest(m.umoptions) o
+                                   WHERE m.umserver = s.oid AND m.umuser = 0), '')), 12)
+                   FROM pg_foreign_server s
+                  WHERE s.srvname IN (SELECT server_name FROM og_catalog.datasource)
+                  ORDER BY 1"
+            ),
+            None,
+            &[],
+        )
+        .expect("server scan failed")
+        .filter_map(|r| Some((r.get::<String>(1).ok()??, r.get::<String>(2).ok()??)))
+        .collect()
+    });
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for (srv, target) in rows {
+        match groups.iter_mut().find(|(t, _)| *t == target) {
+            Some((_, m)) => m.push(srv),
+            None => groups.push((target, vec![srv])),
+        }
+    }
+    let mut report = Map::new();
+    for (target, members) in groups {
+        let exists = |n: &str| {
+            one::<bool>("SELECT EXISTS (SELECT 1 FROM pg_foreign_server WHERE srvname = $1)", &[n.into()])
+                .ok()
+                .flatten()
+                .unwrap_or(false)
+        };
+        if !exists(&target) {
+            Spi::run(&format!("ALTER SERVER {} RENAME TO {}", ident(&members[0]), ident(&target))).expect("rename server");
+            Spi::run_with_args(
+                "UPDATE og_catalog.datasource SET server_name = $2 WHERE server_name = $1",
+                &[members[0].as_str().into(), target.as_str().into()],
+            )
+            .expect("datasource update");
+        }
+        let to = one::<pg_sys::Oid>("SELECT oid FROM pg_foreign_server WHERE srvname = $1", &[target.as_str().into()])
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| error!("server {target} vanished"));
+        let mut moved = 0i64;
+        for m in members.iter().filter(|m| **m != target && exists(m)) {
+            let from = one::<pg_sys::Oid>("SELECT oid FROM pg_foreign_server WHERE srvname = $1", &[m.as_str().into()])
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| error!("server {m} vanished"));
+            let tables: Vec<pg_sys::Oid> = Spi::connect_mut(|c| {
+                c.update(
+                    "UPDATE pg_foreign_table SET ftserver = $2 WHERE ftserver = $1 RETURNING ftrelid",
+                    None,
+                    &[from.into(), to.into()],
+                )
+                .expect("re-point foreign tables")
+                .filter_map(|r| r.get::<pg_sys::Oid>(1).ok().flatten())
+                .collect()
+            });
+            Spi::run_with_args(
+                "UPDATE pg_depend SET refobjid = $2
+                  WHERE classid = 'pg_class'::regclass AND refclassid = 'pg_foreign_server'::regclass AND refobjid = $1",
+                &[from.into(), to.into()],
+            )
+            .expect("re-point dependencies");
+            for t in &tables {
+                // plans and relcache entries naming the old server
+                unsafe { pg_sys::CacheInvalidateRelcacheByRelid(*t) };
+            }
+            moved += tables.len() as i64;
+            Spi::run_with_args(
+                "UPDATE og_catalog.datasource SET server_name = $2 WHERE server_name = $1",
+                &[m.as_str().into(), target.as_str().into()],
+            )
+            .expect("datasource update");
+            Spi::run(&format!("DROP SERVER {} CASCADE", ident(m))).expect("drop merged server");
+        }
+        let names: Vec<Value> = Spi::connect(|c| {
+            c.select("SELECT name FROM og_catalog.datasource WHERE server_name = $1 ORDER BY 1", None, &[target.as_str().into()])
+                .expect("datasource scan")
+                .filter_map(|r| r.get::<String>(1).ok().flatten().map(Value::String))
+                .collect()
+        });
+        report.insert(target, json!({ "datasources": names, "tables_moved": moved }));
+    }
+    JsonB(Value::Object(report))
 }
 
 fn param(params: &Map<String, Value>, k: &str) -> Option<String> {
@@ -69,13 +290,12 @@ fn need(params: &Map<String, Value>, k: &str) -> String {
 fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
     let Value::Object(p) = params.0 else { error!("params must be a JSON object") };
     check_datasource_name(name);
-    if let Some(types) = dependent_types(&server_name(name)) {
+    if let Some(types) = dependent_types(name) {
         error!(
             "datasource '{name}' backs virtual types ({types}); replacing it would drop them. \
              Drop those first, or materialize them"
         );
     }
-    let srv = server_name(name);
     let engine = engine.to_ascii_lowercase();
     let host = need(&p, "host");
     let user = need(&p, "user");
@@ -92,7 +312,7 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
         }
     }
 
-    let (fdw, server_opts, mapping_opts) = match engine.as_str() {
+    let (fdw, server_opts, mapping_pairs): (&str, String, Vec<(&str, String)>) = match engine.as_str() {
         "postgres" | "postgresql" => {
             let port = param(&p, "port").unwrap_or_else(|| "5432".into());
             let db = need(&p, "database");
@@ -102,7 +322,7 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
                     "host {}, port {}, dbname {}, use_remote_estimate 'true', fetch_size '1000'",
                     lit(&host), lit(&port), lit(&db)
                 ),
-                format!("user {}, password {}", lit(&user), lit(&password)),
+                vec![("user", user.clone()), ("password", password.clone())],
             )
         }
         // `mariadb` 는 MySQL 과 같은 통신 규약이고 `mysql_fdw` 가 그대로 붙는다.
@@ -116,7 +336,7 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
                 // the connection's character set; mysql_fdw's default ("auto") follows the server
                 // process locale, which is C here — Korean text would come back as '?'
                 format!("host {}, port {}, character_set 'utf8mb4'", lit(&host), lit(&port)),
-                format!("username {}, password {}", lit(&user), lit(&password)),
+                vec![("username", user.clone()), ("password", password.clone())],
             )
         }
         // Oracle: an Easy Connect string. The schema is the owner, in Oracle's own case (usually upper).
@@ -128,7 +348,7 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
             (
                 "oracle_fdw",
                 format!("dbserver {}", lit(&format!("//{host}:{port}/{service}"))),
-                format!("user {}, password {}", lit(&user), lit(&password)),
+                vec![("user", user.clone()), ("password", password.clone())],
             )
         }
         // SQL Server (and Azure SQL) over TDS 7.2. With 7.3+ the server sends DATE/TIME/DATETIME2 as
@@ -145,7 +365,7 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
                     "servername {}, port {}, database {}, tds_version '7.2', character_set 'UTF-8'",
                     lit(&host), lit(&port), lit(&db)
                 ),
-                format!("username {}, password {}", lit(&user), lit(&password)),
+                vec![("username", user.clone()), ("password", password.clone())],
             )
         }
         // Databricks SQL warehouse over its Statement Execution API (databricks_fdw, HTTPS + token).
@@ -164,7 +384,7 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
             if let Some(c) = param(&p, "catalog") {
                 opts.push(format!("catalog {}", lit(&c)));
             }
-            ("databricks_fdw", opts.join(", "), format!("user {}, password {}", lit(&user), lit(&password)))
+            ("databricks_fdw", opts.join(", "), vec![("user", user.clone()), ("password", password.clone())])
         }
         other => error!(
             "unsupported datasource engine '{other}': postgres, mysql, mariadb, mindsdb, oracle, sqlserver, databricks"
@@ -173,17 +393,13 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
 
     Spi::run(&format!("CREATE EXTENSION IF NOT EXISTS {fdw}"))
         .unwrap_or_else(|e| error!("{fdw} is not available: {e}"));
-    Spi::run(&format!("DROP SERVER IF EXISTS {} CASCADE", ident(&srv))).ok();
-    Spi::run(&format!(
-        "CREATE SERVER {} FOREIGN DATA WRAPPER {fdw} OPTIONS ({server_opts})",
-        ident(&srv)
-    ))
-    .unwrap_or_else(|e| error!("failed to create server for '{name}': {e}"));
-    Spi::run(&format!(
-        "CREATE USER MAPPING FOR PUBLIC SERVER {} OPTIONS ({mapping_opts})",
-        ident(&srv)
-    ))
-    .unwrap_or_else(|e| error!("failed to create user mapping for '{name}': {e}"));
+    // registered again: its old tables go (as they went with its own server before), the
+    // server stays for whoever else shares it
+    drop_owned_tables(name);
+    let mapping_opts =
+        mapping_pairs.iter().map(|(k, v)| format!("{k} {}", lit(v))).collect::<Vec<_>>().join(", ");
+    let key = mapping_key(&mapping_pairs.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>());
+    let srv = attach_server(name, fdw, &server_opts, &mapping_opts, &key);
 
     let mut shown = p.clone();
     shown.remove("password");
@@ -195,6 +411,7 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
         &[name.into(), engine.as_str().into(), srv.as_str().into(), JsonB(Value::Object(shown)).into()],
     )
     .expect("datasource registration failed");
+    drop_unused_servers();
 
     // A datasource that names its schema (PostgreSQL) or database (MySQL) is
     // imported whole, into a local schema of the datasource's own name — so its
@@ -216,14 +433,8 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
             Spi::run(&format!("CREATE SCHEMA IF NOT EXISTS {local}")).expect("schema");
             import_schema(&engine, &srv, &remote, "", name)
                 .unwrap_or_else(|e| error!("failed to import '{remote}' from '{name}': {e}"));
-            protect_server(&srv);
-            one::<i64>(
-                "SELECT count(*) FROM pg_foreign_table ft JOIN pg_foreign_server s ON s.oid = ft.ftserver
-                  WHERE s.srvname = $1",
-                &[srv.as_str().into()],
-            )
-            .ok()
-            .flatten()
+            protect_tables(name);
+            Some(foreign_table_count(name))
         }
         None => None,
     };
@@ -233,18 +444,20 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
     }
 }
 
-/// Give every foreign table of a server the trigger that refuses writes, where
+/// Give every foreign table of a datasource the trigger that refuses writes, where
 /// it does not have it yet.
-fn protect_server(server: &str) {
+fn protect_tables(ds: &str) {
     let tables: Vec<String> = Spi::connect(|c| {
         c.select(
-            "SELECT format('%I.%I', n.nspname, c.relname) FROM pg_foreign_table ft
-               JOIN pg_foreign_server s ON s.oid = ft.ftserver
-               JOIN pg_class c ON c.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-              WHERE s.srvname = $1
-                AND NOT EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid = c.oid AND t.tgname = 'og_read_only')",
+            &format!(
+                "SELECT format('%I.%I', n.nspname, c.relname) FROM pg_foreign_table ft
+                   JOIN pg_class c ON c.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+                  WHERE {}
+                    AND NOT EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid = c.oid AND t.tgname = 'og_read_only')",
+                owns_sql("$1", "n.nspname")
+            ),
             None,
-            &[server.into()],
+            &[ds.into()],
         )
         .expect("foreign table scan failed")
         .filter_map(|r| r.get::<String>(1).ok().flatten())
@@ -327,7 +540,7 @@ fn import_schema(engine: &str, srv: &str, remote: &str, clause: &str, local: &st
 
     if mysql {
         let names = MYSQL_SPATIAL.iter().map(|t| lit(t)).collect::<Vec<_>>().join(", ");
-        for (table, column, _) in typed_columns(srv, &format!("t.typname IN ({names})")) {
+        for (table, column, _) in typed_columns(local, &format!("t.typname IN ({names})")) {
             Spi::run(&format!("ALTER FOREIGN TABLE {table} ALTER COLUMN {} TYPE bytea", ident(&column))).expect("retype");
         }
         for t in MYSQL_SPATIAL {
@@ -335,7 +548,7 @@ fn import_schema(engine: &str, srv: &str, remote: &str, clause: &str, local: &st
         }
     }
     for (qualified, new_schema, nsp, typ, labels) in shims {
-        let cols = typed_columns(srv, &format!("t.oid = {}::regtype", lit(&qualified)));
+        let cols = typed_columns(local, &format!("t.oid = {}::regtype", lit(&qualified)));
         // off the placeholder first: the local enum may want its name (datasource named like the remote schema)
         for (table, column, array) in &cols {
             let to = if *array { "text[]" } else { "text" };
@@ -366,21 +579,22 @@ fn import_schema(engine: &str, srv: &str, remote: &str, clause: &str, local: &st
     Ok(())
 }
 
-/// Columns of the server's foreign tables whose type (or element type) matches `cond` on `pg_type t`:
-/// (qualified table, column, is it the array type).
-fn typed_columns(srv: &str, cond: &str) -> Vec<(String, String, bool)> {
+/// Columns of the foreign tables in local schema `local` whose type (or element type) matches
+/// `cond` on `pg_type t`: (qualified table, column, is it the array type). By schema, not server:
+/// a server is shared by the datasources of one connection.
+fn typed_columns(local: &str, cond: &str) -> Vec<(String, String, bool)> {
     Spi::connect(|c| {
         c.select(
             &format!(
                 "SELECT format('%I.%I', n.nspname, cl.relname), a.attname::text, a.atttypid = t.typarray
-                   FROM pg_foreign_table ft JOIN pg_foreign_server s ON s.oid = ft.ftserver
+                   FROM pg_foreign_table ft
                    JOIN pg_class cl ON cl.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = cl.relnamespace
                    JOIN pg_attribute a ON a.attrelid = cl.oid AND a.attnum > 0 AND NOT a.attisdropped
                    JOIN pg_type t ON a.atttypid IN (t.oid, t.typarray)
-                  WHERE s.srvname = $1 AND {cond}"
+                  WHERE n.nspname = $1 AND {cond}"
             ),
             None,
-            &[srv.into()],
+            &[local.into()],
         )
         .expect("column scan failed")
         .filter_map(|r| Some((r.get::<String>(1).ok()??, r.get::<String>(2).ok()??, r.get::<bool>(3).ok()??)))
@@ -450,13 +664,14 @@ fn check_datasource_name(name: &str) {
     }
 }
 
-/// Virtual types whose storage reads this server's foreign tables — directly, or
-/// through views built on them. Dropping the server would take them along.
-fn dependent_types(server: &str) -> Option<String> {
+/// Virtual types whose storage reads this datasource's foreign tables — directly, or
+/// through views built on them. Dropping the tables would take them along.
+fn dependent_types(ds: &str) -> Option<String> {
     one::<String>(
-        "WITH RECURSIVE dep(oid) AS (
+        &format!("WITH RECURSIVE dep(oid) AS (
              SELECT ft.ftrelid FROM pg_foreign_table ft
-               JOIN pg_foreign_server s ON s.oid = ft.ftserver WHERE s.srvname = $1
+               JOIN pg_class c ON c.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE {}
              UNION
              SELECT r.ev_class FROM dep
                JOIN pg_depend d ON d.refobjid = dep.oid AND d.classid = 'pg_rewrite'::regclass
@@ -464,8 +679,8 @@ fn dependent_types(server: &str) -> Option<String> {
          SELECT string_agg(DISTINCT t.name, ', ' ORDER BY t.name)
            FROM dep JOIN pg_class c ON c.oid = dep.oid AND c.relkind = 'v'
            JOIN pg_namespace n ON n.oid = c.relnamespace
-           JOIN og_catalog.type t ON t.storage_table = n.nspname || '.' || c.relname",
-        &[server.into()],
+           JOIN og_catalog.type t ON t.storage_table = n.nspname || '.' || c.relname", owns_sql("$1", "n.nspname")),
+        &[ds.into()],
     )
     .ok()
     .flatten()
@@ -475,16 +690,25 @@ fn dependent_types(server: &str) -> Option<String> {
 /// Refused while virtual types still read from it.
 #[pg_extern]
 fn og_drop_datasource(name: &str) -> String {
-    let srv = one::<String>("SELECT server_name FROM og_catalog.datasource WHERE name = $1", &[name.into()])
+    one::<String>("SELECT server_name FROM og_catalog.datasource WHERE name = $1", &[name.into()])
         .ok()
         .flatten()
         .unwrap_or_else(|| error!("datasource '{name}' is not registered"));
-    if let Some(types) = dependent_types(&srv) {
+    if let Some(types) = dependent_types(name) {
         error!("datasource '{name}' still backs virtual types ({types}); drop or materialize them first");
     }
-    Spi::run(&format!("DROP SERVER IF EXISTS {} CASCADE", ident(&srv)))
-        .unwrap_or_else(|e| error!("failed to drop server of '{name}': {e}"));
-    // Only ever held foreign tables, which went with the server, and the enums made for them
+    let ext_schemas: Vec<String> = Spi::connect(|c| {
+        c.select(
+            &format!("SELECT n.nspname::text FROM pg_namespace n WHERE n.nspname <> $1 AND {}", owns_sql("$1", "n.nspname")),
+            None,
+            &[name.into()],
+        )
+        .expect("schema scan failed")
+        .filter_map(|r| r.get::<String>(1).ok().flatten())
+        .collect()
+    });
+    drop_owned_tables(name);
+    // Only ever held foreign tables, dropped just now, and the enums made for them
     // (import_schema) — those of the og_ext_* schemas of single imports too.
     let enums: Vec<String> = Spi::connect(|c| {
         c.select(
@@ -502,8 +726,13 @@ fn og_drop_datasource(name: &str) -> String {
         Spi::run(&format!("DROP TYPE IF EXISTS {t}")).ok();
     }
     Spi::run(&format!("DROP SCHEMA IF EXISTS {} RESTRICT", ident(name))).ok();
+    for s in ext_schemas {
+        Spi::run(&format!("DROP SCHEMA IF EXISTS {} RESTRICT", ident(&s))).ok();
+    }
     Spi::run_with_args("DELETE FROM og_catalog.datasource WHERE name = $1", &[name.into()])
         .expect("datasource removal failed");
+    // the server goes with the last datasource on it
+    drop_unused_servers();
     format!("datasource {name} dropped")
 }
 
@@ -539,14 +768,8 @@ fn og_refresh_datasource(name: &str) -> String {
     };
     import_schema(&engine, &srv, &remote, &except, name)
         .unwrap_or_else(|e| error!("failed to refresh '{name}': {e}"));
-    protect_server(&srv);
-    let now = one::<i64>(
-        "SELECT count(*) FROM pg_foreign_table ft JOIN pg_foreign_server s ON s.oid = ft.ftserver WHERE s.srvname = $1",
-        &[srv.as_str().into()],
-    )
-    .ok()
-    .flatten()
-    .unwrap_or(0);
+    protect_tables(name);
+    let now = foreign_table_count(name);
     report_vanished(name, &srv);
     format!("datasource {name}: {} new tables, {now} in all", now - have.len() as i64)
 }
@@ -583,10 +806,10 @@ fn report_vanished(ds: &str, srv: &str) {
                FROM pg_foreign_table ft
                JOIN pg_foreign_server s ON s.oid = ft.ftserver
                JOIN pg_class c ON c.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-              WHERE s.srvname = $1
+              WHERE s.srvname = $1 AND n.nspname = $2
               ORDER BY 2, 3",
             None,
-            &[srv.into()],
+            &[srv.into(), ds.into()],
         )
         .expect("foreign table scan failed")
         .filter_map(|r| Some((r.get::<String>(1).ok()??, r.get::<String>(2).ok()??, r.get::<String>(3).ok()??)))
@@ -808,7 +1031,7 @@ fn import_foreign(datasource: &str, remote: &str) -> (String, String) {
         .unwrap_or_default();
     import_schema(&engine, &srv, rschema, &format!(" LIMIT TO ({})", ident(rtable)), &lschema)
         .unwrap_or_else(|e| error!("failed to import {remote} from '{datasource}': {e}"));
-    protect_server(&srv);
+    protect_tables(datasource);
     (lschema, rtable.to_string())
 }
 
@@ -1251,10 +1474,13 @@ pub fn virtual_source(tid: i32) -> Option<String> {
 /// remote `database.table`, so that is tried second, against the table options.
 fn datasource_of(relation: &str) -> Option<String> {
     let by_local = one::<String>(
-        "SELECT d.name FROM pg_foreign_table ft
-           JOIN pg_foreign_server s ON s.oid = ft.ftserver
-           JOIN og_catalog.datasource d ON d.server_name = s.srvname
-          WHERE ft.ftrelid = to_regclass($1)",
+        &format!(
+            "SELECT d.name FROM pg_foreign_table ft
+               JOIN pg_class c ON c.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+               JOIN og_catalog.datasource d ON {}
+              WHERE ft.ftrelid = to_regclass($1)",
+            owns_sql("d.name", "n.nspname")
+        ),
         &[relation.into()],
     )
     .ok()
@@ -1264,11 +1490,14 @@ fn datasource_of(relation: &str) -> Option<String> {
     }
     let (db, table) = relation.split_once('.')?;
     one::<String>(
-        "SELECT d.name FROM pg_foreign_table ft
-           JOIN pg_foreign_server s ON s.oid = ft.ftserver
-           JOIN og_catalog.datasource d ON d.server_name = s.srvname
-          WHERE ft.ftoptions @> ARRAY['dbname=' || $1, 'table_name=' || $2]
-          ORDER BY d.name LIMIT 1",
+        &format!(
+            "SELECT d.name FROM pg_foreign_table ft
+               JOIN pg_class c ON c.oid = ft.ftrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+               JOIN og_catalog.datasource d ON {}
+              WHERE ft.ftoptions @> ARRAY['dbname=' || $1, 'table_name=' || $2]
+              ORDER BY d.name LIMIT 1",
+            owns_sql("d.name", "n.nspname")
+        ),
         &[db.into(), table.into()],
     )
     .ok()
