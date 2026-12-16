@@ -1513,9 +1513,18 @@ fn bulk_create(
                 }
                 let tid = crate::catalog::types::resolve_or_create_label_set(gid, graph, &r.types[..1], "relation");
                 let payloads: Vec<Value> = envs.iter().map(|env| props_json(&r.props, env, params)).collect();
+                let ends = r.var.as_ref().map(|_| (src.clone(), dst.clone()));
                 let ids = crate::storage::create_edges_bulk(tid, &r.types[0], src, dst, payloads);
-                if let Some(v) = &r.var {
-                    bind_bulk(envs, v, &ids, clauses_read(rest, v), None);
+                if let (Some(v), Some((src, dst))) = (&r.var, ends) {
+                    if clauses_read_as(rest, v, true) {
+                        bind_bulk(envs, v, &ids, true, None);
+                    } else {
+                        // With its type and ends, as a row-by-row CREATE binds
+                        // one: `type(w)` needs no read either (D48).
+                        for (env, (id, (s, d))) in envs.iter_mut().zip(ids.iter().zip(src.iter().zip(&dst))) {
+                            env.insert(v.clone(), json!({ "_id": id, "_type": r.types[0], "_src": s, "_dst": d }));
+                        }
+                    }
                 }
             }
         }
@@ -1529,13 +1538,41 @@ fn expr_mentions(e: &Expr, var: &str) -> bool {
     format!("{e:?}").contains(&format!("Var({var:?})"))
 }
 
-/// Does `e` mention `var` in any way — as a variable, as the subject of a map
-/// projection, or inside a pattern? Conservative, from the debug form.
-fn mentions(e: &Expr, var: &str) -> bool {
-    let d = format!("{e:?}");
+/// Does the debug form `d` of an expression mention `var` in any way — as a
+/// variable, as the subject of a map projection, or inside a pattern?
+/// Conservative.
+fn mentioned_in(d: &str, var: &str) -> bool {
     d.contains(&format!("Var({var:?})"))
         || d.contains(&format!("var: {var:?}"))
         || d.contains(&format!("var: Some({var:?})"))
+}
+
+/// [`mentions`], leaving out `id(var)`, `elementId(var)` and `labels(var)`
+/// — and with `rel`, `type(var)` — the functions a binding without the
+/// element's properties answers as one with them does: `{_id}` for a node
+/// (`labels` reads the type from the id), `{_id, _type, _src, _dst}` for a
+/// relationship (D48: `CREATE … RETURN id(w)` read every `w` back).
+fn reads_beyond_identity(e: &Expr, var: &str, rel: bool) -> bool {
+    let d = format!("{e:?}");
+    const HEAD: &str = "Func { name: \"";
+    let tail = format!("\", args: [Var({var:?})], distinct: false }}");
+    let mut kept = String::with_capacity(d.len());
+    let mut rest = d.as_str();
+    while let Some(i) = rest.find(HEAD) {
+        let after = &rest[i + HEAD.len()..];
+        let name = after.split('"').next().unwrap_or_default().to_ascii_lowercase();
+        let identity = matches!(name.as_str(), "id" | "elementid" | "labels") || (rel && name == "type");
+        if identity && after[name.len()..].starts_with(&tail) {
+            kept.push_str(&rest[..i]);
+            kept.push_str("Lit(Null)");
+            rest = &after[name.len() + tail.len()..];
+        } else {
+            kept.push_str(&rest[..i + HEAD.len()]);
+            rest = after;
+        }
+    }
+    kept.push_str(rest);
+    mentioned_in(&kept, var)
 }
 
 /// Could `clauses` — everything after the point where `var` was bound — read
@@ -1548,9 +1585,16 @@ fn mentions(e: &Expr, var: &str) -> bool {
 /// properties then read from the table), or an item a WITH passes on under
 /// its own name; a WITH that does not pass it on ends its scope. Anything
 /// else that mentions it — an expression, RETURN, SET, MERGE, DELETE, `*` —
-/// counts as reading it.
+/// counts as reading it, except `id(var)`, `elementId(var)` and
+/// `labels(var)`, which need only the id (D48; see `reads_beyond_identity`).
 fn clauses_read(clauses: &[&Clause], var: &str) -> bool {
-    let in_expr = |e: &Expr| mentions(e, var);
+    clauses_read_as(clauses, var, false)
+}
+
+/// [`clauses_read`]; `rel`: `var` is a relationship bound with its type
+/// (`{_id, _type, _src, _dst}`), so `type(var)` does not read it either.
+fn clauses_read_as(clauses: &[&Clause], var: &str, rel: bool) -> bool {
+    let in_expr = |e: &Expr| reads_beyond_identity(e, var, rel);
     let in_props = |props: &[(String, Expr)]| props.iter().any(|(_, e)| in_expr(e));
     let in_pattern = |p: &Pattern| {
         p.path_var.as_deref() == Some(var)
@@ -1622,44 +1666,49 @@ fn clauses_read(clauses: &[&Clause], var: &str) -> bool {
 /// needs the properties it clears, so it counts as reading; so does any
 /// expression naming the variable, and anything `clauses_read` counts.
 fn created_unread(pats: &[Pattern], rest: &[&Clause]) -> Vec<String> {
-    let mut created: Vec<&str> = Vec::new();
+    // (variable, is a relationship)
+    let mut created: Vec<(&str, bool)> = Vec::new();
     for p in pats {
         if p.path_var.is_some() {
             return Vec::new();
         }
         for el in &p.elems {
             match el {
-                PatElem::Node(n) if !n.labels.is_empty() || !n.props.is_empty() => created.extend(n.var.as_deref()),
-                PatElem::Rel(r) => created.extend(r.var.as_deref()),
+                PatElem::Node(n) if !n.labels.is_empty() || !n.props.is_empty() => {
+                    created.extend(n.var.as_deref().map(|v| (v, false)))
+                }
+                PatElem::Rel(r) => created.extend(r.var.as_deref().map(|v| (v, true))),
                 _ => {}
             }
         }
     }
-    let in_clause = |v: &str| {
+    let in_clause = |v: &str, rel: bool| {
         pats.iter().any(|p| {
             p.elems.iter().any(|el| match el {
-                PatElem::Node(n) => n.props.iter().any(|(_, e)| mentions(e, v)),
-                PatElem::Rel(r) => r.props.iter().any(|(_, e)| mentions(e, v)),
+                PatElem::Node(n) => n.props.iter().any(|(_, e)| reads_beyond_identity(e, v, rel)),
+                PatElem::Rel(r) => r.props.iter().any(|(_, e)| reads_beyond_identity(e, v, rel)),
             })
         })
     };
     created
         .into_iter()
-        .filter(|v| !in_clause(v) && !clauses_read_beyond_set(rest, v))
-        .map(str::to_string)
+        .filter(|(v, rel)| !in_clause(v, *rel) && !clauses_read_beyond_set(rest, v, *rel))
+        .map(|(v, _)| v.to_string())
         .collect()
 }
 
 /// `clauses_read`, except that a SET or REMOVE that only writes properties or
 /// labels of `var` — values that do not mention it, a merging map — does not
 /// read it.
-fn clauses_read_beyond_set(clauses: &[&Clause], var: &str) -> bool {
+fn clauses_read_beyond_set(clauses: &[&Clause], var: &str, rel: bool) -> bool {
     for (i, c) in clauses.iter().enumerate() {
         match c {
             Clause::Set(items) | Clause::Remove(items) => {
                 let reads = items.iter().any(|it| match it {
-                    SetOp::Prop { value, .. } => mentions(value, var),
-                    SetOp::Map { var: v, value, merge } => mentions(value, var) || (v == var && !*merge),
+                    SetOp::Prop { value, .. } => reads_beyond_identity(value, var, rel),
+                    SetOp::Map { var: v, value, merge } => {
+                        reads_beyond_identity(value, var, rel) || (v == var && !*merge)
+                    }
                     SetOp::Label { .. } => false,
                 });
                 if reads {
@@ -1667,7 +1716,7 @@ fn clauses_read_beyond_set(clauses: &[&Clause], var: &str) -> bool {
                 }
             }
             Clause::With { proj, .. } => {
-                if clauses_read(&clauses[i..=i], var) {
+                if clauses_read_as(&clauses[i..=i], var, rel) {
                     return true;
                 }
                 let passed = proj
@@ -1679,7 +1728,7 @@ fn clauses_read_beyond_set(clauses: &[&Clause], var: &str) -> bool {
                 }
             }
             _ => {
-                if clauses_read(&clauses[i..=i], var) {
+                if clauses_read_as(&clauses[i..=i], var, rel) {
                     return true;
                 }
             }
@@ -2598,4 +2647,31 @@ fn describe(elems: &[PatElem]) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expr(s: &str) -> Expr {
+        match parser::parse(&format!("RETURN {s} AS x")).unwrap().clauses.remove(0) {
+            Clause::Return(p) => p.items[0].expr.clone(),
+            _ => unreachable!(),
+        }
+    }
+
+    /// D48: the functions a binding without the element's properties
+    /// answers as well do not count as reading it.
+    #[test]
+    fn identity_functions_do_not_read() {
+        for s in ["id(w)", "elementId(w)", "ID(w)", "labels(w)", "[id(w), elementId(w)]", "id(w) + 1", "toString(id(w))", "x"] {
+            assert!(!reads_beyond_identity(&expr(s), "w", false), "{s}");
+        }
+        assert!(!reads_beyond_identity(&expr("type(w)"), "w", true));
+        for s in ["w", "w.k", "type(w)", "properties(w)", "keys(w)", "id(w) + w.k", "w {.k}", "[x IN [w] | id(x)]", "id(ww) + w.k"] {
+            assert!(reads_beyond_identity(&expr(s), "w", false), "{s}");
+        }
+        assert!(reads_beyond_identity(&expr("startNode(w)"), "w", true));
+        assert!(!reads_beyond_identity(&expr("id(ww)"), "w", false));
+    }
 }
