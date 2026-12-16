@@ -396,7 +396,7 @@ AST 근거: [engine/src/cypher/ast.rs:73](../../engine/src/cypher/ast.rs#L73) `E
 | 그래프 | `elementId(v)` | 위의 `::text` |
 | 그래프 | `labels(n)` | `og_supertypes()`를 이름으로 펼친 **jsonb 배열** — 상위 체인 전체 |
 | 그래프 | `type(r)` | `og_type_name(...)` |
-| 그래프 | `nodes(p)`, `relationships(p)` | 경로 표현식 그대로 |
+| 그래프 | `nodes(p)`, `relationships(p)` | 경로의 노드·관계를 순서대로(`RETURN n`·`RETURN r`의 값). 경로 값 `p`는 관계 id 목록, `length(p)`는 관계 수, 맞지 않은 `OPTIONAL MATCH`의 경로는 null |
 | 리스트 | `length`, `size` | `jsonb_array_length` |
 | 리스트 | `keys` | `to_jsonb(ARRAY(SELECT jsonb_object_keys(…)))` |
 | 리스트 | `element_at(l, i)` | `(l -> (i)::int)` |

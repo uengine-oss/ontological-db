@@ -18,7 +18,11 @@ pub fn eval(e: &Expr, env: &Env, params: &Value) -> Result<Value, String> {
         Expr::Lit(Lit::Bool(b)) => json!(b),
         Expr::Lit(Lit::Null) => Value::Null,
         Expr::Param(p) => params.get(p).cloned().unwrap_or(Value::Null),
-        Expr::Var(v) => env.get(v).cloned().unwrap_or(Value::Null),
+        // A path is carried with its nodes; its value is its relationships (D47).
+        Expr::Var(v) => match env.get(v) {
+            Some(p) if is_carried_path(p) => p["_og_rels"].clone(),
+            other => other.cloned().unwrap_or(Value::Null),
+        },
         Expr::Prop(base, p) => {
             let b = eval(base, env, params)?;
             b.get(p).cloned().unwrap_or(Value::Null)
@@ -90,6 +94,14 @@ pub fn eval(e: &Expr, env: &Env, params: &Value) -> Result<Value, String> {
                 Some(e) => eval(e, env, params)?,
                 None => Value::Null,
             }
+        }
+        Expr::Func { name, args, .. }
+            if args.len() == 1
+                && (name.eq_ignore_ascii_case("nodes") || name.eq_ignore_ascii_case("relationships"))
+                && matches!(&args[0], Expr::Var(v) if env.get(v).is_some_and(is_carried_path)) =>
+        {
+            let Expr::Var(v) = &args[0] else { unreachable!() };
+            path_elements(&env[v], name.eq_ignore_ascii_case("relationships"))
         }
         Expr::Func { name, args, .. } => {
             let a: Vec<Value> =
@@ -606,6 +618,29 @@ pub(crate) fn has_labels(id: i64, labels: &[String]) -> Result<bool, String> {
     .map_err(|e| format!("label predicate failed: {e}"))?;
     LABEL_CACHE.with(|c| c.borrow_mut().insert((tid, want), b));
     Ok(b)
+}
+
+/// A path variable's binding on the write path: its relationships (the
+/// path's value) and its node ids, as the read part's SQL carries them
+/// (`Compiler::path_carried_sql`, D47).
+pub fn is_carried_path(v: &Value) -> bool {
+    matches!(v, Value::Object(m) if m.len() == 2 && m.contains_key("_og_rels") && m.contains_key("_og_nodes"))
+}
+
+/// `nodes(p)` / `relationships(p)` of a carried path: each element as the
+/// read path gives it, read as the calling role (`element_value`).
+fn path_elements(p: &Value, rels: bool) -> Value {
+    let key = if rels { "_og_rels" } else { "_og_nodes" };
+    let Value::Array(xs) = &p[key] else { return Value::Null };
+    Value::Array(
+        xs.iter()
+            .map(|x| match x.as_i64() {
+                Some(id) => super::node_read::element_value(id, crate::id::id_type(id), rels).unwrap_or(Value::Null),
+                // A virtual relationship's value is already the relationship.
+                None => x.clone(),
+            })
+            .collect(),
+    )
 }
 
 fn is_identity(v: &Value, k: &str) -> bool {

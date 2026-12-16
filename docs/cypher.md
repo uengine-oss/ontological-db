@@ -137,6 +137,23 @@ only when a trail leads back to it; before 2026-12-09 an undirected
 reachability query (`MATCH (a)-[*]-(b) RETURN DISTINCT b`) listed `a` whenever
 it had a neighbour.
 
+A path variable (`p = (a)-[:K*1..3]->(b)`) is a list of the ids of the
+path's relationships, in order — the same value for fixed and
+variable-length hops, which are spliced in: `[e1, e2, e3]`, `[]` for a
+path of length 0 (`*0..`, or `p = (a)`). `length(p)` is the number of
+relationships. `nodes(p)` lists the path's nodes in order, start first,
+each as `RETURN n` gives it; `relationships(p)` its relationships as
+`RETURN r` gives them (`[]` for length 0). Both read their elements per id
+as the calling role, and work after `WITH p` and after a write clause. An
+`OPTIONAL MATCH` that matched nothing binds the path to null, so `length`,
+`nodes` and `relationships` of it are null too. (Before 2026-12-16 a
+variable-length hop was one nested element — `length(p)` was 1 for every
+such path —, an unmatched optional path was `[null]` of length 1, and
+`nodes(p)` / `relationships(p)` returned the path value itself.) A
+variable-length relationship variable (`[r:K*1..3]`) is still the list of
+the relationships' ids. Queries that do not use the path variable compile
+as before.
+
 When a pattern with no upper bound (`*`, `*n..`) was actually cut — a path
 reached the cap and could have gone on by a relationship not already on it —
 the query raises one NOTICE per statement:

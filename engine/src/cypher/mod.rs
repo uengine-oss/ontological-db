@@ -571,6 +571,9 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
         if proj.items.is_empty() {
             envs.push(HashMap::new());
         } else {
+            // A path variable comes with its nodes, for `nodes(p)` after the
+            // write (D47); `eval` reads its value as the path's.
+            c.set_carry_paths(true);
             let compiled = match c.build_select_pub(&proj) {
                 Ok(v) => v,
                 Err(e) => error!("cypher error: {e}"),
@@ -805,7 +808,7 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
             continue;
         }
         let Clause::With { proj, where_ } = write_clauses[end] else { unreachable!() };
-        let mut with = project::Projector::new(proj);
+        let mut with = project::Projector::for_with(proj);
         for env in kept.iter_mut() {
             if !written.is_empty() {
                 catch_up(env, &written);
@@ -908,6 +911,9 @@ fn read_after_write(
     let simple = clauses.iter().all(|c| matches!(c, Clause::Match { .. } | Clause::Unwind { .. }));
     let (passed, sent): (Vec<String>, Vec<String>) =
         names.into_iter().partition(|k| simple && !named.contains(&format!("{k:?}")));
+    // The sent variables that are paths, carried with their nodes (D47).
+    let paths: Vec<String> =
+        sent.iter().filter(|k| rows.iter().any(|env| env.get(*k).is_some_and(eval::is_carried_path))).cloned().collect();
     // What is sent comes back from SQL (or is not needed after): taken out of
     // the rows, not copied; the rows keep what passes through.
     let mut rows = rows;
@@ -940,13 +946,13 @@ fn read_after_write(
     // same key parts and the same reasons not to keep it). D44: compiling it
     // was a fixed 0.2 ms of every such statement.
     let later: String = rest.iter().map(|c| format!("{c:?}")).collect();
-    let key = (graph.to_string(), format!("{named}\u{1}{}\u{1}{later}", sent.join(",")), schema_epoch(), max_var_length());
+    let key = (graph.to_string(), format!("{named}\u{1}{}\u{1}{later}\u{1}{}", sent.join(","), paths.join(",")), schema_epoch(), max_var_length());
     let hit = RAW_CACHE.with(|c| c.borrow().get(&key).cloned());
     let (sql, slim, ordered) = match hit {
         Some(v) => v,
         None => {
             views::take_created_view();
-            let v = compile_after_write(graph, clauses, rest, &sent);
+            let v = compile_after_write(graph, clauses, rest, &sent, &paths);
             let in_flight = views::take_created_view()
                 || crate::spiu::one::<i32>("SELECT graph_id FROM og_catalog.graph WHERE name = $1", &[graph.into()])
                     .ok()
@@ -1009,7 +1015,7 @@ thread_local! {
 /// The SQL of `read_after_write`: `UNWIND $__og_rows`, each sent variable out
 /// of it under its own name, the clauses, and every variable bound after them
 /// that a later clause names (a node only read by id comes out as its id).
-fn compile_after_write(graph: &str, clauses: &[&Clause], rest: &[&Clause], sent: &[String]) -> (String, Vec<String>, bool) {
+fn compile_after_write(graph: &str, clauses: &[&Clause], rest: &[&Clause], sent: &[String], paths: &[String]) -> (String, Vec<String>, bool) {
     const ROWS: &str = "__og_rows";
     const ROW: &str = "__og_r";
     const ORD: &str = "__og_i";
@@ -1036,6 +1042,9 @@ fn compile_after_write(graph: &str, clauses: &[&Clause], rest: &[&Clause], sent:
     (|| -> Result<(String, Vec<String>, bool), String> {
         c.compile_unwind_numbered(&Expr::Param(ROWS.into()), ROW, ORD)?;
         c.compile_read_clause(&carry)?;
+        for p in paths {
+            c.rebind_carried_path(p);
+        }
         for cl in clauses {
             c.compile_read_clause(cl)?;
         }
@@ -1061,6 +1070,7 @@ fn compile_after_write(graph: &str, clauses: &[&Clause], rest: &[&Clause], sent:
                 .collect(),
             ..Default::default()
         };
+        c.set_carry_paths(true);
         c.build_select_pub(&proj).map(|compiled| (compiled.sql, slim.clone(), ordered))
     })()
     .unwrap_or_else(|e| error!("cypher error: {e}"))

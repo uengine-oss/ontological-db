@@ -77,6 +77,8 @@ pub struct Projector<'a> {
     rows: Vec<(Map<String, Value>, Vec<Value>)>,
     groups: Vec<Group>,
     index: HashMap<String, usize>,
+    /// A `WITH`: a path variable passes on as carried, with its nodes (D47).
+    keep_paths: bool,
 }
 
 impl<'a> Projector<'a> {
@@ -105,6 +107,21 @@ impl<'a> Projector<'a> {
             rows: Vec::new(),
             groups: Vec::new(),
             index: HashMap::new(),
+            keep_paths: false,
+        }
+    }
+
+    /// For a `WITH`, whose rows are bindings: a path variable it names keeps
+    /// its nodes for `nodes(p)` further on (D47).
+    pub fn for_with(proj: &'a Projection) -> Self {
+        Projector { keep_paths: true, ..Self::new(proj) }
+    }
+
+    /// An item's value: a path variable as it is carried when `keep_paths`.
+    fn item_value(e: &Expr, env: &Env, params: &Value, keep_paths: bool) -> Result<Value, String> {
+        match e {
+            Expr::Var(v) if keep_paths && env.get(v).is_some_and(eval::is_carried_path) => Ok(env[v].clone()),
+            _ => eval::eval_or_null(e, env, params),
         }
     }
 
@@ -121,6 +138,10 @@ impl<'a> Projector<'a> {
 
     /// One row's projection, without aggregates: `WITH a, b.x AS y` (and `*`).
     pub fn project_row(proj: &Projection, env: &Env, params: &Value) -> Result<Map<String, Value>, String> {
+        Self::project_row_as(proj, env, params, true)
+    }
+
+    fn project_row_as(proj: &Projection, env: &Env, params: &Value, keep_paths: bool) -> Result<Map<String, Value>, String> {
         let mut out = Map::new();
         for item in &proj.items {
             if matches!(item.expr, Expr::Star) {
@@ -130,14 +151,14 @@ impl<'a> Projector<'a> {
                 continue;
             }
             let name = item.alias.clone().unwrap_or_else(|| item.expr.default_alias());
-            out.insert(name, eval::eval_or_null(&item.expr, env, params)?);
+            out.insert(name, Self::item_value(&item.expr, env, params, keep_paths)?);
         }
         Ok(out)
     }
 
     pub fn push(&mut self, env: &Env, params: &Value) -> Result<(), String> {
         if !self.aggregating {
-            let row = Self::project_row(self.proj, env, params)?;
+            let row = Self::project_row_as(self.proj, env, params, self.keep_paths)?;
             let mut keys = Vec::with_capacity(self.order.len());
             if !self.order.is_empty() {
                 // ORDER BY sees the row's variables and the projection's aliases.
@@ -155,7 +176,7 @@ impl<'a> Projector<'a> {
         let mut keys = Vec::new();
         for (item, lifted) in self.proj.items.iter().zip(&self.items) {
             if !item.expr.is_aggregate() {
-                keys.push(eval::eval_or_null(lifted, env, params)?);
+                keys.push(Self::item_value(lifted, env, params, self.keep_paths)?);
             }
         }
         let id = Value::Array(keys.clone()).to_string();

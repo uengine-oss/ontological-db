@@ -89,8 +89,10 @@ INSERT INTO cases VALUES
      'og__reach', '6', '1'),
   ('path variable',    $$MATCH p = (s:P {name:'c'})-[:K*]->(n) RETURN n.name AS x$$,
      'og__trails', 'd,q1,q2,r1', 'd,q1'),
+  -- a -> q1 -> q2 -> r1 and a -> b -> c -> q1 -> q2 -> r1; before D47 (E22)
+  -- a variable-length path had one element, and this was '1,1'
   ('path nodes',       $$MATCH p = (s:P {name:'a'})-[:K*]->(n:R) RETURN size(relationships(p)) AS x$$,
-     'og__trails', '1,1', ''),
+     'og__trails', '3,5', ''),
   ('relationship var', $$MATCH (s:P {name:'c'})-[r:K*]->(n) RETURN n.name AS x$$,
      'og__trails', 'd,q1,q2,r1', 'd,q1'),
   ('undirected',       $$MATCH (s:Q {name:'q1'})-[:K*]-(n) RETURN DISTINCT n.name AS x$$,

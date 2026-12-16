@@ -158,7 +158,10 @@ fn blind_expr(e: &Expr) -> bool {
 pub enum Bind {
     Node { alias: String, tid: Option<i32> },
     Rel { alias: Option<String>, tid: Option<i32>, id_expr: String },
-    Path { hops_expr: String },
+    /// A path: its relationships (the path's value, a jsonb array of their
+    /// ids) and, for a pattern's path variable, the jsonb array of its node
+    /// ids in order (D47). None: a variable-length relationship variable.
+    Path { hops_expr: String, nodes_expr: Option<String> },
     Scalar { sql: String },
 }
 
@@ -257,6 +260,11 @@ pub struct Compiler {
     /// The schema version this compile is under: given by `compile_cached`,
     /// which read it for its cache key, or read when first needed (D45).
     epoch: std::cell::Cell<Option<i64>>,
+    /// Set while a projection hands its rows on rather than returning them
+    /// (`WITH`, the write path's bindings): a path variable is projected with
+    /// its nodes (`path_carried_sql`), and its column is named here (D47).
+    carry_paths: bool,
+    carried_path_cols: Vec<String>,
 }
 
 /// The types of one graph with their parents, as `labeling::graph_hierarchy`
@@ -490,6 +498,8 @@ impl Compiler {
             rebound_ahead: false,
             graph_types: std::cell::RefCell::new(None),
             epoch: std::cell::Cell::new(None),
+            carry_paths: false,
+            carried_path_cols: Vec::new(),
         }
     }
 
@@ -1491,7 +1501,7 @@ impl Compiler {
             // a hop's edge id: whatever relation its SQL reads is outside too.
             Bind::Rel { alias: None, id_expr: s, .. }
             | Bind::Scalar { sql: s }
-            | Bind::Path { hops_expr: s } => {
+            | Bind::Path { hops_expr: s, .. } => {
                 let quoted = s.match_indices(".\"").map(|(i, _)| &s[..i]).filter_map(|h| {
                     let k = h.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
                     Some(&h[k.map_or(0, |k| k + 1)..]).filter(|a| !a.is_empty())
@@ -1662,7 +1672,12 @@ impl Compiler {
     /// Aggregation works for free — `WITH a, count(*) AS n` is a grouped SELECT,
     /// and the `WHERE` after it filters the grouped rows, which is `HAVING`.
     fn compile_with(&mut self, proj: &Projection, where_: Option<&Expr>) -> CResult<()> {
-        let inner = self.build_tabular(proj)?;
+        let outer_carry = std::mem::replace(&mut self.carry_paths, true);
+        self.carried_path_cols.clear();
+        let inner = self.build_tabular(proj);
+        self.carry_paths = outer_carry;
+        let inner = inner?;
+        let paths = std::mem::take(&mut self.carried_path_cols);
         let alias = self.fresh("w");
         // The SQL type each column had before it crossed as jsonb, where the
         // compiler knows it (D41) — read against the bindings before the horizon.
@@ -1710,6 +1725,9 @@ impl Compiler {
         }
         for (q, _) in quoted.iter().zip(&nodes).filter(|(_, n)| **n) {
             self.carried_nodes.insert(format!("{alias}.{q}"));
+        }
+        for p in &paths {
+            self.rebind_carried_path(p);
         }
 
         // `WITH … WHERE` filters what the horizon produced, so it is compiled
@@ -1801,13 +1819,24 @@ impl Compiler {
             if matches!(item.expr, Expr::Star) {
                 let vars: Vec<String> = self.binds.keys().cloned().collect();
                 for v in vars {
-                    let sql = self.var_value(&v)?;
+                    let sql = match self.path_carried_sql(&v) {
+                        Some(c) => {
+                            self.carried_path_cols.push(v.clone());
+                            c
+                        }
+                        None => self.var_value(&v)?,
+                    };
                     cols.push(format!("{sql} AS c{}", cols.len()));
                     names.push(v);
                 }
                 continue;
             }
             let sql = match &item.expr {
+                Expr::Var(v) if self.path_carried_sql(v).is_some() => {
+                    let name = item.alias.clone().unwrap_or_else(|| item.expr.default_alias());
+                    self.carried_path_cols.push(name);
+                    self.path_carried_sql(v).unwrap_or_default()
+                }
                 // Arithmetic decided at run time whose result can only be a
                 // number (or null, or an error) is projected as the numeric
                 // itself: `jsonb_build_object` renders it as `to_jsonb` did,
@@ -2084,6 +2113,11 @@ impl Compiler {
         let mut prev_node: Option<String> = None;
         let mut pending_rel: Option<&RelPat> = None;
         let mut hop_exprs: Vec<String> = Vec::new();
+        // For a path variable (D47): which hops are variable-length, and the
+        // path's node ids as pieces of a jsonb array — a node's own id, or
+        // the nodes a variable-length hop walked through to its end.
+        let mut hop_var: Vec<bool> = Vec::new();
+        let mut path_nodes: Vec<(String, bool)> = Vec::new();
 
         // `MATCH p = (a)-[*1..3]->(b)` binds the paths themselves, so this
         // pattern must enumerate them however multiplicity-blind the RETURN is.
@@ -2112,6 +2146,13 @@ impl Compiler {
                         self.from.len() > mark && !std::mem::take(&mut self.rebound_ahead);
                     if let (Some(prev), Some(rel)) = (prev_node.clone(), pending_rel.take()) {
                         let hop = self.join_rel(&prev, rel, &alias, optional)?;
+                        if p.path_var.is_some() {
+                            hop_var.push(rel.range.is_some());
+                            path_nodes.push(match rel.range {
+                                Some(_) => (trail_nodes_sql(&format!("{prev}.id"), &hop, &self.trail_edges(rel)), true),
+                                None => (format!("{alias}.id"), false),
+                            });
+                        }
                         hop_exprs.push(hop);
                         // The node is constrained by the hop that reaches it, so
                         // its join has to come *after* the hop's — otherwise the
@@ -2122,6 +2163,9 @@ impl Compiler {
                             self.move_join_to_end(mark);
                         }
                     }
+                    if prev_node.is_none() && p.path_var.is_some() {
+                        path_nodes.push((format!("{alias}.id"), false));
+                    }
                     prev_node = Some(alias);
                 }
                 PatElem::Rel(rp) => pending_rel = Some(rp),
@@ -2131,10 +2175,31 @@ impl Compiler {
         if let Some(pv) = &p.path_var {
             let expr = if hop_exprs.is_empty() {
                 "'[]'::jsonb".to_string()
-            } else {
+            } else if !hop_var.contains(&true) {
                 json_array_sql(&hop_exprs)
+            } else {
+                // A variable-length hop's value is the array of the
+                // relationships it walked: spliced in, not nested (E22:
+                // `[[e1, e2]]` had length 1).
+                let parts: Vec<(String, bool)> = hop_exprs.iter().cloned().zip(hop_var.iter().copied()).collect();
+                jsonb_concat_sql(&parts)
             };
-            self.binds.insert(pv.clone(), Bind::Path { hops_expr: expr });
+            let mut nodes = jsonb_concat_sql(&path_nodes);
+            // An OPTIONAL MATCH that matched nothing binds the path to null
+            // (E30: its hops came out as `[null]`, of length 1).
+            if optional {
+                let missing: Vec<String> = if hop_exprs.is_empty() {
+                    path_nodes.iter().map(|(n, _)| format!("{n} IS NULL")).collect()
+                } else {
+                    hop_exprs.iter().map(|h| format!("{h} IS NULL")).collect()
+                };
+                let missing = missing.join(" OR ");
+                nodes = format!("(CASE WHEN {missing} THEN NULL ELSE {nodes} END)");
+                let expr = format!("(CASE WHEN {missing} THEN NULL ELSE {expr} END)");
+                self.binds.insert(pv.clone(), Bind::Path { hops_expr: expr, nodes_expr: Some(nodes) });
+            } else {
+                self.binds.insert(pv.clone(), Bind::Path { hops_expr: expr, nodes_expr: Some(nodes) });
+            }
         }
         self.reachability_only = outer_reachability;
         if !anchors.is_empty() {
@@ -2704,7 +2769,7 @@ impl Compiler {
                 if let Some(v) = &rel.var {
                     self.binds.insert(
                         v.clone(),
-                        Bind::Path { hops_expr: format!("to_jsonb({w}.path)") },
+                        Bind::Path { hops_expr: format!("to_jsonb({w}.path)"), nodes_expr: None },
                     );
                 }
                 return Ok(format!("to_jsonb({w}.path)"));
@@ -2741,7 +2806,7 @@ impl Compiler {
                 if let Some(v) = &rel.var {
                     self.binds.insert(
                         v.clone(),
-                        Bind::Path { hops_expr: format!("to_jsonb({w}.path)") },
+                        Bind::Path { hops_expr: format!("to_jsonb({w}.path)"), nodes_expr: None },
                     );
                 }
                 return Ok(format!("to_jsonb({w}.path)"));
@@ -2770,7 +2835,7 @@ impl Compiler {
             if let Some(v) = &rel.var {
                 self.binds.insert(
                     v.clone(),
-                    Bind::Path { hops_expr: format!("to_jsonb({w}.path)") },
+                    Bind::Path { hops_expr: format!("to_jsonb({w}.path)"), nodes_expr: None },
                 );
             }
             return Ok(format!("to_jsonb({w}.path)"));
@@ -3332,6 +3397,76 @@ impl Compiler {
         })
     }
 
+    /// Where `trail_nodes_sql` reads the ends of the relationships a
+    /// variable-length hop over `rel` walked: the relationship types' own
+    /// tables when they are all plain (not temporal) edge tables, else the
+    /// registry og_edge. Its read policy checks both ends of every
+    /// relationship, as the calling role (2.6 ms per 100 relationships on the
+    /// standard graph under RLS); the walker has already checked every node
+    /// of the walk, and only relationships it returned are read (D47).
+    fn trail_edges(&self, rel: &RelPat) -> String {
+        const REGISTRY: &str = "og_data.og_edge";
+        let mut tables = Vec::new();
+        for t in &rel.types {
+            let Some(tid) = types::try_type_id(self.gid, t) else { continue };
+            let subs = match self.graph_types_read().filter(|g| g.knows(tid)) {
+                Some(g) => g.subtypes(tid),
+                None => crate::catalog::labeling::og_subtypes(tid),
+            };
+            for s in subs {
+                match types::storage_table(s) {
+                    Some(st) if st.starts_with("og_data.e_") && !crate::temporal::is_temporal(s) => {
+                        if !tables.contains(&st) {
+                            tables.push(st)
+                        }
+                    }
+                    _ => return REGISTRY.into(),
+                }
+            }
+        }
+        match tables.len() {
+            0 => REGISTRY.into(),
+            1 => tables.remove(0),
+            _ => format!(
+                "({})",
+                tables.iter().map(|t| format!("SELECT id, src, dst FROM {t}")).collect::<Vec<_>>().join(" UNION ALL ")
+            ),
+        }
+    }
+
+    /// A path variable as a projection that hands it on carries it
+    /// (`carry_paths`): its relationships and its node ids, which its value
+    /// alone does not give (the start of a path of length 0, or which end of
+    /// an undirected relationship it started from); null for a null path.
+    /// [`Compiler::rebind_carried_path`] reads it back (D47).
+    fn path_carried_sql(&self, v: &str) -> Option<String> {
+        match self.binds.get(v) {
+            Some(Bind::Path { hops_expr: h, nodes_expr: Some(n) }) if self.carry_paths => Some(format!(
+                "(CASE WHEN ({h}) IS NULL THEN NULL ELSE jsonb_build_object('_og_rels', {h}, '_og_nodes', {n}) END)"
+            )),
+            _ => None,
+        }
+    }
+
+    /// Project path variables as `path_carried_sql` does: set for a
+    /// projection whose rows are bindings handed on, not results.
+    pub fn set_carry_paths(&mut self, on: bool) {
+        self.carry_paths = on;
+    }
+
+    /// Bind `v`, a jsonb value carried as `path_carried_sql` made it, back to
+    /// the path it carries.
+    pub fn rebind_carried_path(&mut self, v: &str) {
+        let sql = match self.binds.get(v) {
+            Some(Bind::Scalar { sql }) => sql.clone(),
+            _ => return,
+        };
+        self.binds.insert(
+            v.to_string(),
+            Bind::Path { hops_expr: format!("({sql} -> '_og_rels')"), nodes_expr: Some(format!("({sql} -> '_og_nodes')")) },
+        );
+    }
+
     fn var_value(&mut self, v: &str) -> CResult<String> {
         match self.binds.get(v).cloned() {
             Some(Bind::Node { alias, tid }) => Ok(self.node_json(&alias, tid)),
@@ -3342,7 +3477,7 @@ impl Compiler {
                     None => format!("og_edge_json({id_expr})"),
                 },
             }),
-            Some(Bind::Path { hops_expr }) => Ok(hops_expr),
+            Some(Bind::Path { hops_expr, .. }) => Ok(hops_expr),
             Some(Bind::Scalar { sql }) => Ok(sql),
             None => Err(format!("variable '{v}' is not defined in this query")),
         }
@@ -5294,7 +5429,19 @@ impl Compiler {
             // 여기에 같은 갈래를 더했었는데 닿지 않아 걷어냈다. 한 이름을 두
             // 곳에서 다루면 앞의 것이 이기고, 뒤의 것은 **고친 줄 알고 넘어가게**
             // 만든다(2026-10-29 에 실제로 그랬다).
-            "nodes" | "relationships" => a[0].clone(),
+            "nodes" | "relationships" => match &args[0] {
+                // A path variable (D47): its nodes, its relationships.
+                Expr::Var(v) => match self.binds.get(v).cloned() {
+                    Some(Bind::Path { nodes_expr: Some(n), .. }) if lname == "nodes" => {
+                        path_elements_sql(&n, false, self.node_reader())
+                    }
+                    Some(Bind::Path { hops_expr, nodes_expr: Some(_) }) => {
+                        path_elements_sql(&hops_expr, true, self.edge_reader())
+                    }
+                    _ => a[0].clone(),
+                },
+                _ => a[0].clone(),
+            },
             // spec 004 — vector surface
             "vector.similarity" | "similarity" => {
                 format!("(1 - (({})::vector <=> ({})::vector))", a[0], a[1])
@@ -5903,6 +6050,73 @@ fn json_array_sql(items: &[String]) -> String {
         .map(|c| format!("jsonb_build_array({})", c.join(", ")))
         .collect();
     format!("({})", parts.join(" || "))
+}
+
+/// One jsonb array of `parts` in order: runs of single values (`false`) as
+/// `jsonb_build_array`, arrays (`true`) spliced in with `||` (D47).
+fn jsonb_concat_sql(parts: &[(String, bool)]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut run: Vec<String> = Vec::new();
+    for (sql, is_array) in parts {
+        if *is_array {
+            if !run.is_empty() {
+                out.push(json_array_sql(&std::mem::take(&mut run)));
+            }
+            out.push(sql.clone());
+        } else {
+            run.push(sql.clone());
+        }
+    }
+    if !run.is_empty() {
+        out.push(json_array_sql(&run));
+    }
+    match out.len() {
+        0 => "'[]'::jsonb".into(),
+        1 => out.pop().unwrap_or_default(),
+        _ => format!("({})", out.join(" || ")),
+    }
+}
+
+/// The nodes a variable-length hop from `start` (an int8) walked through,
+/// in order, ending at its end node, as a jsonb array of ids; `[]` for a
+/// zero-length walk. `hops` is the jsonb array of the relationships it
+/// walked. Each relationship's far end is the one it was not entered from:
+/// node k = src_k + dst_k − node (k−1), whatever the direction, which
+/// unrolls to the alternating sum below — one window over the relationships,
+/// no recursion (D47). The ids are made an int8 array first: under
+/// row-level security a join on `(jsonb)::int8` — a function that is not
+/// leakproof — cannot probe og_edge's index below its read policy, and each
+/// path scanned the whole table (13 s for 38 paths of the standard graph).
+fn trail_nodes_sql(start: &str, hops: &str, edges: &str) -> String {
+    format!(
+        "(SELECT coalesce(jsonb_agg(_pt.n ORDER BY _pt.k), '[]'::jsonb) FROM (\
+           SELECT _pk.k, (1 - 2 * (_pk.k % 2)) * ({start} + sum((1 - 2 * (_pk.k % 2)) * (_pe.src::numeric + _pe.dst)) \
+                  OVER (ORDER BY _pk.k)) AS n \
+             FROM unnest(ARRAY(SELECT jsonb_array_elements_text({hops})::int8)) WITH ORDINALITY _pk(eid, k) \
+             JOIN {edges} _pe ON _pe.id = _pk.eid) _pt)"
+    )
+}
+
+/// `nodes(p)` (`rels`: `relationships(p)`) of a path whose node ids are
+/// the jsonb array `ids` (relationships: whose value is `ids`): each element
+/// as `RETURN n` / `RETURN r` gives it, read per id as the calling role.
+/// Null for a null path; `relationships` of a path of length 0 is `[]` (D47).
+fn path_elements_sql(ids: &str, rels: bool, reader: Option<i64>) -> String {
+    let id = "(_px.v)::int8";
+    let one = match (rels, reader) {
+        (false, Some(e)) => format!("og__node_json({id}, {}, {e})", types::id_type_sql(id)),
+        (false, None) => format!("og_node_json({id})"),
+        // A virtual relationship's value is already the relationship.
+        (true, Some(e)) => format!("CASE WHEN jsonb_typeof(_px.v) = 'number' THEN og__edge_json({id}, {e}) ELSE _px.v END"),
+        (true, None) => format!("CASE WHEN jsonb_typeof(_px.v) = 'number' THEN og_edge_json({id}) ELSE _px.v END"),
+    };
+    let all = format!("(SELECT jsonb_agg({one} ORDER BY _px.k) FROM jsonb_array_elements({ids}) WITH ORDINALITY _px(v, k))");
+    if rels {
+        format!("(CASE WHEN ({ids}) IS NULL THEN NULL ELSE coalesce({all}, '[]'::jsonb) END)")
+    } else {
+        // A path has at least one node: no elements means a null path.
+        all
+    }
 }
 
 /// `jsonb_build_object(pairs…)` — each item is `key, value` — in pieces
