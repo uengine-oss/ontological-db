@@ -2304,20 +2304,42 @@ impl Compiler {
     /// Resolve a label set, reporting separately whether it can match at all.
     /// Callers decide what "cannot match" means where they stand: an empty
     /// result for a plain MATCH, a row of NULLs under OPTIONAL MATCH.
-    fn resolve_label_match(&mut self, labels: &[String]) -> CResult<(Option<i32>, bool)> {
+    ///
+    /// The third part, when present, is the only types a node may have: for
+    /// labels on different chains (`(n:A:D)`, D47) the types under every
+    /// label, of which the second part's type is a supertype. `None` when the
+    /// type and its subtypes are exactly the nodes that match.
+    fn resolve_label_match(&mut self, labels: &[String]) -> CResult<(Option<i32>, bool, Option<Vec<i32>>)> {
         match types::resolve_label_set(self.gid, &self.graph, labels)? {
-            types::LabelMatch::Any => Ok((None, true)),
-            types::LabelMatch::Type(t) => Ok((Some(t), true)),
-            types::LabelMatch::Nothing => Ok((None, false)),
+            types::LabelMatch::Any => Ok((None, true, None)),
+            types::LabelMatch::Type(t) => Ok((Some(t), true, None)),
+            types::LabelMatch::Nothing => Ok((None, false, None)),
+            types::LabelMatch::Several(ids) => Ok(self.common_subtypes(&ids)),
         }
     }
 
-    fn resolve_label(&mut self, labels: &[String]) -> CResult<Option<i32>> {
-        let (tid, matchable) = self.resolve_label_match(labels)?;
-        if !matchable {
-            self.constrain("false".into());
+    /// The types under every one of `ids` (labels on different chains). One
+    /// type the rest are all under stands for the set, exactly as the label of
+    /// a chain does: `(n:A:D)` with only `C` (and its subtypes) under both
+    /// compiles as `(n:C)`. Several such types: the first label's type, kept
+    /// to the list. None: nothing matches. The hierarchy is part of the schema
+    /// version the compiled SQL is cached under.
+    fn common_subtypes(&self, ids: &[i32]) -> (Option<i32>, bool, Option<Vec<i32>>) {
+        let common: Vec<i32> = self
+            .subtypes_of(ids[0])
+            .into_iter()
+            .filter(|c| ids[1..].iter().all(|o| self.is_subtype_of(*c, *o)))
+            .collect();
+        let tops: Vec<i32> = common
+            .iter()
+            .copied()
+            .filter(|m| !common.iter().any(|c| c != m && self.is_subtype_of(*m, *c)))
+            .collect();
+        match tops.as_slice() {
+            [] => (None, false, None),
+            [m] => (Some(*m), true, None),
+            _ => (Some(ids[0]), true, Some(common)),
         }
-        Ok(tid)
     }
 
     fn bind_node(&mut self, np: &NodePat, optional: bool) -> CResult<String> {
@@ -2400,7 +2422,7 @@ impl Compiler {
                 self.guard_untyped_nodes();
                 self.binds.insert(v.clone(), Bind::Node { alias: alias.clone(), tid: None });
                 if !np.labels.is_empty() {
-                    let (want, matchable) = self.resolve_label_match(&np.labels)?;
+                    let (want, matchable, only) = self.resolve_label_match(&np.labels)?;
                     if !matchable {
                         self.constrain("false".into());
                     } else if let Some(w) = want {
@@ -2409,7 +2431,7 @@ impl Compiler {
                         // 1.5 s of a 20,000-row re-match). The hierarchy is
                         // part of the schema version the compiled SQL is
                         // cached under.
-                        let ids = self.subtypes_of(w);
+                        let ids = only.unwrap_or_else(|| self.subtypes_of(w));
                         let list = ids.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
                         self.constrain(format!("{alias}.type_id = ANY('{{{list}}}'::int4[])"));
                     }
@@ -2423,10 +2445,28 @@ impl Compiler {
         if let Some(v) = &np.var {
             if let Some(Bind::Node { alias, tid }) = self.binds.get(v).cloned() {
                 if !np.labels.is_empty() {
-                    let want = self.resolve_label(&np.labels)?;
-                    if let (Some(w), Some(t)) = (want, tid) {
-                        if w != t && !crate::catalog::labeling::og_is_subtype(t, w) {
-                            self.constrain("false".into());
+                    let (want, matchable, only) = self.resolve_label_match(&np.labels)?;
+                    if !matchable {
+                        self.constrain("false".into());
+                    } else if let Some(w) = want {
+                        // Nothing to check when the node's type is under the
+                        // labels already. Else its type must be one that is:
+                        // a subtype (`MATCH (n:A) MATCH (n:B)`, B under A),
+                        // or, for labels on different chains, one under all
+                        // of them (D47; both matched nothing, and an
+                        // unlabelled node was not checked at all).
+                        let covered = tid.is_some_and(|t| match &only {
+                            Some(ids) => ids.contains(&t),
+                            None => self.is_subtype_of(t, w),
+                        });
+                        if !covered {
+                            let ids = only.unwrap_or_else(|| self.subtypes_of(w));
+                            if ids.is_empty() {
+                                self.constrain("false".into());
+                            } else {
+                                let list = ids.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
+                                self.constrain(format!("{alias}.type_id = ANY('{{{list}}}'::int4[])"));
+                            }
                         }
                     }
                 }
@@ -2435,7 +2475,7 @@ impl Compiler {
             }
         }
 
-        let (tid, matchable) = self.resolve_label_match(&np.labels)?;
+        let (tid, matchable, only) = self.resolve_label_match(&np.labels)?;
         let alias = self.fresh("n");
         let rel = match tid {
             Some(t) => views::ensure_view(t, false),
@@ -2490,6 +2530,12 @@ impl Compiler {
         };
         self.from.push(join);
         self.note_optional_join(&alias);
+        // Labels on different chains: the view of the first, kept to the
+        // types under all of them (D47).
+        if let Some(ids) = only {
+            let list = ids.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
+            self.constrain(format!("{alias}.type_id = ANY('{{{list}}}'::int4[])"));
+        }
 
         self.alias_tid.insert(alias.clone(), tid);
         if let Some(v) = &np.var {
@@ -3673,9 +3719,21 @@ impl Compiler {
                     ),
                     _ => return Err(format!("unknown node variable '{v}' in label predicate")),
                 };
-                let (want, matchable) = self.resolve_label_match(labels)?;
+                let (want, matchable, only) = self.resolve_label_match(labels)?;
                 match (matchable, want) {
                     (false, _) => "false".to_string(),
+                    // Labels on different chains: one of the types under all
+                    // of them (D47).
+                    (true, Some(_)) if only.is_some() => {
+                        let ids = only.unwrap();
+                        // A type under all the labels has its subtypes there too.
+                        if bound.is_some_and(|b| ids.contains(&b)) {
+                            format!("(CASE WHEN {type_id} IS NULL THEN NULL ELSE true END)")
+                        } else {
+                            let list = ids.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
+                            format!("({type_id} = ANY('{{{list}}}'::int4[]))")
+                        }
+                    }
                     // A node bound to the label's type or one of its
                     // subtypes has the label: no list (D44 — 300 ids for the
                     // root of a large hierarchy were 0.1 ms of a compile).

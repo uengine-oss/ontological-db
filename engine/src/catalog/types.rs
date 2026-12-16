@@ -209,11 +209,12 @@ pub fn type_id(gid: i32, name: &str) -> i32 {
 /// and inherits the names above it. The two line up exactly when the labels in
 /// a pattern form a chain: `(:_Entity:Doc)` is the node whose type is `Doc`,
 /// because `Doc` already *is* an `_Entity`. So the label set resolves to its
-/// most specific member, and a set with no most-specific member — two unrelated
-/// labels — can match nothing, which is reported rather than guessed at.
+/// most specific member. A set with no most-specific member — labels on
+/// different chains — is `Several`: only a type with several parents, under
+/// each of the labels, carries them all, and a MATCH reads those types (D47).
+/// Writing such a set creates nothing (`resolve_or_create_label_set`).
 ///
-/// Returns `Err(unmatchable)` for a set no node can satisfy, and `Err(unknown)`
-/// naming the first label that does not exist.
+/// A label that does not exist makes the set `Nothing`.
 pub fn resolve_label_set(gid: i32, graph: &str, labels: &[String]) -> Result<LabelMatch, String> {
     if labels.is_empty() {
         return Ok(LabelMatch::Any);
@@ -247,14 +248,16 @@ pub fn resolve_label_set(gid: i32, graph: &str, labels: &[String]) -> Result<Lab
         .find(|c| ids.iter().all(|o| c == o || labeling::og_is_subtype(*c, *o)));
     match most_specific {
         Some(t) => Ok(LabelMatch::Type(t)),
-        // Unrelated labels: no node carries both, so the pattern matches
-        // nothing. Cypher would say the same, quietly.
-        None => Ok(LabelMatch::Nothing),
+        // Labels on different chains: a node carries them all when its type
+        // is under every one of them — a type with several parents (D47).
+        // Which types those are is the caller's question; it may know the
+        // hierarchy already.
+        None => Ok(LabelMatch::Several(ids)),
     }
 }
 
 /// What a label set resolves to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LabelMatch {
     /// No label written — every node qualifies.
     Any,
@@ -262,6 +265,10 @@ pub enum LabelMatch {
     Type(i32),
     /// Nothing can satisfy this label set. Not an error: an empty result.
     Nothing,
+    /// Labels no one of which is under all the others (their type ids, in
+    /// the order written). A node has them all when its type is a subtype
+    /// of each — possible only below a type with several parents.
+    Several(Vec<i32>),
 }
 
 /// Same resolution as `resolve_label_set`, but on the write path, where an
@@ -314,7 +321,7 @@ pub fn resolve_or_create_label_set(gid: i32, graph: &str, labels: &[String], kin
     match resolve_label_set(gid, graph, labels) {
         Ok(LabelMatch::Type(t)) => t,
         Ok(LabelMatch::Any) => error!("CREATE requires a label per new node"),
-        Ok(LabelMatch::Nothing) => error!(
+        Ok(LabelMatch::Nothing | LabelMatch::Several(_)) => error!(
             "no node can carry the labels (:{}) at once — they are not on one \
              inheritance chain, so there is no type to create",
             labels.join(":")

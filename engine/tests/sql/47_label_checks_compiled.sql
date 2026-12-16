@@ -84,7 +84,9 @@ INSERT INTO cases VALUES
   ($q$MATCH (n) WHERE n:Pet RETURN n.name AS n$q$, 'bb63beac8487', 'f018bab704d3'),
   ($q$MATCH (n) WHERE n:Dog OR n:Cat RETURN n.name AS n$q$, 'f8aef70becf9', '6e193931dd00'),
   ($q$MATCH (n) WHERE NOT n:Dog RETURN n.name AS n$q$, '5d283da5f712', '5d283da5f712'),
-  ($q$MATCH (n) WHERE n:Dog:Pet RETURN n.name AS n$q$, 'd41d8cd98f00', 'd41d8cd98f00'),
+  -- D47: Dog and Pet are on different chains; Puppy is under both, so the
+  -- puppies have both labels (this was empty) — the rows of n:Pet.
+  ($q$MATCH (n) WHERE n:Dog:Pet RETURN n.name AS n$q$, 'bb63beac8487', 'f018bab704d3'),
   ($q$MATCH (n) WHERE n:Nope RETURN count(*) AS c$q$, 'ce90b8a9cfd9', 'ce90b8a9cfd9'),
   ($q$MATCH (n) WHERE n:Z5 RETURN n.name AS n$q$, '8116b06add3a', '8116b06add3a'),
   ($q$MATCH (n:Animal) WHERE n:Dog RETURN n.name AS n$q$, 'a455973b976d', 'c1d34f8654ff'),

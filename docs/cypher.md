@@ -583,7 +583,7 @@ original names**, so an application moves by changing its URI.
 | `[x IN xs WHERE p \| e]` | list comprehension, both halves optional |
 | `[(a)-[:R]->(m) WHERE p \| e]` | pattern comprehension; variable-length patterns included |
 | `any` / `all` / `none` / `single` `(x IN xs WHERE p)` | list predicates |
-| multi-label patterns `(a:A:B)` | the most specific label decides; see "Differences" |
+| multi-label patterns `(a:A:B)` | labels on one inheritance chain: the most specific decides. Labels on different chains: a node has them all when its type is under each (a type with several parents), in a pattern, in `WHERE a:A:B` and in `RETURN a:A:B` alike (before 2026-12-16 the pattern and the predicate matched nothing). `CREATE (:A:B)` of such labels still creates nothing. See "Differences" |
 | `CREATE`/`DROP INDEX`, `CREATE`/`DROP CONSTRAINT` | see below |
 
 ### Procedures
