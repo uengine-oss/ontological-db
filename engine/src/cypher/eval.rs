@@ -834,7 +834,21 @@ fn func(name: &str, a: &[Value]) -> Result<Value, String> {
         // 쓰기 절의 SET 값은 SQL 로 컴파일되지 않고 여기서 평가된다.
         // 없으면 `ON CREATE SET n.id = randomUUID()` 가 조용히 null 이 된다.
         "randomuuid" => json!(random_uuid()),
+        // With an argument the value is that instant, not now — `CREATE (:T {at: datetime('…')})`
+        // used to store the time of the write.
+        "datetime" | "date" | "localdatetime" if !a.is_empty() => {
+            let Some(text) = a[0].as_str() else {
+                return Err(format!("{name}() in a write clause takes a string, e.g. {name}('2026-11-10')"));
+            };
+            let lname = name.to_ascii_lowercase();
+            let cast = match lname.as_str() { "date" => "date", "localdatetime" => "timestamp", _ => "timestamptz" };
+            crate::spiu::one::<String>(&format!("SELECT to_jsonb(($1)::{cast}) #>> '{{}}'"), &[text.into()])
+                .map_err(|e| format!("{name}('{text}'): {e}"))?
+                .map(Value::String)
+                .unwrap_or(Value::Null)
+        }
         "datetime" => json!(now_iso()),
+        "date" => json!(now_iso().get(..10).unwrap_or_default()),
         other => return Err(format!("function '{other}' is not available in a write clause")),
     })
 }

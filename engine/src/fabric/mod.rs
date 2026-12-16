@@ -1106,6 +1106,9 @@ fn og_type_of(pg_type: &str) -> &'static str {
         "date" => "date",
         t if t.starts_with("timestamp") => "datetime",
         "json" | "jsonb" => "jsonb",
+        // arrays come from foreign_columns as "ARRAY:<udt>": a Cypher list is jsonb here, so an
+        // array column is read as one (to_jsonb in map_relation) — UNWIND, IN and size() then work
+        t if t.starts_with("ARRAY:") => "jsonb",
         _ => "string",
     }
 }
@@ -1114,7 +1117,9 @@ fn foreign_columns(schema: &str, table: &str) -> Vec<(String, String)> {
     Spi::connect(|client| {
         client
             .select(
-                "SELECT column_name::text, data_type::text FROM information_schema.columns
+                "SELECT column_name::text,
+                        CASE WHEN data_type = 'ARRAY' THEN 'ARRAY:' || udt_name ELSE data_type END::text
+                   FROM information_schema.columns
                   WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position",
                 None,
                 &[schema.into(), table.into()],
@@ -1298,6 +1303,8 @@ pub(crate) fn map_relation(
             Some(tz) if rtype == "timestamp without time zone" && dtype == "timestamptz" => {
                 format!("{} AT TIME ZONE {}", ident(col), lit(tz))
             }
+            // an array has no cast to jsonb, only a conversion
+            _ if rtype.starts_with("ARRAY:") && dtype == "jsonb" => format!("to_jsonb({})", ident(col)),
             _ => ident(col),
         };
         select.push(format!("({value})::{dtype} AS {}", types::column_name(prop)));
