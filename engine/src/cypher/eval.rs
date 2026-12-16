@@ -21,6 +21,10 @@ pub fn eval(e: &Expr, env: &Env, params: &Value) -> Result<Value, String> {
         // A path is carried with its nodes; its value is its relationships (D47).
         Expr::Var(v) => match env.get(v) {
             Some(p) if is_carried_path(p) => p["_og_rels"].clone(),
+            // A list of carried paths (`collect(p)`, D48): their values.
+            Some(Value::Array(xs)) if is_carried_path_list(xs) => {
+                Value::Array(xs.iter().map(|p| p["_og_rels"].clone()).collect())
+            }
             other => other.cloned().unwrap_or(Value::Null),
         },
         Expr::Prop(base, p) => {
@@ -102,6 +106,16 @@ pub fn eval(e: &Expr, env: &Env, params: &Value) -> Result<Value, String> {
         {
             let Expr::Var(v) = &args[0] else { unreachable!() };
             path_elements(&env[v], name.eq_ignore_ascii_case("relationships"))
+        }
+        // Of anything else but null, an error, as on the read path (D48: the
+        // value came back, or null).
+        Expr::Func { name, args, .. }
+            if args.len() == 1 && (name.eq_ignore_ascii_case("nodes") || name.eq_ignore_ascii_case("relationships")) =>
+        {
+            match eval(&args[0], env, params)? {
+                Value::Null => Value::Null,
+                v => return Err(format!("{TYPE_ERROR}: {}() takes a path, not {}", name.to_ascii_lowercase(), kind(&v))),
+            }
         }
         Expr::Func { name, args, .. } => {
             let a: Vec<Value> =
@@ -625,6 +639,12 @@ pub(crate) fn has_labels(id: i64, labels: &[String]) -> Result<bool, String> {
 /// (`Compiler::path_carried_sql`, D47).
 pub fn is_carried_path(v: &Value) -> bool {
     matches!(v, Value::Object(m) if m.len() == 2 && m.contains_key("_og_rels") && m.contains_key("_og_nodes"))
+}
+
+/// A list of carried paths: what a `WITH` makes of `collect(p)`, so that
+/// `UNWIND` of it gives paths that still have their nodes (D48).
+pub fn is_carried_path_list(xs: &[Value]) -> bool {
+    !xs.is_empty() && xs.iter().all(is_carried_path)
 }
 
 /// `nodes(p)` / `relationships(p)` of a carried path: each element as the

@@ -437,7 +437,7 @@ fn run_write(graph: &str, q: &Query, params: &Value) -> Vec<Value> {
                         }
                     }
                     if let Some(w) = where_ {
-                        match c.expr(w, None) {
+                        match c.where_expr(w) {
                             Ok(s) => c.push_where(s),
                             Err(e) => error!("cypher error: {e}"),
                         }
@@ -966,6 +966,13 @@ fn read_after_write(
     // The sent variables that are paths, carried with their nodes (D47).
     let paths: Vec<String> =
         sent.iter().filter(|k| rows.iter().any(|env| env.get(*k).is_some_and(eval::is_carried_path))).cloned().collect();
+    // And those that are lists of them, `collect(p)` (D48): marked `*`.
+    let paths: Vec<String> = paths
+        .into_iter()
+        .chain(sent.iter().filter(|k| {
+            rows.iter().any(|env| matches!(env.get(*k), Some(Value::Array(xs)) if eval::is_carried_path_list(xs)))
+        }).map(|k| format!("*{k}")))
+        .collect();
     // What is sent comes back from SQL (or is not needed after): taken out of
     // the rows, not copied; the rows keep what passes through.
     let mut rows = rows;
@@ -1095,7 +1102,10 @@ fn compile_after_write(graph: &str, clauses: &[&Clause], rest: &[&Clause], sent:
         c.compile_unwind_numbered(&Expr::Param(ROWS.into()), ROW, ORD)?;
         c.compile_read_clause(&carry)?;
         for p in paths {
-            c.rebind_carried_path(p);
+            match p.strip_prefix('*') {
+                Some(l) => c.rebind_carried_path_list(l),
+                None => c.rebind_carried_path(p),
+            }
         }
         for cl in clauses {
             c.compile_read_clause(cl)?;

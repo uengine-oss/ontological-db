@@ -223,6 +223,16 @@ pub struct Compiler {
     type_props: std::cell::RefCell<HashMap<i32, std::rc::Rc<std::collections::BTreeMap<String, (String, String)>>>>,
     /// This graph's stored node types, looked up once per compile.
     unlabelled_types: Option<Vec<StoredNodeType>>,
+    /// The graph's node and relationship types stored in tables here, for
+    /// reading elements by id in the statement itself (D48).
+    stored_all: Option<std::rc::Rc<Vec<StoredNodeType>>>,
+    /// For a path a pattern bound, keyed by its node ids' SQL: how `nodes(p)`
+    /// reads its nodes' values (D48), and when the path is null (an
+    /// unmatched OPTIONAL MATCH).
+    path_value_parts: HashMap<String, (Vec<PathPart>, Option<String>)>,
+    /// A variable-length hop's relationship list (`bind_rel_list`) → its
+    /// length, which `size(r)` reads without reading the relationships.
+    rel_list_sizes: HashMap<String, String>,
     /// Variables the current MATCH's `WHERE` pins to explicit ids
     /// (`id(n) = …`) — see [`Compiler::unlabelled_is_lookup`].
     pinned_vars: Vec<String>,
@@ -271,6 +281,17 @@ pub struct Compiler {
     /// its nodes (`path_carried_sql`), and its column is named here (D47).
     carry_paths: bool,
     carried_path_cols: Vec<String>,
+    /// Columns a carrying projection filled with `collect(p)` of a path
+    /// variable: lists of carried paths (D48).
+    carried_path_list_cols: Vec<String>,
+    /// A variable bound to such a list: its SQL (the list of the paths'
+    /// values) → the column with the carried paths, which `UNWIND` unwinds.
+    carried_lists: HashMap<String, String>,
+    /// Set just before compiling an expression whose value is used only as
+    /// a filter (a WHERE, through its ANDs): there null and false are alike,
+    /// so a comparison may take the form an index serves (D48). Read and
+    /// cleared by `expr`.
+    filter_pos: bool,
 }
 
 /// The types of one graph with their parents, as `labeling::graph_hierarchy`
@@ -392,6 +413,29 @@ impl KeptGraphTypes {
     }
 }
 
+/// A piece of a path's nodes, for `nodes(p)` (D48): a node a pattern bound
+/// (its alias), or the nodes a variable-length hop from `start` (an alias)
+/// walked to its end.
+#[derive(Clone)]
+enum PathPart {
+    Node(String),
+    Walk { start: String, hop: String, rel: RelPat },
+}
+
+/// A graph's node and relationship types stored in tables here, as read
+/// under one schema version (D48): see [`Compiler::stored_of_kind`].
+struct KeptStoredTypes {
+    epoch: i64,
+    xid: Option<pgrx::pg_sys::TransactionId>,
+    v: std::rc::Rc<Vec<StoredNodeType>>,
+}
+
+thread_local! {
+    /// graph id → its stored types, as [`Compiler::stored_of_kind`] last read them.
+    static KEPT_STORED_TYPES: std::cell::RefCell<HashMap<i32, KeptStoredTypes>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
 thread_local! {
     /// graph id → its types, as [`Compiler::graph_types`] last read them.
     static KEPT_GRAPH_TYPES: std::cell::RefCell<HashMap<i32, KeptGraphTypes>> =
@@ -494,6 +538,9 @@ impl Compiler {
             unlabelled: std::cell::RefCell::new(HashMap::new()),
             type_props: std::cell::RefCell::new(HashMap::new()),
             unlabelled_types: None,
+            stored_all: None,
+            path_value_parts: HashMap::new(),
+            rel_list_sizes: HashMap::new(),
             pinned_vars: Vec::new(),
             unlabelled_lookup: false,
             node_reader: std::cell::Cell::new(None),
@@ -508,6 +555,9 @@ impl Compiler {
             epoch: std::cell::Cell::new(None),
             carry_paths: false,
             carried_path_cols: Vec::new(),
+            carried_path_list_cols: Vec::new(),
+            carried_lists: HashMap::new(),
+            filter_pos: false,
         }
     }
 
@@ -972,6 +1022,7 @@ impl Compiler {
             }
             slf.pinned_vars.clear();
             if let Some(w) = where_ {
+                slf.filter_pos = true;
                 let sql = slf.expr(w, Some("bool"))?;
                 slf.constrain(sql);
             }
@@ -996,7 +1047,13 @@ impl Compiler {
         // as jsonb as it is; anything else goes the old way, so a null or
         // missing parameter still unwinds to nothing, a string holding JSON
         // is still parsed, and a scalar or a map still fails as before.
+        // A list of carried paths unwinds to paths (D48).
+        let raw_paths = match expr {
+            Expr::Var(v) => self.carried_list_raw(v),
+            _ => None,
+        };
         let src = match expr {
+            _ if raw_paths.is_some() => raw_paths.clone().unwrap_or_default(),
             Expr::Param(p) => {
                 let k = sql_str(p);
                 format!(
@@ -1011,6 +1068,9 @@ impl Compiler {
         self.from
             .push(format!("{joiner}LATERAL jsonb_array_elements(({src})::jsonb) AS {a}(v)"));
         self.binds.insert(alias.to_string(), Bind::Scalar { sql: format!("{a}.v") });
+        if raw_paths.is_some() {
+            self.rebind_carried_path(alias);
+        }
         // A database installed before og__param_list existed (the extension
         // keeps its version, so only a migration adds it) compiles as before.
         let have = || {
@@ -1539,6 +1599,12 @@ impl Compiler {
         self.binds.get(v)
     }
 
+    /// `expr` of a WHERE, whose value only filters (`filter_pos`, D48).
+    pub fn where_expr(&mut self, w: &Expr) -> CResult<String> {
+        self.filter_pos = true;
+        self.expr(w, None)
+    }
+
     pub fn push_where(&mut self, sql: String) {
         self.wheres.push(sql);
     }
@@ -1682,10 +1748,12 @@ impl Compiler {
     fn compile_with(&mut self, proj: &Projection, where_: Option<&Expr>) -> CResult<()> {
         let outer_carry = std::mem::replace(&mut self.carry_paths, true);
         self.carried_path_cols.clear();
+        self.carried_path_list_cols.clear();
         let inner = self.build_tabular(proj);
         self.carry_paths = outer_carry;
         let inner = inner?;
         let paths = std::mem::take(&mut self.carried_path_cols);
+        let path_lists = std::mem::take(&mut self.carried_path_list_cols);
         let alias = self.fresh("w");
         // The SQL type each column had before it crossed as jsonb, where the
         // compiler knows it (D41) — read against the bindings before the horizon.
@@ -1737,10 +1805,14 @@ impl Compiler {
         for p in &paths {
             self.rebind_carried_path(p);
         }
+        for p in &path_lists {
+            self.rebind_carried_path_list(p);
+        }
 
         // `WITH … WHERE` filters what the horizon produced, so it is compiled
         // against the new bindings, not the old ones.
         if let Some(w) = where_ {
+            self.filter_pos = true;
             let sql = self.expr(w, Some("bool"))?;
             self.wheres.push(sql);
         }
@@ -1832,7 +1904,13 @@ impl Compiler {
                             self.carried_path_cols.push(v.clone());
                             c
                         }
-                        None => self.var_value(&v)?,
+                        None => match self.carried_list_raw(&v) {
+                            Some(raw) => {
+                                self.carried_path_list_cols.push(v.clone());
+                                raw
+                            }
+                            None => self.var_value(&v)?,
+                        },
                     };
                     cols.push(format!("{sql} AS c{}", cols.len()));
                     names.push(v);
@@ -1844,6 +1922,25 @@ impl Compiler {
                     let name = item.name();
                     self.carried_path_cols.push(name);
                     self.path_carried_sql(v).unwrap_or_default()
+                }
+                // A list of paths, collected or carried on, carries the paths
+                // with their nodes, for `UNWIND … nodes()` after (D48).
+                Expr::Var(v) if self.carry_paths && self.carried_list_raw(v).is_some() => {
+                    self.carried_path_list_cols.push(item.name());
+                    self.carried_list_raw(v).unwrap_or_default()
+                }
+                Expr::Func { name, args, distinct }
+                    if self.carry_paths
+                        && name.eq_ignore_ascii_case("collect")
+                        && matches!(args.as_slice(), [Expr::Var(p)] if self.path_carried_sql(p).is_some()) =>
+                {
+                    let c = match args.as_slice() {
+                        [Expr::Var(p)] => self.path_carried_sql(p).unwrap_or_default(),
+                        _ => unreachable!(),
+                    };
+                    self.carried_path_list_cols.push(item.name());
+                    let d = if *distinct { "DISTINCT " } else { "" };
+                    format!("coalesce(jsonb_agg({d}{c}) FILTER (WHERE ({c}) IS NOT NULL), '[]'::jsonb)")
                 }
                 // Arithmetic decided at run time whose result can only be a
                 // number (or null, or an error) is projected as the numeric
@@ -2140,6 +2237,7 @@ impl Compiler {
         // the nodes a variable-length hop walked through to its end.
         let mut hop_var: Vec<bool> = Vec::new();
         let mut path_nodes: Vec<(String, bool)> = Vec::new();
+        let mut path_parts: Vec<PathPart> = Vec::new();
 
         // `MATCH p = (a)-[*1..3]->(b)` binds the paths themselves, so this
         // pattern must enumerate them however multiplicity-blind the RETURN is.
@@ -2174,6 +2272,10 @@ impl Compiler {
                                 Some(_) => (trail_nodes_sql(&format!("{prev}.id"), &hop, &self.trail_edges(rel)), true),
                                 None => (format!("{alias}.id"), false),
                             });
+                            path_parts.push(match rel.range {
+                                Some(_) => PathPart::Walk { start: prev.clone(), hop: hop.clone(), rel: rel.clone() },
+                                None => PathPart::Node(alias.clone()),
+                            });
                         }
                         hop_exprs.push(hop);
                         // The node is constrained by the hop that reaches it, so
@@ -2187,6 +2289,7 @@ impl Compiler {
                     }
                     if prev_node.is_none() && p.path_var.is_some() {
                         path_nodes.push((format!("{alias}.id"), false));
+                        path_parts.push(PathPart::Node(alias.clone()));
                     }
                     prev_node = Some(alias);
                 }
@@ -2218,8 +2321,10 @@ impl Compiler {
                 let missing = missing.join(" OR ");
                 nodes = format!("(CASE WHEN {missing} THEN NULL ELSE {nodes} END)");
                 let expr = format!("(CASE WHEN {missing} THEN NULL ELSE {expr} END)");
+                self.path_value_parts.insert(nodes.clone(), (path_parts, Some(missing)));
                 self.binds.insert(pv.clone(), Bind::Path { hops_expr: expr, nodes_expr: Some(nodes) });
             } else {
+                self.path_value_parts.insert(nodes.clone(), (path_parts, None));
                 self.binds.insert(pv.clone(), Bind::Path { hops_expr: expr, nodes_expr: Some(nodes) });
             }
         }
@@ -2713,6 +2818,13 @@ impl Compiler {
                 self.constrain(format!("(CASE WHEN {lhs} IS NOT NULL THEN false END)"));
                 continue;
             }
+            // A value typed at run time (D48): see `column_vs_dynamic`.
+            if let Some(t) = ty.as_deref().filter(|_| self.dynamic_value(v) && !self.untyped_prop(v)) {
+                if let Some(s) = self.dynamic_vs_column(&lhs, t, v, BinOp::Eq, true)? {
+                    self.constrain(s);
+                    continue;
+                }
+            }
             let rhs = self.expr(v, ty.as_deref())?;
             self.constrain(format!("{lhs} = {rhs}"));
             if let Some(f) = self.unwound_list_filter(&lhs, ty.as_deref(), v) {
@@ -2899,10 +3011,7 @@ impl Compiler {
                 self.note_optional_join(&w);
                 self.constrain(format!("{to_alias}.id = {w}.node"));
                 if let Some(v) = &rel.var {
-                    self.binds.insert(
-                        v.clone(),
-                        Bind::Path { hops_expr: format!("to_jsonb({w}.path)"), nodes_expr: None },
-                    );
+                    self.bind_rel_list(v, &w, rel);
                 }
                 return Ok(format!("to_jsonb({w}.path)"));
             }
@@ -2936,10 +3045,7 @@ impl Compiler {
                     self.constrain(Self::cut_probe(&w, max, &etype_pred, dir_lit));
                 }
                 if let Some(v) = &rel.var {
-                    self.binds.insert(
-                        v.clone(),
-                        Bind::Path { hops_expr: format!("to_jsonb({w}.path)"), nodes_expr: None },
-                    );
+                    self.bind_rel_list(v, &w, rel);
                 }
                 return Ok(format!("to_jsonb({w}.path)"));
             }
@@ -2965,10 +3071,7 @@ impl Compiler {
                 self.constrain(Self::cut_probe(&w, max, &etype_pred, dir_lit));
             }
             if let Some(v) = &rel.var {
-                self.binds.insert(
-                    v.clone(),
-                    Bind::Path { hops_expr: format!("to_jsonb({w}.path)"), nodes_expr: None },
-                );
+                self.bind_rel_list(v, &w, rel);
             }
             return Ok(format!("to_jsonb({w}.path)"));
         }
@@ -3117,6 +3220,13 @@ impl Compiler {
             if ty.as_deref().and_then(col_kind).is_some_and(|k| lit_kind(v).is_some_and(|lk| kinds_clash(k, lk))) {
                 self.constrain(format!("(CASE WHEN {lhs} IS NOT NULL THEN false END)"));
                 continue;
+            }
+            // A value typed at run time (D48): see `column_vs_dynamic`.
+            if let Some(t) = ty.as_deref().filter(|_| self.dynamic_value(v) && !self.untyped_prop(v)) {
+                if let Some(s) = self.dynamic_vs_column(&lhs, t, v, BinOp::Eq, true)? {
+                    self.constrain(s);
+                    continue;
+                }
             }
             let rhs = self.expr(v, ty.as_deref())?;
             self.constrain(format!("{lhs} = {rhs}"));
@@ -3540,6 +3650,202 @@ impl Compiler {
         })
     }
 
+    /// Bind `v`, the relationship variable of the variable-length hop `w`
+    /// over `rel`, to the list of the relationships it walked, each as
+    /// `RETURN r` of one relationship gives it (D48; it was their ids). Null
+    /// where the hop is the unmatched side of an OPTIONAL MATCH.
+    ///
+    /// Read from the relationship types' tables as the calling role, without
+    /// `og_edge`'s check that both ends are visible (which `og__edge_json`
+    /// makes, 26 µs a relationship under row-level security): every node the
+    /// walk stepped on was checked by the walker (`og__trails`, or the
+    /// recursive walk's visibility test) or is the hop's start, a node this
+    /// query bound and so could see; the same argument as `trail_edges`.
+    fn bind_rel_list(&mut self, v: &str, w: &str, rel: &RelPat) {
+        let only = self.rel_type_ids(rel);
+        let one = self.element_by_id_sql("_rk.id", true, only.as_deref(), false);
+        let sql = format!(
+            "(CASE WHEN {w}.path IS NULL THEN NULL ELSE coalesce((SELECT jsonb_agg({one} ORDER BY _rk.k) \
+               FROM unnest({w}.path) WITH ORDINALITY _rk(id, k)), '[]'::jsonb) END)"
+        );
+        self.rel_list_sizes.insert(sql.clone(), format!("cardinality({w}.path)"));
+        self.binds.insert(v.to_string(), Bind::Scalar { sql });
+    }
+
+    /// The relationship type ids a hop over `rel` can walk: its types and
+    /// their subtypes; None for a hop with no type (any of the graph's).
+    fn rel_type_ids(&self, rel: &RelPat) -> Option<Vec<i32>> {
+        if rel.types.is_empty() {
+            return None;
+        }
+        let mut ids = Vec::new();
+        for t in &rel.types {
+            let Some(tid) = types::try_type_id(self.gid, t) else { continue };
+            let subs = match self.graph_types_read().filter(|g| g.knows(tid)) {
+                Some(g) => g.subtypes(tid),
+                None => crate::catalog::labeling::og_subtypes(tid),
+            };
+            ids.extend(subs);
+        }
+        Some(ids)
+    }
+
+    /// The graph's node (`edge`: relationship) types stored in tables here.
+    /// Read from the catalog once per schema version and backend, as
+    /// `graph_types` keeps the graph's types (D45): the query is about 0.35 ms
+    /// a compile.
+    fn stored_of_kind(&mut self, edge: bool) -> Vec<StoredNodeType> {
+        if self.stored_all.is_none() {
+            let (gid, epoch) = (self.gid, self.epoch());
+            let usable = |e: &KeptStoredTypes| {
+                e.epoch == epoch
+                    && e.xid.map_or(true, |x| unsafe { pgrx::pg_sys::TransactionIdIsCurrentTransactionId(x) })
+            };
+            let kept = KEPT_STORED_TYPES
+                .with(|k| k.borrow().get(&gid).filter(|e| usable(e)).map(|e| (e.xid.is_some(), e.v.clone())));
+            let (changed, all) = match kept {
+                Some(k) => k,
+                None => {
+                    let changed = schema_changed_in_this_transaction(gid);
+                    let all = std::rc::Rc::new(
+                        query_stored_types("t.graph_id = $1", gid, true).into_iter().map(|(_, t)| t).collect::<Vec<_>>(),
+                    );
+                    if !crate::catalog::schema_lock::schema_change_in_flight(gid) {
+                        let xid = changed.then(|| unsafe { pgrx::pg_sys::GetCurrentTransactionId() });
+                        KEPT_STORED_TYPES.with(|k| {
+                            let mut k = k.borrow_mut();
+                            if k.len() >= 64 {
+                                k.clear();
+                            }
+                            k.insert(gid, KeptStoredTypes { epoch, xid, v: all.clone() });
+                        });
+                    }
+                    (changed, all)
+                }
+            };
+            // As in `unlabelled_union`: a plan naming tables this transaction
+            // may yet roll back is not kept.
+            if changed {
+                views::mark_uncacheable();
+            }
+            self.stored_all = Some(all);
+        }
+        self.stored_all.iter().flat_map(|v| v.iter()).filter(|t| t.edge == edge).cloned().collect()
+    }
+
+    /// The value of the element with id `id` (an int8 expression) as `RETURN
+    /// n` gives it (`edge`: `RETURN r`), read in the statement itself: a CASE
+    /// on the type in the id, an arm per stored type of the graph (of `only`,
+    /// if given) reading that type's table by id — the statement
+    /// `og__node_json` / `og__edge_json` keep for the type, the same value
+    /// read as the same role, without a function call and an SPI execution
+    /// per element (about 8 µs, D48). `check_edge`: a relationship is shown
+    /// only where `og_edge` shows it, as `og__edge_json` does. Any other type,
+    /// or a graph of more than `ELEMENT_ARMS_MAX` such types: the function.
+    fn element_by_id_sql(&mut self, id: &str, edge: bool, only: Option<&[i32]>, check_edge: bool) -> String {
+        let tid = types::id_type_sql(id);
+        let fallback = match (edge, self.node_reader(), self.edge_reader()) {
+            (false, Some(e), _) => format!("og__node_json({id}, {tid}, {e})"),
+            (false, None, _) => format!("og_node_json({id})"),
+            (true, _, Some(e)) => format!("og__edge_json({id}, {e})"),
+            (true, _, None) => format!("og_edge_json({id})"),
+        };
+        let types: Vec<StoredNodeType> =
+            self.stored_of_kind(edge).into_iter().filter(|t| only.map_or(true, |o| o.contains(&t.tid))).collect();
+        if types.is_empty() || types.len() > ELEMENT_ARMS_MAX {
+            return fallback;
+        }
+        let arms: Vec<String> = types
+            .iter()
+            .map(|t| {
+                let vis = if check_edge { stored_visible(t, id) } else { String::new() };
+                format!("WHEN {} THEN (SELECT {} FROM {} WHERE id = {id}{vis})", t.tid, stored_node_json(t), t.table)
+            })
+            .collect();
+        format!("(CASE {tid} {} ELSE {fallback} END)", arms.join(" "))
+    }
+
+    /// `nodes(p)` of a path a pattern bound, from its parts (D48): a node the
+    /// pattern bound is the value its alias already has (`RETURN n`'s);
+    /// the nodes of a variable-length hop are read from the relationships it
+    /// walked joined to their far ends, read by id in the statement
+    /// (`element_by_id_sql`). Before, the path's node ids were assembled
+    /// first and each node read by `og__node_json`: 367 ms for 12,000 paths
+    /// of `*1..2` from 1,000 nodes (owner), most of it a function call and an
+    /// SPI execution per node.
+    fn path_node_values(&mut self, parts: &[PathPart], missing: Option<&str>) -> String {
+        let mut pieces: Vec<(String, bool)> = Vec::new();
+        for part in parts {
+            pieces.push(match part {
+                PathPart::Node(alias) => {
+                    let tid = self.alias_tid.get(alias).copied().flatten();
+                    let v = if tid.is_some() || self.is_unlabelled(alias) {
+                        self.node_json(alias, tid)
+                    } else {
+                        self.element_by_id_sql(&format!("{alias}.id"), false, None, false)
+                    };
+                    (v, false)
+                }
+                PathPart::Walk { start, hop, rel } => (self.walk_node_values(start, hop, rel), true),
+            });
+        }
+        let all = jsonb_concat_sql(&pieces);
+        match missing {
+            Some(m) => format!("(CASE WHEN {m} THEN NULL ELSE {all} END)"),
+            None => all,
+        }
+    }
+
+    /// The values of the nodes a variable-length hop over `rel` from
+    /// `start` walked through to its end (`[]` for a walk of length 0), in
+    /// order; `hop` is its value, `to_jsonb(<walk>.path)`. Each step's node
+    /// is the relationship's far end — its `dst` going out, its `src` coming
+    /// in — read with the relationship from its type's table, so the ids are
+    /// never assembled; an undirected walk takes its ends from
+    /// `trail_nodes_sql`. Every node of the walk was checked by the walker
+    /// under row-level security; the read is as the calling role besides.
+    fn walk_node_values(&mut self, start: &str, hop: &str, rel: &RelPat) -> String {
+        let path = hop.strip_prefix("to_jsonb(").and_then(|h| h.strip_suffix(".path)"));
+        let far = match (&rel.dir, path) {
+            (Dir::Out, Some(w)) => Some(("dst", w)),
+            (Dir::In, Some(w)) => Some(("src", w)),
+            _ => None,
+        };
+        let edges = self.trail_edges(rel);
+        match far {
+            Some((end, w)) => {
+                let one = self.element_by_id_sql(&format!("_pe.{end}"), false, None, false);
+                format!(
+                    "(SELECT coalesce(jsonb_agg({one} ORDER BY _pk.k), '[]'::jsonb) \
+                       FROM unnest({w}.path) WITH ORDINALITY _pk(eid, k) JOIN {edges} _pe ON _pe.id = _pk.eid)"
+                )
+            }
+            None => {
+                let ids = trail_nodes_sql(&format!("{start}.id"), hop, &edges);
+                format!("coalesce({}, '[]'::jsonb)", self.path_elements(&ids, false))
+            }
+        }
+    }
+
+    /// `nodes(p)` (`rels`: `relationships(p)`) of a path whose node ids are
+    /// the jsonb array `ids` (relationships: whose value is `ids`): each
+    /// element as `RETURN n` / `RETURN r` gives it, read as the calling role
+    /// (`element_by_id_sql`). Null for a null path; `relationships` of a path
+    /// of length 0 is `[]` (D47).
+    fn path_elements(&mut self, ids: &str, rels: bool) -> String {
+        let id = "(_px.v)::int8";
+        let read = self.element_by_id_sql(id, rels, None, true);
+        // A virtual relationship's value is already the relationship.
+        let one = if rels { format!("CASE WHEN jsonb_typeof(_px.v) = 'number' THEN {read} ELSE _px.v END") } else { read };
+        let all = format!("(SELECT jsonb_agg({one} ORDER BY _px.k) FROM jsonb_array_elements({ids}) WITH ORDINALITY _px(v, k))");
+        if rels {
+            format!("(CASE WHEN ({ids}) IS NULL THEN NULL ELSE coalesce({all}, '[]'::jsonb) END)")
+        } else {
+            // A path has at least one node: no elements means a null path.
+            all
+        }
+    }
+
     /// Where `trail_nodes_sql` reads the ends of the relationships a
     /// variable-length hop over `rel` walked: the relationship types' own
     /// tables when they are all plain (not temporal) edge tables, else the
@@ -3608,6 +3914,30 @@ impl Compiler {
             v.to_string(),
             Bind::Path { hops_expr: format!("({sql} -> '_og_rels')"), nodes_expr: Some(format!("({sql} -> '_og_nodes')")) },
         );
+    }
+
+    /// Bind `v`, a jsonb list of paths carried as `path_carried_sql` made
+    /// them, to the list of the paths' values, remembering the carried list
+    /// for an `UNWIND` of it (D48).
+    pub fn rebind_carried_path_list(&mut self, v: &str) {
+        let raw = match self.binds.get(v) {
+            Some(Bind::Scalar { sql }) => sql.clone(),
+            _ => return,
+        };
+        let sql = format!(
+            "(CASE WHEN {raw} IS NULL THEN NULL ELSE (SELECT coalesce(jsonb_agg(_cp.v -> '_og_rels' ORDER BY _cp.k), '[]'::jsonb) \
+               FROM jsonb_array_elements({raw}) WITH ORDINALITY _cp(v, k)) END)"
+        );
+        self.carried_lists.insert(sql.clone(), raw);
+        self.binds.insert(v.to_string(), Bind::Scalar { sql });
+    }
+
+    /// The carried paths of `v`, bound by `rebind_carried_path_list`.
+    fn carried_list_raw(&self, v: &str) -> Option<String> {
+        match self.binds.get(v) {
+            Some(Bind::Scalar { sql }) => self.carried_lists.get(sql).cloned(),
+            _ => None,
+        }
     }
 
     fn var_value(&mut self, v: &str) -> CResult<String> {
@@ -3705,6 +4035,7 @@ impl Compiler {
     }
 
     pub fn expr(&mut self, e: &Expr, hint: Option<&str>) -> CResult<String> {
+        let filter = std::mem::take(&mut self.filter_pos);
         Ok(match e {
             Expr::Lit(Lit::Int(i)) => i.to_string(),
             Expr::Lit(Lit::Float(f)) => format!("{f}::float8"),
@@ -3873,7 +4204,10 @@ impl Compiler {
                     _ => j,
                 }
             }
-            Expr::Binary(op, l, r) => self.binary(*op, l, r)?,
+            Expr::Binary(op, l, r) => {
+                self.filter_pos = filter;
+                self.binary(*op, l, r)?
+            }
             // Against an array column the list is that array, not a jsonb one:
             // `MERGE (a)-[:ACTED_IN {roles:['Neo']}]->(m)` has to compare
             // `text[] = text[]`.
@@ -4015,6 +4349,7 @@ impl Compiler {
     }
 
     fn binary(&mut self, op: BinOp, l: &Expr, r: &Expr) -> CResult<String> {
+        let filter = std::mem::take(&mut self.filter_pos);
         // Type-directed coercion: comparing a typed column to a parameter or
         // literal casts the right-hand side to the column's type, so the index
         // on that column stays usable.
@@ -4160,6 +4495,12 @@ impl Compiler {
             {
                 return self.compare_json(op, l, r);
             }
+            // A declared column against a value typed at run time (D48).
+            for (c, v, op) in [(l, r, op), (r, l, flip_cmp(op))] {
+                if let Some(s) = self.column_vs_dynamic(c, v, op, filter)? {
+                    return Ok(s);
+                }
+            }
         }
 
         // `'a' + 'b'` is string concatenation, and so is a string with a
@@ -4213,7 +4554,9 @@ impl Compiler {
             }
         }
 
+        self.filter_pos = filter && op == BinOp::And;
         let mut ls = self.expr(l, lhint.as_deref())?;
+        self.filter_pos = filter && op == BinOp::And;
         let mut rs = self.expr(r, rhint.as_deref())?;
 
         // An undeclared property reads out of jsonb as text. Compared against a
@@ -5048,6 +5391,42 @@ impl Compiler {
             .filter(|k| matches!(*k, "number" | "string" | "boolean"))
     }
 
+    /// `c op v` for `c` a declared property and `v` a value whose type is
+    /// known only at run time: a list element (`e[0]`, `head`, `last`), a
+    /// map's key (`m.k`, `$m.k`), a parameter's element, a value unwound or
+    /// carried through WITH, `coalesce` over such values (D48). `v` was read
+    /// at the column's type — a list element not at all (`bigint = jsonb`),
+    /// the rest by a cast that failed on a value of another kind (`invalid
+    /// input syntax for type bigint: "x"`). Now see `column_vs_json`: the
+    /// column keeps its index, and a value of another kind matches nothing.
+    /// None where this does not apply. The batch lookup `{k: r.key}` of
+    /// `UNWIND $rows AS r` keeps its form (`unwound_list_filter`), and so
+    /// does a bare variable (see `dynamic_vs_column`).
+    fn column_vs_dynamic(&mut self, c: &Expr, v: &Expr, op: BinOp, filter: bool) -> CResult<Option<String>> {
+        if !matches!(c, Expr::Prop(..)) || !self.dynamic_value(v) || self.untyped_prop(v) {
+            return Ok(None);
+        }
+        let Some(t) = self.type_of(c) else { return Ok(None) };
+        let col = self.expr(c, None)?;
+        self.dynamic_vs_column(&col, &t, v, op, filter)
+    }
+
+    /// [`Compiler::column_vs_dynamic`] for the column `col` of SQL type `t`.
+    fn dynamic_vs_column(&mut self, col: &str, t: &str, v: &Expr, op: BinOp, filter: bool) -> CResult<Option<String>> {
+        // A bare variable (`UNWIND $ids AS id … {k: id}`, the batch lookup)
+        // keeps its form too: its cast read the value once, the path query
+        // made that lookup 25-45% slower (2.9 → 3.6-4.1 ms for 1,000 rows),
+        // and a list of ids of another kind than the column is no use.
+        if json_at_column(t).is_none()
+            || matches!(v, Expr::Var(_))
+            || self.unwound_list_filter(col, Some(t), v).is_some()
+        {
+            return Ok(None);
+        }
+        let j = self.as_json(v)?;
+        Ok(column_vs_json(col, t, &j, op, filter))
+    }
+
     /// `l op r` decided on the JSON values (D33). `=`/`<>` are jsonb equality.
     /// An ordering compares numbers with numbers, strings with strings and
     /// booleans with booleans; any other pairing is null, as in Cypher —
@@ -5345,8 +5724,21 @@ impl Compiler {
             // `text -> integer`. Reading the container the way a result is
             // read keeps it jsonb; a declared column gets wrapped. Both
             // shapes then arrive as the array they actually are.
+            "size" | "length"
+                if matches!(&args[0], Expr::Var(v)
+                    if matches!(self.binds.get(v), Some(Bind::Scalar { sql }) if self.rel_list_sizes.contains_key(sql))) =>
+            {
+                let Expr::Var(v) = &args[0] else { unreachable!() };
+                let Some(Bind::Scalar { sql }) = self.binds.get(v) else { unreachable!() };
+                return Ok(self.rel_list_sizes[sql].clone());
+            }
             "head" | "last" | "element_at" | "size" | "length" => {
-                let c = self.expr_for_output(&args[0])?;
+                // A parameter as the JSON it is (`->>` made `$l[1]` `text ->
+                // integer`, D48).
+                let c = match &args[0] {
+                    p @ Expr::Param(_) if lname != "size" && lname != "length" => self.as_json(p)?,
+                    a => self.expr_for_output(a)?,
+                };
                 // Out of range is NULL, not an error — `head([])` is null in
                 // Cypher and callers lean on that.
                 return Ok(match lname.as_str() {
@@ -5490,8 +5882,11 @@ impl Compiler {
                 per_row
             }
             "type" => {
+                // A relationship value (`type(r[0])` of a variable-length
+                // hop's list, D48): the type it carries.
                 let Some(Expr::Var(v)) = args.first() else {
-                    return Err("type() expects a pattern variable".into());
+                    let j = self.as_json(&args[0])?;
+                    return Ok(format!("(CASE WHEN ({j}) ? '_src' THEN ({j}) ->> '_type' END)"));
                 };
                 let tid = self.type_id_sql(v, "type")?;
                 match self.binds.get(v) {
@@ -5664,15 +6059,14 @@ impl Compiler {
             "nodes" | "relationships" => match &args[0] {
                 // A path variable (D47): its nodes, its relationships.
                 Expr::Var(v) => match self.binds.get(v).cloned() {
-                    Some(Bind::Path { nodes_expr: Some(n), .. }) if lname == "nodes" => {
-                        path_elements_sql(&n, false, self.node_reader())
-                    }
-                    Some(Bind::Path { hops_expr, nodes_expr: Some(_) }) => {
-                        path_elements_sql(&hops_expr, true, self.edge_reader())
-                    }
-                    _ => a[0].clone(),
+                    Some(Bind::Path { nodes_expr: Some(n), .. }) if lname == "nodes" => match self.path_value_parts.get(&n).cloned() {
+                        Some((parts, missing)) => self.path_node_values(&parts, missing.as_deref()),
+                        None => self.path_elements(&n, false),
+                    },
+                    Some(Bind::Path { hops_expr, nodes_expr: Some(_) }) => self.path_elements(&hops_expr, true),
+                    _ => return Err(not_a_path(&lname)),
                 },
-                _ => a[0].clone(),
+                _ => return Err(not_a_path(&lname)),
             },
             // spec 004 — vector surface
             "vector.similarity" | "similarity" => {
@@ -5708,6 +6102,16 @@ impl Compiler {
             }
         })
     }
+}
+
+/// `nodes(x)` / `relationships(x)` of what is not a path a pattern bound
+/// (D48): before, the value itself came back — a path's relationship ids as
+/// its "nodes".
+fn not_a_path(f: &str) -> String {
+    format!(
+        "{f}() takes a path variable bound by MATCH p = …, carried through WITH, or unwound from \
+         a collect(p) list; a path taken out of a list in any other way is not supported"
+    )
 }
 
 /// Does this SQL mention the alias as a whole word?
@@ -5833,6 +6237,9 @@ fn id_pinned_vars(e: &Expr) -> Vec<String> {
 /// Most types a compiled per-type constant lists (D44): past it, the
 /// catalog per row, as before.
 const PER_TYPE_MAX: usize = 4096;
+
+/// The most stored types `element_by_id_sql` writes an arm for (D48).
+const ELEMENT_ARMS_MAX: usize = 32;
 
 /// `col`, a type id, mapped to a constant per type — a name (`json` false,
 /// SQL text) or a JSON value (`json` true, jsonb) — and to `fallback` for any
@@ -6329,28 +6736,6 @@ fn trail_nodes_sql(start: &str, hops: &str, edges: &str) -> String {
     )
 }
 
-/// `nodes(p)` (`rels`: `relationships(p)`) of a path whose node ids are
-/// the jsonb array `ids` (relationships: whose value is `ids`): each element
-/// as `RETURN n` / `RETURN r` gives it, read per id as the calling role.
-/// Null for a null path; `relationships` of a path of length 0 is `[]` (D47).
-fn path_elements_sql(ids: &str, rels: bool, reader: Option<i64>) -> String {
-    let id = "(_px.v)::int8";
-    let one = match (rels, reader) {
-        (false, Some(e)) => format!("og__node_json({id}, {}, {e})", types::id_type_sql(id)),
-        (false, None) => format!("og_node_json({id})"),
-        // A virtual relationship's value is already the relationship.
-        (true, Some(e)) => format!("CASE WHEN jsonb_typeof(_px.v) = 'number' THEN og__edge_json({id}, {e}) ELSE _px.v END"),
-        (true, None) => format!("CASE WHEN jsonb_typeof(_px.v) = 'number' THEN og_edge_json({id}) ELSE _px.v END"),
-    };
-    let all = format!("(SELECT jsonb_agg({one} ORDER BY _px.k) FROM jsonb_array_elements({ids}) WITH ORDINALITY _px(v, k))");
-    if rels {
-        format!("(CASE WHEN ({ids}) IS NULL THEN NULL ELSE coalesce({all}, '[]'::jsonb) END)")
-    } else {
-        // A path has at least one node: no elements means a null path.
-        all
-    }
-}
-
 /// `jsonb_build_object(pairs…)` — each item is `key, value` — in pieces
 /// when there are more than 50.
 fn json_object_sql(pairs: &[String]) -> String {
@@ -6454,6 +6839,139 @@ fn param_elems(p: &str, t: &str) -> Option<String> {
         "SELECT {elem} FROM jsonb_array_elements(CASE jsonb_typeof({src}) WHEN 'array' THEN {src} \
          ELSE jsonb_build_array({src}) END) AS _in(e) WHERE {filter}"
     ))
+}
+
+/// The kind of JSON value a column of SQL type `t` compares with, and the
+/// SQL type such a value is read at (empty for an integer column, see
+/// `column_vs_json`; `text` for the strings, read with `#>>`); None for a
+/// type not listed (jsonb, arrays, vectors: compared as before).
+fn json_at_column(t: &str) -> Option<(&'static str, &'static str)> {
+    Some(match t {
+        "int8" | "int4" | "int2" => ("number", ""),
+        "float8" | "float4" => ("number", "float8"),
+        "numeric" => ("number", "numeric"),
+        "text" | "varchar" => ("string", "text"),
+        "bool" => ("boolean", "bool"),
+        "date" => ("string", "date"),
+        "timestamptz" => ("string", "timestamptz"),
+        "timestamp" => ("string", "timestamp"),
+        "time" => ("string", "time"),
+        "timetz" => ("string", "timetz"),
+        _ => return None,
+    })
+}
+
+/// `col op j` (a comparison) for a column of SQL type `t` and a value `j`
+/// (jsonb) typed only at run time (D48), as Cypher answers it: a value of
+/// another kind is not equal (`=` false, `<>` true) and not ordered (null),
+/// as a literal of another kind already was (`n.k = 'x'`).
+///
+/// The value is read at the column's type, or NULL when it is of another
+/// kind, so the column is compared with a value of its own type and its
+/// index serves the comparison. An integer column is compared with integers
+/// only: `= 2.5` reads as NULL (no integer equals it); `< 2.5` as `<= 2`,
+/// `> 2.5` as `>= 3`; past the int8 range the bound is the range's end where
+/// every value lies on the asked side and NULL where none does. The value
+/// is tested and read by one SQL/JSON path query, so `j` — which can be a
+/// map built per row, when a WITH is flattened into its reader — is
+/// evaluated once (six times as a CASE: 3.8 → 11 ms for 1,000 rows).
+///
+/// Where that NULL would be read as a value — `filter` false: the result is
+/// returned or negated, not only filtered on — it is made the answer Cypher
+/// gives (false, or true for `<>`) when the column has a value and `j` is
+/// one of some kind; in a filter NULL and false drop the row alike and the
+/// plain comparison keeps its index. `<>` is never an index condition, so it
+/// always has its exact form.
+fn column_vs_json(col: &str, t: &str, j: &str, op: BinOp, filter: bool) -> Option<String> {
+    let (kind, at) = json_at_column(t)?;
+    const MIN: &str = "-9223372036854775808";
+    const MAX: &str = "9223372036854775807";
+    let first = |path: String| format!("jsonb_path_query_first({j}, {})", sql_str(&format!("strict $ ? (@.type() == \"{kind}\"{path}")));
+    // Past the int8 range on the side where every integer lies: the range's end.
+    let clamp = |cond: &str, end: &str| {
+        format!(
+            "CASE WHEN jsonb_path_exists({j}, {}) THEN '{end}'::int8 END",
+            sql_str(&format!("strict $ ? (@.type() == \"number\" && @ {cond})"))
+        )
+    };
+    let (sym, b) = match (at, op) {
+        ("", BinOp::Eq | BinOp::Ne) => (
+            if op == BinOp::Eq { "=" } else { "<>" },
+            format!("({})::int8", first(format!(" && @ == @.floor() && @ >= {MIN} && @ <= {MAX})"))),
+        ),
+        // `< x` is `<= ceil(x) - 1`, `<= x` is `<= floor(x)`.
+        ("", BinOp::Lt) => (
+            "<=",
+            format!(
+                "coalesce(({})::int8 - 1, {})",
+                first(format!(").ceiling() ? (@ > {MIN} && @ <= {MAX})")),
+                clamp(&format!("> {MAX}"), MAX)
+            ),
+        ),
+        ("", BinOp::Le) => (
+            "<=",
+            format!(
+                "coalesce(({})::int8, {})",
+                first(format!(").floor() ? (@ >= {MIN} && @ <= {MAX})")),
+                clamp(&format!("> {MAX}"), MAX)
+            ),
+        ),
+        // `> x` is `>= floor(x) + 1`, `>= x` is `>= ceil(x)`.
+        ("", BinOp::Gt) => (
+            ">=",
+            format!(
+                "coalesce(({})::int8 + 1, {})",
+                first(format!(").floor() ? (@ >= {MIN} && @ < {MAX})")),
+                clamp(&format!("< {MIN}"), MIN)
+            ),
+        ),
+        ("", _) => (
+            ">=",
+            format!(
+                "coalesce(({})::int8, {})",
+                first(format!(").ceiling() ? (@ >= {MIN} && @ <= {MAX})")),
+                clamp(&format!("< {MIN}"), MIN)
+            ),
+        ),
+        (at, _) => (
+            match op {
+                BinOp::Eq => "=",
+                BinOp::Ne => "<>",
+                BinOp::Lt => "<",
+                BinOp::Le => "<=",
+                BinOp::Gt => ">",
+                _ => ">=",
+            },
+            match at {
+                "text" => format!("({} #>> '{{}}')", first(")".into())),
+                "date" | "timestamptz" | "timestamp" | "time" | "timetz" => {
+                    format!("({} #>> '{{}}')::{at}", first(")".into()))
+                }
+                _ => format!("({})::{at}", first(")".into())),
+            },
+        ),
+    };
+    let plain = format!("({col} {sym} {b})");
+    Some(match op {
+        BinOp::Eq if filter => plain,
+        BinOp::Eq | BinOp::Ne => format!(
+            "coalesce({plain}, CASE WHEN {col} IS NOT NULL AND jsonb_typeof({j}) <> 'null' THEN {} END)",
+            op == BinOp::Ne
+        ),
+        _ if filter => plain,
+        _ => format!("coalesce({plain}, CASE WHEN {col} IS NOT NULL AND jsonb_typeof({j}) = '{kind}' THEN false END)"),
+    })
+}
+
+/// The comparison `r op l` means what `l op r` does.
+fn flip_cmp(op: BinOp) -> BinOp {
+    match op {
+        BinOp::Lt => BinOp::Gt,
+        BinOp::Le => BinOp::Ge,
+        BinOp::Gt => BinOp::Lt,
+        BinOp::Ge => BinOp::Le,
+        o => o,
+    }
 }
 
 /// `sql_kind`, plus `temporal` for the date and time columns.

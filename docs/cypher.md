@@ -143,16 +143,28 @@ variable-length hops, which are spliced in: `[e1, e2, e3]`, `[]` for a
 path of length 0 (`*0..`, or `p = (a)`). `length(p)` is the number of
 relationships. `nodes(p)` lists the path's nodes in order, start first,
 each as `RETURN n` gives it; `relationships(p)` its relationships as
-`RETURN r` gives them (`[]` for length 0). Both read their elements per id
-as the calling role, and work after `WITH p` and after a write clause. An
+`RETURN r` gives them (`[]` for length 0). Both read their elements by id
+as the calling role, in the statement itself (no function call per element
+since 2026-12-16's D48: `*1..2` from 1,000 nodes, `[n IN nodes(p) | n.p_id]`,
+373 → 218 ms), and work after `WITH p`, after a write clause, and on a path
+unwound from `collect(p)` (`WITH collect(p) AS ps UNWIND ps AS q RETURN
+nodes(q)`; the list itself is still the list of the paths' values). `nodes()`
+and `relationships()` of anything else — an element taken out of such a list
+by `ps[0]` or a comprehension, a list of ids — is an error (before D48 the
+value itself came back, a path's relationship ids as its "nodes"). An
 `OPTIONAL MATCH` that matched nothing binds the path to null, so `length`,
 `nodes` and `relationships` of it are null too. (Before 2026-12-16 a
 variable-length hop was one nested element — `length(p)` was 1 for every
 such path —, an unmatched optional path was `[null]` of length 1, and
 `nodes(p)` / `relationships(p)` returned the path value itself.) A
-variable-length relationship variable (`[r:K*1..3]`) is still the list of
-the relationships' ids. Queries that do not use the path variable compile
-as before.
+variable-length relationship variable (`[r:K*1..3]`) is the list of the
+relationships walked, in order, each as `RETURN r` of one relationship gives
+it: `size(r)`, `r[0].k`, `last(r)`, `[x IN r | x.k]`, `type(r[0])`, `UNWIND r
+AS e`, also through `WITH` and after a write clause; `[]` for a walk of length
+0, null for an unmatched `OPTIONAL MATCH` (before D48 it was the list of their
+ids). `size(r)` does not read them. Under row-level security the walk has
+already left out every path through a hidden node. Queries that do not use
+the path or relationship variable compile as before.
 
 When a pattern with no upper bound (`*`, `*n..`) was actually cut — a path
 reached the cap and could have gone on by a relationship not already on it —
@@ -436,7 +448,17 @@ declared column against a literal or column of another kind answers the same
 way: `(m:T {x: '1'})` on a bigint `x` matches nothing. A string literal
 against a date or time column is still read as that type (it is how such a
 value is written), and a parameter is still read at the column's type (see
-Parameters). (Before 2026-12-14 an unlabelled `(m {x: 1})` or `MERGE
+Parameters). A declared column against a value typed only at run time — a list
+element (`{p_id: e[0]}`, `$l[1]`), a key of a map (`m.a`, `$m.a`), `head`,
+`last`, `coalesce` over such values — reads the value at the column's type
+when it is of the column's kind, so the column's index serves it, and answers
+as for a literal of another kind otherwise: `=` false, `<>` true, `<` null
+(no error); against an integer column `2.0` is 2 and `< 2.5` is `<= 2`.
+(Before 2026-12-16's D48 a list element failed with `bigint = jsonb` and a
+map key of another kind with `invalid input syntax for type bigint`.) A bare
+variable from `UNWIND` or `WITH` (`UNWIND $ids AS id MATCH (n {k: id})`) and
+the batch form `UNWIND $rows AS r … {k: r.k}` are still read by a cast at
+the column's type, as before. (Before 2026-12-14 an unlabelled `(m {x: 1})` or `MERGE
 (n:NewLabel {x: 1})` failed with `text = integer`, `WHERE m.x = 1` failed on
 the first string value, `m.k IN [1, 2]` found nothing, `ORDER BY m.x` sorted
 as text, and a declared bigint matched `'1'`.) The unlabelled form scans every

@@ -120,7 +120,14 @@ impl<'a> Projector<'a> {
     /// An item's value: a path variable as it is carried when `keep_paths`.
     fn item_value(e: &Expr, env: &Env, params: &Value, keep_paths: bool) -> Result<Value, String> {
         match e {
-            Expr::Var(v) if keep_paths && env.get(v).is_some_and(eval::is_carried_path) => Ok(env[v].clone()),
+            Expr::Var(v)
+                if keep_paths
+                    && env.get(v).is_some_and(|x| {
+                        eval::is_carried_path(x) || matches!(x, Value::Array(xs) if eval::is_carried_path_list(xs))
+                    }) =>
+            {
+                Ok(env[v].clone())
+            }
             _ => eval::eval_or_null(e, env, params),
         }
     }
@@ -192,6 +199,10 @@ impl<'a> Projector<'a> {
             let Expr::Func { args, .. } = call else { unreachable!() };
             let v = match args.first() {
                 None | Some(Expr::Star) => json!(true),
+                // `collect(p)` in a WITH collects the carried paths (D48).
+                Some(a @ Expr::Var(_)) if self.keep_paths && is_collect(call) => {
+                    Self::item_value(a, env, params, true)?
+                }
                 Some(a) => eval::eval_or_null(a, env, params)?,
             };
             self.groups[g].args[k].push(v);
@@ -217,7 +228,7 @@ impl<'a> Projector<'a> {
                 let mut keys = g.keys.into_iter();
                 for ((item, lifted), name) in self.proj.items.iter().zip(&self.items).zip(&self.names) {
                     let v = if item.expr.is_aggregate() {
-                        eval::eval_or_null(lifted, &scope, params)?
+                        Self::item_value(lifted, &scope, params, self.keep_paths)?
                     } else {
                         keys.next().unwrap_or(Value::Null)
                     };
@@ -289,6 +300,10 @@ impl<'a> Projector<'a> {
 /// float (null over nothing); `min`/`max` keep the value's type and order
 /// mixed values as Cypher does (strings, then booleans, then numbers; lists
 /// and maps take no part, as on the read path); `count(*)` counts rows.
+fn is_collect(call: &Expr) -> bool {
+    matches!(call, Expr::Func { name, .. } if name.eq_ignore_ascii_case("collect"))
+}
+
 fn fold(call: &Expr, args: Vec<Value>) -> Result<Value, String> {
     let Expr::Func { name, args: fargs, distinct } = call else { unreachable!() };
     let f = name.to_ascii_lowercase();
