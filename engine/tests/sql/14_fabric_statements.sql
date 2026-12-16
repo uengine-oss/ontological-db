@@ -143,6 +143,31 @@ SELECT 1 / (SELECT (count(*) = 3 AND sum(amount) = 450)::int FROM src.purchase) 
 -- EXPECT_ERROR: a datasource may not take a system schema's name.
 SELECT og_fabric('CREATE DATASOURCE public WITH ENGINE = ''mysql'', PARAMETERS = {"host":"h","user":"u"}');
 
+-- Engines beyond the SQL databases (og_connectors) ask for what each needs:
+-- a file needs no host, a document store no user.
+-- EXPECT_ERROR: an unknown engine names the ones there are.
+SELECT og_fabric('CREATE DATASOURCE z WITH ENGINE = ''cassandra'', PARAMETERS = {"host":"h"}');
+-- EXPECT_ERROR: sqlite needs the file.
+SELECT og_fabric('CREATE DATASOURCE z WITH ENGINE = ''sqlite'', PARAMETERS = {}');
+-- EXPECT_ERROR: mongodb needs a host.
+SELECT og_fabric('CREATE DATASOURCE z WITH ENGINE = ''mongodb'', PARAMETERS = {"database":"plant"}');
+DO $$
+BEGIN
+    -- With the connectors installed, a missing file is the source's error, reported as such,
+    -- and nothing of the attempt stays behind.
+    IF EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'og_connectors') THEN
+        BEGIN
+            PERFORM og_fabric('CREATE DATASOURCE z WITH ENGINE = ''sqlite'', PARAMETERS = {"database":"/nonexistent/og-test.db"}');
+            RAISE EXCEPTION 'a missing SQLite file should fail';
+        EXCEPTION WHEN OTHERS THEN
+            IF SQLERRM NOT LIKE '%og_connectors%' THEN RAISE; END IF;
+        END;
+        IF to_regnamespace('z') IS NOT NULL OR EXISTS (SELECT 1 FROM og_fabric('SHOW DATASOURCES') r WHERE r->>'name' = 'z') THEN
+            RAISE EXCEPTION 'a failed CREATE DATASOURCE left its schema or catalog row';
+        END IF;
+    END IF;
+END $$;
+
 -- And in the right order it all comes apart cleanly.
 SELECT og_fabric('DROP VIRTUAL RELATIONSHIP FROM_SUPPLIER');
 SELECT og_fabric('DROP VIRTUAL NODE Purchase');

@@ -278,13 +278,53 @@ fn need(params: &Map<String, Value>, k: &str) -> String {
     param(params, k).unwrap_or_else(|| error!("datasource parameter '{k}' is required"))
 }
 
-/// Register an external database. `engine` is `postgres`, `mysql` (or `mariadb`), `databricks`,
-/// `mindsdb` (MindsDB's MySQL wire endpoint, so that MindsDB itself can be the
-/// thing a virtual type points at), `oracle` (oracle_fdw + Oracle Instant Client)
-/// or `sqlserver` (tds_fdw + FreeTDS).
+/// The connector family of an engine name: aliases and wire-compatible engines read the same way.
+pub(crate) fn family(engine: &str) -> &'static str {
+    match engine {
+        "postgres" | "postgresql" | "timescaledb" | "timescale" => "postgres",
+        "mysql" | "mariadb" | "mindsdb" => "mysql",
+        "oracle" => "oracle",
+        "sqlserver" | "mssql" => "sqlserver",
+        "databricks" => "databricks",
+        "sqlite" => "sqlite",
+        "mongodb" | "mongo" => "mongodb",
+        "influxdb" | "influx" => "influxdb",
+        "clickhouse" => "clickhouse",
+        "snowflake" => "snowflake",
+        "bigquery" => "bigquery",
+        "elasticsearch" | "elastic" | "opensearch" => "elasticsearch",
+        _ => "",
+    }
+}
+
+/// Whether this installation carries an extension (its control file is there).
+fn extension_available(name: &str) -> bool {
+    one::<bool>("SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = $1)", &[name.into()])
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+}
+
+/// Server options taken over as they are from the datasource parameters, when given.
+fn push_opts(opts: &mut Vec<String>, p: &Map<String, Value>, keys: &[&str]) {
+    for k in keys {
+        if let Some(v) = param(p, k).filter(|v| !v.is_empty()) {
+            opts.push(format!("{k} {}", lit(&v)));
+        }
+    }
+}
+
+/// Register an external database. `engine` is `postgres` (`timescaledb`), `mysql` (or `mariadb`;
+/// og_connectors' og_mysql_fdw, else mysql_fdw), `databricks`, `mindsdb` (MindsDB's MySQL wire
+/// endpoint, so that MindsDB itself can be the thing a virtual type points at), `oracle`
+/// (oracle_fdw + Oracle Instant Client), `sqlserver` (og_sqlserver_fdw, else tds_fdw + FreeTDS),
+/// or one of the og_connectors extension's: `sqlite`,
+/// `mongodb`, `influxdb`, `clickhouse`, `snowflake`, `bigquery`, `elasticsearch` (`opensearch`).
 ///
 /// `params`: `host`, `port`, `user`, `password`, and per engine `database` +
-/// `schema` (postgres, sqlserver), `database` (mysql), `service` + `schema` (oracle).
+/// `schema` (postgres, sqlserver), `database` (mysql), `service` + `schema` (oracle),
+/// `database` (sqlite: the file; mongodb, influxdb, clickhouse), `account` + `warehouse` +
+/// `database` + `schema` (snowflake), `project` + `dataset` (bigquery), `index` (elasticsearch).
 /// The password goes into a user mapping and nowhere else.
 #[pg_extern]
 fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
@@ -297,8 +337,16 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
         );
     }
     let engine = engine.to_ascii_lowercase();
-    let host = need(&p, "host");
-    let user = need(&p, "user");
+    let fam = family(&engine);
+    // a file (sqlite) or a cloud account/project has no host; a key or token may be the only credential
+    let host = match fam {
+        "sqlite" | "bigquery" | "snowflake" => param(&p, "host").unwrap_or_default(),
+        _ => need(&p, "host"),
+    };
+    let user = match fam {
+        "postgres" | "mysql" | "oracle" | "sqlserver" | "databricks" => need(&p, "user"),
+        _ => param(&p, "user").unwrap_or_default(),
+    };
     let password = param(&p, "password").unwrap_or_default();
     // The zone the source's zone-less date-times (MySQL DATETIME, PostgreSQL timestamp) are in;
     // without it they are read in this server's zone (UTC here), hours off from the source's clock.
@@ -312,8 +360,8 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
         }
     }
 
-    let (fdw, server_opts, mapping_pairs): (&str, String, Vec<(&str, String)>) = match engine.as_str() {
-        "postgres" | "postgresql" => {
+    let (fdw, server_opts, mapping_pairs): (&str, String, Vec<(&str, String)>) = match fam {
+        "postgres" => {
             let port = param(&p, "port").unwrap_or_else(|| "5432".into());
             let db = need(&p, "database");
             (
@@ -328,7 +376,18 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
         // `mariadb` 는 MySQL 과 같은 통신 규약이고 `mysql_fdw` 가 그대로 붙는다.
         // 이름이 없어서 화면이 고르게 해 둔 `mariadb` 가 "unsupported" 로
         // 떨어지고 있었다(ISS-70 · 2026-10-29).
-        "mysql" | "mariadb" | "mindsdb" => {
+        // og_connectors' pure-Rust wrapper wherever it is installed (every OS the same: text
+        // compared byte for byte as PostgreSQL does, joins and GROUP BY sent along); mysql_fdw only
+        // without it — and for MindsDB's MySQL endpoint, which mysql_fdw is known to read.
+        "mysql" if extension_available("og_connectors") && (engine != "mindsdb" || !extension_available("mysql_fdw")) => {
+            let mut opts = vec![format!("host {}", lit(&host))];
+            push_opts(&mut opts, &p, &["port", "ssl", "tls_verify"]);
+            if engine == "mindsdb" && param(&p, "port").is_none() {
+                opts.push("port '47335'".into());
+            }
+            ("og_mysql_fdw", opts.join(", "), vec![("username", user.clone()), ("password", password.clone())])
+        }
+        "mysql" => {
             let port = param(&p, "port")
                 .unwrap_or_else(|| if engine == "mindsdb" { "47335".into() } else { "3306".into() });
             (
@@ -355,7 +414,14 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
         // native types that DB-Library turns into text like "Sep 30 2026 12:00:00:AM", which a
         // PostgreSQL date column cannot read (FreeTDS' format comes from a compiled-in locales.conf
         // path). Under 7.2 the server sends them as ISO strings. SQL Server 2005+ and Azure SQL speak 7.2.
-        "sqlserver" | "mssql" => {
+        // og_connectors' pure-Rust TDS client wherever it is installed (as for mysql); tds_fdw only without it
+        "sqlserver" if extension_available("og_connectors") => {
+            let db = need(&p, "database");
+            let mut opts = vec![format!("servername {}", lit(&host)), format!("database {}", lit(&db))];
+            push_opts(&mut opts, &p, &["port", "ssl", "tls_verify"]);
+            ("og_sqlserver_fdw", opts.join(", "), vec![("username", user.clone()), ("password", password.clone())])
+        }
+        "sqlserver" => {
             let port = param(&p, "port").unwrap_or_else(|| "1433".into());
             let db = need(&p, "database");
             (
@@ -386,13 +452,68 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
             }
             ("databricks_fdw", opts.join(", "), vec![("user", user.clone()), ("password", password.clone())])
         }
-        other => error!(
-            "unsupported datasource engine '{other}': postgres, mysql, mariadb, mindsdb, oracle, sqlserver, databricks"
+        // og_connectors: one extension, a wrapper per source (no client library needed)
+        "sqlite" => {
+            let file = param(&p, "database")
+                .or_else(|| param(&p, "file"))
+                .unwrap_or_else(|| error!("datasource parameter 'database' (the SQLite file) is required"));
+            ("og_sqlite_fdw", format!("database {}", lit(&file)), vec![("user", user.clone())])
+        }
+        "mongodb" => {
+            let mut opts = vec![format!("host {}", lit(&host))];
+            push_opts(&mut opts, &p, &["port", "database", "auth_source", "tls", "sample"]);
+            ("og_mongodb_fdw", opts.join(", "), vec![("user", user.clone()), ("password", password.clone())])
+        }
+        "influxdb" => {
+            let mut opts = vec![format!("host {}", lit(&host))];
+            push_opts(&mut opts, &p, &["port", "database", "ssl", "tls_verify"]);
+            ("og_influxdb_fdw", opts.join(", "), vec![("user", user.clone()), ("password", password.clone())])
+        }
+        "clickhouse" => {
+            let mut opts = vec![format!("host {}", lit(&host))];
+            push_opts(&mut opts, &p, &["port", "database", "ssl", "tls_verify"]);
+            ("og_clickhouse_fdw", opts.join(", "), vec![("user", user.clone()), ("password", password.clone())])
+        }
+        // Snowflake SQL API: `account` (or `host`), `warehouse`, `database`, `role`; `password` is a
+        // programmatic access token or a PKCS#8 private key (key-pair JWT)
+        "snowflake" => {
+            if param(&p, "account").is_none() && host.is_empty() {
+                error!("datasource parameter 'account' is required");
+            }
+            let mut opts = Vec::new();
+            if !host.is_empty() {
+                opts.push(format!("host {}", lit(&host)));
+            }
+            push_opts(&mut opts, &p, &["account", "port", "warehouse", "database", "role", "auth", "ssl", "tls_verify"]);
+            ("og_snowflake_fdw", opts.join(", "), vec![("user", user.clone()), ("password", password.clone())])
+        }
+        // BigQuery REST API: `project`, `location`; `password` is a service account key (JSON) or an
+        // access token; `host` only for an emulator
+        "bigquery" => {
+            let mut opts = Vec::new();
+            if !host.is_empty() {
+                opts.push(format!("host {}", lit(&host)));
+            }
+            push_opts(&mut opts, &p, &["project", "location", "billing_project", "port", "ssl"]);
+            ("og_bigquery_fdw", opts.join(", "), vec![("user", user.clone()), ("password", password.clone())])
+        }
+        // Elasticsearch SQL / OpenSearch SQL (each its own wrapper: their SQL quotes names differently)
+        "elasticsearch" => {
+            let mut opts = vec![format!("host {}", lit(&host))];
+            push_opts(&mut opts, &p, &["port", "ssl", "tls_verify"]);
+            let fdw = if engine == "opensearch" { "og_opensearch_fdw" } else { "og_elastic_fdw" };
+            (fdw, opts.join(", "), vec![("user", user.clone()), ("password", password.clone())])
+        }
+        _ => error!(
+            "unsupported datasource engine '{engine}': postgres, timescaledb, mysql, mariadb, mindsdb, oracle, sqlserver, \
+             databricks, sqlite, mongodb, influxdb, clickhouse, snowflake, bigquery, elasticsearch, opensearch"
         ),
     };
 
-    Spi::run(&format!("CREATE EXTENSION IF NOT EXISTS {fdw}"))
-        .unwrap_or_else(|e| error!("{fdw} is not available: {e}"));
+    // the og_* wrappers all come with one extension
+    let extension = if fdw.starts_with("og_") { "og_connectors" } else { fdw };
+    Spi::run(&format!("CREATE EXTENSION IF NOT EXISTS {extension}"))
+        .unwrap_or_else(|e| error!("{extension} is not available: {e}"));
     // registered again: its old tables go (as they went with its own server before), the
     // server stays for whoever else shares it
     drop_owned_tables(name);
@@ -480,25 +601,28 @@ fn protect_tables(ds: &str) {
 /// mysql_fdw would map each MySQL ENUM column to a PostgreSQL enum type it expects to exist
 /// already ("type … does not exist"); read them as text.
 fn import_options(engine: &str) -> &'static str {
-    match engine {
-        "postgres" | "postgresql" => " OPTIONS (import_collate 'false')",
-        "mysql" | "mariadb" | "mindsdb" => " OPTIONS (import_enum_as_text 'true')",
+    match family(engine) {
+        "postgres" => " OPTIONS (import_collate 'false')",
+        "mysql" => " OPTIONS (import_enum_as_text 'true')",
         _ => "",
     }
 }
 
-/// MySQL's spatial column types. mysql_fdw's IMPORT writes them under their MySQL names, which
-/// are no PostgreSQL types (or the wrong ones: `point`, `polygon`) — "type linestring does not exist".
-const MYSQL_SPATIAL: &[&str] = &[
-    "geometry", "point", "linestring", "polygon", "multipoint", "multilinestring", "multipolygon",
-    "geometrycollection", "geomcollection",
+/// MySQL column types mysql_fdw's IMPORT writes under their MySQL names, which are no PostgreSQL
+/// types (or the wrong ones: `point`, `polygon`) — "type linestring does not exist", "type year
+/// does not exist" — with the type each is read as. Spatial values are MySQL's internal form, a
+/// 4-byte SRID followed by WKB.
+const MYSQL_SHIMS: &[(&str, &str)] = &[
+    ("geometry", "bytea"), ("point", "bytea"), ("linestring", "bytea"), ("polygon", "bytea"),
+    ("multipoint", "bytea"), ("multilinestring", "bytea"), ("multipolygon", "bytea"),
+    ("geometrycollection", "bytea"), ("geomcollection", "bytea"),
+    ("year", "smallint"), ("set", "text"), ("tinyblob", "bytea"),
 ];
 
 /// `IMPORT FOREIGN SCHEMA` for one remote schema, taking the column types a plain import refuses:
 ///
-/// - MySQL spatial types: placeholder domains in `pg_temp` (searched first for type names) let the
-///   import through; the columns are then read as `bytea` — MySQL's internal value, a 4-byte SRID
-///   followed by WKB.
+/// - MySQL types with no PostgreSQL namesake (`MYSQL_SHIMS`): placeholder domains in `pg_temp`
+///   (searched first for type names) let the import through; the columns then get their real type.
 /// - PostgreSQL enums: postgres_fdw writes such a column as `remote_schema.enum_name`, a type that
 ///   does not exist here ("schema … does not exist"). A placeholder domain of that name lets the
 ///   import through; the column then gets a local enum with the remote labels, in the datasource's
@@ -507,11 +631,11 @@ const MYSQL_SPATIAL: &[&str] = &[
 ///
 /// `clause` is the `LIMIT TO (…)` / `EXCEPT (…)` part, `local` the (unquoted) local schema.
 fn import_schema(engine: &str, srv: &str, remote: &str, clause: &str, local: &str) -> Result<(), String> {
-    let mysql = matches!(engine, "mysql" | "mariadb" | "mindsdb");
-    let enums = if matches!(engine, "postgres" | "postgresql") { remote_enums(srv) } else { Vec::new() };
+    let mysql = family(engine) == "mysql";
+    let enums = if family(engine) == "postgres" { remote_enums(srv) } else { Vec::new() };
     if mysql {
-        for t in MYSQL_SPATIAL {
-            Spi::run(&format!("DROP DOMAIN IF EXISTS pg_temp.{t}; CREATE DOMAIN pg_temp.{t} AS bytea")).expect("shim");
+        for (t, to) in MYSQL_SHIMS {
+            Spi::run(&format!("DROP DOMAIN IF EXISTS pg_temp.{t}; CREATE DOMAIN pg_temp.{t} AS {to}")).expect("shim");
         }
     }
     // remote enums with no local type of that name: (shim type, created its schema, remote schema, name, labels)
@@ -539,12 +663,12 @@ fn import_schema(engine: &str, srv: &str, remote: &str, clause: &str, local: &st
     .map_err(|e| e.to_string())?;
 
     if mysql {
-        let names = MYSQL_SPATIAL.iter().map(|t| lit(t)).collect::<Vec<_>>().join(", ");
-        for (table, column, _) in typed_columns(local, &format!("t.typname IN ({names})")) {
-            Spi::run(&format!("ALTER FOREIGN TABLE {table} ALTER COLUMN {} TYPE bytea", ident(&column))).expect("retype");
-        }
-        for t in MYSQL_SPATIAL {
-            Spi::run(&format!("DROP DOMAIN IF EXISTS pg_temp.{t}")).ok();
+        for (t, to) in MYSQL_SHIMS {
+            let shim = format!("pg_temp.{t}");
+            for (table, column, _) in typed_columns(local, &format!("t.oid = {}::regtype", lit(&shim))) {
+                Spi::run(&format!("ALTER FOREIGN TABLE {table} ALTER COLUMN {} TYPE {to}", ident(&column))).expect("retype");
+            }
+            Spi::run(&format!("DROP DOMAIN IF EXISTS {shim}")).ok();
         }
     }
     for (qualified, new_schema, nsp, typ, labels) in shims {
@@ -643,13 +767,22 @@ fn remote_enums(srv: &str) -> Vec<(String, String, Vec<String>)> {
 
 /// The remote schema a datasource is about, if its parameters name one.
 fn default_remote_schema(engine: &str, p: &Map<String, Value>) -> Option<String> {
-    match engine {
-        "postgres" | "postgresql" => param(p, "schema"),
-        "mysql" | "mariadb" | "mindsdb" => param(p, "database"),
+    match family(engine) {
+        "postgres" => param(p, "schema"),
+        "mysql" => param(p, "database"),
         "oracle" => param(p, "schema"),
-        "sqlserver" | "mssql" => Some(param(p, "schema").unwrap_or_else(|| "dbo".into())),
+        "sqlserver" => Some(param(p, "schema").unwrap_or_else(|| "dbo".into())),
         // `schema` alone (the server's `catalog` is used) or `catalog.schema`
         "databricks" => param(p, "schema"),
+        "sqlite" => Some("main".into()),
+        "mongodb" | "influxdb" => param(p, "database"),
+        "clickhouse" => Some(param(p, "database").unwrap_or_else(|| "default".into())),
+        // `schema` (of the server's `database`) or `database.schema`
+        "snowflake" => param(p, "schema"),
+        // `dataset` (of `project`) or `project.dataset`
+        "bigquery" => param(p, "dataset").or_else(|| param(p, "schema")),
+        // an index pattern; all indices when none is named
+        "elasticsearch" => Some(param(p, "index").or_else(|| param(p, "schema")).unwrap_or_else(|| "*".into())),
         _ => None,
     }
 }
@@ -946,14 +1079,16 @@ fn vanished_in(local: &str, fresh: &str) -> Option<(bool, Vec<(String, String)>)
 
 /// Local schema that holds the foreign tables of one remote schema.
 fn local_schema(ds: &str, remote_schema: &str) -> String {
-    let default = one::<String>(
-        "SELECT CASE WHEN engine IN ('postgres', 'postgresql') THEN options->>'schema'
-                     WHEN engine = 'mysql' THEN options->>'database' END
-           FROM og_catalog.datasource WHERE name = $1",
-        &[ds.into()],
-    )
-    .ok()
-    .flatten();
+    let default = Spi::connect(|c| {
+        c.select("SELECT engine, options FROM og_catalog.datasource WHERE name = $1", Some(1), &[ds.into()])
+            .ok()?
+            .next()
+            .and_then(|r| Some((r.get::<String>(1).ok()??, r.get::<JsonB>(2).ok()??)))
+    })
+    .and_then(|(engine, opts)| match opts.0 {
+        Value::Object(p) => default_remote_schema(&engine, &p),
+        _ => None,
+    });
     if default.as_deref() == Some(remote_schema) {
         return ds.to_string();
     }
