@@ -4902,6 +4902,33 @@ impl Compiler {
         })
     }
 
+    /// A string argument as SQL text. A jsonb value — `head(xs)`, an element of
+    /// a collected list — gives up its scalar: `::text` on jsonb keeps the JSON
+    /// quotes. A scalar binding (UNWIND / WITH) is already read out by the hint.
+    fn text_arg(&mut self, e: &Expr) -> CResult<String> {
+        let sql = self.expr(e, Some("text"))?;
+        let read_out = matches!(e, Expr::Var(v) if matches!(self.binds.get(v), Some(Bind::Scalar { .. })));
+        Ok(if self.is_jsonb_valued(e) && !read_out {
+            format!("(({sql}) #>> '{{}}')")
+        } else {
+            format!("({sql})::text")
+        })
+    }
+
+    /// Could this be a string, as far as the compiler can tell? Not what is
+    /// certainly a list (a literal, `collect()`, `labels()` …) and not what has
+    /// a declared type; what remains is jsonb read at run time.
+    fn maybe_string(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Prop(..) => self.type_of(e).is_none(),
+            Expr::Var(v) => matches!(self.binds.get(v), Some(Bind::Scalar { .. })),
+            Expr::Func { name, .. } => {
+                matches!(name.to_ascii_lowercase().as_str(), "head" | "last" | "element_at")
+            }
+            _ => false,
+        }
+    }
+
     /// The SQL type of an expression when we can determine it — used to drive
     /// parameter coercion.
     /// True when the expression's SQL value is jsonb rather than a scalar.
@@ -4959,11 +4986,19 @@ impl Compiler {
                 "datetime" | "datetime.truncate" => Some("timestamptz".into()),
                 "localdatetime" => Some("timestamp".into()),
                 "duration" => Some("interval".into()),
-                "tostring" | "toupper" | "upper" | "tolower" | "lower" | "trim" | "substring" | "replace" => {
+                "tostring" | "toupper" | "upper" | "tolower" | "lower" | "trim" | "substring" | "replace"
+                | "left" | "right" | "ltrim" | "rtrim" | "lpad" | "rpad" | "apoc.text.lpad" | "apoc.text.rpad" => {
                     Some("text".into())
                 }
                 _ => None,
             },
+            // `'L' + toString(n.no)`: a string as soon as either side is one
+            Expr::Binary(BinOp::Concat, ..) => Some("text".into()),
+            Expr::Binary(BinOp::Add, l, r)
+                if self.type_of(l).as_deref() == Some("text") || self.type_of(r).as_deref() == Some("text") =>
+            {
+                Some("text".into())
+            }
             _ => None,
         }
     }
@@ -6060,6 +6095,23 @@ impl Compiler {
                 let Some(Bind::Scalar { sql }) = self.binds.get(v) else { unreachable!() };
                 return Ok(self.rel_list_sizes[sql].clone());
             }
+            // `size()` / `length()` of a *string* is its length in characters. Both
+            // went to `jsonb_array_length` whatever the argument was, so
+            // `size(toString(n.no))` reached PostgreSQL as
+            // `jsonb_array_length(text)` ("function does not exist").
+            "size" | "length" if self.type_of(&args[0]).as_deref() == Some("text") => {
+                let a = self.text_arg(&args[0])?;
+                return Ok(format!("char_length({a})"));
+            }
+            // A value whose type is only known when it is read — an undeclared
+            // property, an unwound element, `head(xs)` — may be either.
+            "size" | "length" if self.maybe_string(&args[0]) => {
+                let c = self.expr_for_output(&args[0])?;
+                return Ok(format!(
+                    "(CASE jsonb_typeof({c}) WHEN 'string' THEN char_length({c} #>> '{{}}') \
+                     WHEN 'null' THEN NULL ELSE jsonb_array_length({c}) END)"
+                ));
+            }
             "head" | "last" | "element_at" | "size" | "length" => {
                 // A parameter as the JSON it is (`->>` made `$l[1]` `text ->
                 // integer`, D48).
@@ -6248,6 +6300,34 @@ impl Compiler {
             "toupper" | "upper" => format!("upper(({})::text)", a[0]),
             "tolower" | "lower" => format!("lower(({})::text)", a[0]),
             "trim" => format!("btrim(({})::text)", a[0]),
+            // Neo4j's left() / right() / ltrim() / rtrim(), and padding (APOC's
+            // apoc.text.lpad / rpad, also under their SQL names). PostgreSQL has
+            // each under the same name; with constant arguments a foreign source
+            // can evaluate them too. `right('00000000' + toString(n.no), 8)` is how
+            // a zero-padded code is rebuilt from a number to join on it.
+            "left" | "right" | "ltrim" | "rtrim" | "lpad" | "rpad" | "apoc.text.lpad" | "apoc.text.rpad" => {
+                let f = lname.rsplit('.').next().unwrap_or(&lname);
+                let want = match f {
+                    "ltrim" | "rtrim" => 1..=1,
+                    "left" | "right" => 2..=2,
+                    _ => 2..=3,
+                };
+                if !want.contains(&args.len()) {
+                    return Err(format!("{name}() got {} argument(s) it does not take", args.len()));
+                }
+                let s = self.text_arg(&args[0])?;
+                match f {
+                    "ltrim" | "rtrim" => format!("{f}({s})"),
+                    "left" | "right" => format!("{f}({s}, ({})::int)", a[1]),
+                    _ => {
+                        let fill = match args.get(2) {
+                            Some(x) => self.text_arg(x)?,
+                            None => "' '".into(),
+                        };
+                        format!("{f}({s}, ({})::int, {fill})", a[1])
+                    }
+                }
+            }
             "substring" => {
                 if a.len() == 3 {
                     format!("substring(({})::text from ({})::int + 1 for ({})::int)", a[0], a[1], a[2])
@@ -6424,7 +6504,7 @@ impl Compiler {
                 return Err(format!(
                     "unknown function '{other}'. supported: count, sum, avg, min, max, collect, \
                      id, elementId, labels, type, length, size, head, last, range, toUpper, toLower, \
-                     trim, substring, \
+                     trim, ltrim, rtrim, left, right, lpad, rpad, substring, \
                      replace, split, coalesce, abs, ceil, floor, round, sqrt, sign, rand, toString, \
                      toInteger, toFloat, timestamp, date, datetime, localdatetime, duration, \
                      date.truncate, datetime.truncate, exists, keys, vector.similarity, \
