@@ -57,7 +57,7 @@ fn need(params: &Map<String, Value>, k: &str) -> String {
     param(params, k).unwrap_or_else(|| error!("datasource parameter '{k}' is required"))
 }
 
-/// Register an external database. `engine` is `postgres`, `mysql` (or `mariadb`),
+/// Register an external database. `engine` is `postgres`, `mysql` (or `mariadb`), `databricks`,
 /// `mindsdb` (MindsDB's MySQL wire endpoint, so that MindsDB itself can be the
 /// thing a virtual type points at), `oracle` (oracle_fdw + Oracle Instant Client)
 /// or `sqlserver` (tds_fdw + FreeTDS).
@@ -148,8 +148,26 @@ fn og_create_datasource(name: &str, engine: &str, params: JsonB) -> String {
                 format!("username {}, password {}", lit(&user), lit(&password)),
             )
         }
+        // Databricks SQL warehouse over its Statement Execution API (databricks_fdw, HTTPS + token).
+        // `host` is the workspace host (or a full http(s):// base URL), `warehouse_id` (or `http_path`)
+        // the SQL warehouse, `catalog` the Unity Catalog catalog; `user` is 'token', `password` the PAT.
+        "databricks" => {
+            let mut opts = vec![format!("host {}", lit(&host))];
+            if let Some(port) = param(&p, "port") {
+                opts.push(format!("port {}", lit(&port)));
+            }
+            match (param(&p, "warehouse_id"), param(&p, "http_path")) {
+                (Some(w), _) => opts.push(format!("warehouse_id {}", lit(&w))),
+                (None, Some(h)) => opts.push(format!("http_path {}", lit(&h))),
+                _ => error!("datasource parameter 'warehouse_id' (or 'http_path') is required"),
+            }
+            if let Some(c) = param(&p, "catalog") {
+                opts.push(format!("catalog {}", lit(&c)));
+            }
+            ("databricks_fdw", opts.join(", "), format!("user {}, password {}", lit(&user), lit(&password)))
+        }
         other => error!(
-            "unsupported datasource engine '{other}': postgres, mysql, mariadb, mindsdb, oracle, sqlserver"
+            "unsupported datasource engine '{other}': postgres, mysql, mariadb, mindsdb, oracle, sqlserver, databricks"
         ),
     };
 
@@ -416,6 +434,8 @@ fn default_remote_schema(engine: &str, p: &Map<String, Value>) -> Option<String>
         "mysql" | "mariadb" | "mindsdb" => param(p, "database"),
         "oracle" => param(p, "schema"),
         "sqlserver" | "mssql" => Some(param(p, "schema").unwrap_or_else(|| "dbo".into())),
+        // `schema` alone (the server's `catalog` is used) or `catalog.schema`
+        "databricks" => param(p, "schema"),
         _ => None,
     }
 }
